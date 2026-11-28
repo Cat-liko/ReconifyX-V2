@@ -1,0 +1,4 @@
+www.example.com
+shop.example.com
+[!] No subdomains found for other.com
+blog.example.com

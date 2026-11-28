@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reconifyx"
-version = "1.0.0"
-description = "Local attack surface management: subdomain discovery, HTTP liveness probing, TLS/security-header intel, SPF/DMARC audit and subdomain takeover detection."
+version = "1.1.0"
+description = "Local attack surface management: subdomain discovery, HTTP liveness probing, TLS/security-header intel, SPF/DMARC audit and subdomain takeover detection, with a pluggable adapter layer for external open-source recon tools."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "AGPL-3.0-or-later" }
@@ -68,7 +68,14 @@ Changelog = "https://github.com/Cat-liko/ReconifyX-V2/blob/main/CHANGELOG.md"
 
 [tool.setuptools]
 # `app` 是内部实现包(名字太通用,不适合作为分发名),`reconifyx` 只放命令行入口。
-packages = ["app", "app.core", "app.schemas", "app.services", "reconifyx"]
+packages = [
+  "app",
+  "app.core",
+  "app.schemas",
+  "app.services",
+  "app.services.adapters",
+  "reconifyx",
+]
 
 [tool.setuptools.package-data]
 app = ["static/*"]

@@ -5,10 +5,13 @@
   - 上一个用例留下一个还在飞的 single-flight 任务,它绑在**已经关闭的事件循环**上,
     下一个用例 await 它会直接 RuntimeError("bound to a different event loop")。
 
-因此这里做三件事:
+因此这里做四件事:
   1) 清空缓存与 job 存储;
   2) 清空 single-flight 的 in-flight 表与后台刷新去重集合;
-  3) 把 DNS 情报查询换成固定桩 —— 单元测试不该依赖真实解析器,CI 上也不该有外网。
+  3) 把 DNS 情报查询换成固定桩 —— 单元测试不该依赖真实解析器,CI 上也不该有外网;
+  4) **关闭外部工具适配层**(1.1.0)。这是整个仓库最重要的一条测试卫生规则:
+     否则在装了 subfinder 的开发机上跑 pytest,测试会真的去扫域名。
+     适配器自己的测试会针对单个用例重新打开它,并打桩 `runner.execute`。
 """
 
 import pytest
@@ -28,7 +31,7 @@ def _clean_process_state(monkeypatch):
     cache._stats.update({"fresh": 0, "stale": 0, "miss": 0})
 
     # app.main 持有的是同一个 job_store 实例,清它的内部容器即可
-    from app.main import _pipeline_sf, _refreshing, _tasks, job_store
+    from app.main import _pipeline_sf, _refreshing, _tasks, job_store, settings
 
     job_store._jobs.clear()
     job_store._active.clear()
@@ -37,9 +40,20 @@ def _clean_process_state(monkeypatch):
         sf._inflight.clear()
     _tasks.clear()
 
+    # ---- 适配层:默认全关,离线,不碰任何外部二进制或本地 SQLite ----
+    monkeypatch.setattr(settings, "ADAPTERS_ENABLED", False, raising=False)
+    monkeypatch.setattr(settings, "ADAPTER_DNS_MEMORY_ENABLED", False, raising=False)
+
+    from app.services.adapters import dns_memory, locate
+
+    locate.clear_cache()
+    dns_memory.reset_store()
+
     # 离线:DNS 情报查询一律走桩,避免测试依赖真实 DNS
     monkeypatch.setattr("app.main.dns_service.collect", _fake_dns_collect)
 
     yield
 
     cache._backend._store.clear()
+    locate.clear_cache()
+    dns_memory.reset_store()

@@ -3,6 +3,62 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.0] - 2026-11-29
+
+**外部工具适配层**：在 Basic / Pro / Ultra 管线外面加一层"翻译官"，把 19 个成熟开源
+ASM 工具的产出翻译成 ReconifyX 已有的 schema。评分逻辑与管线编排**一行未改**。
+
+设计文档：[`docs/ADAPTERS.md`](docs/ADAPTERS.md)。装好没有：`reconifyx tools`。
+
+### Added
+
+- **适配层内核** `app/services/adapters/`
+  - `base.py`：`AdapterResult` / `AdapterObservation` / `Capability` / `Route` /
+    `BaseAdapter`（模板方法，`run()` 永不抛异常）
+  - `runner.py`：子进程执行器 —— 整体超时（默认 120s）、**边读边计数**的输出上限
+    （默认 32 MiB，超了立即 kill）、进程树回收（POSIX 进程组 / Windows `taskkill /T`）、
+    环境变量白名单（外部工具拿不到本进程的无关密钥，但 API key 会显式注入）
+  - `locate.py`：工具定位 + **版本指纹**。专治同名冲突：`PATH` 上的 `httpx` 很可能是
+    Python 的 httpx 包，会被识别并明确告知"同名但是别的程序"
+  - `registry.py`：能力矩阵、优先级、白名单/黑名单、按路线与计划选择
+  - `merge.py`：观测 → schema 的合并与限量（归属校验、FQDN 语法、层级去噪、
+    版本号折叠 `WordPress` + `WordPress 6.4.2` → 后者）
+  - `dns_memory.py`：被动 DNS 记忆（本地 SQLite，零网络）
+- **19 个工具适配器**：subfinder、amass、assetfinder、findomain、gau、theHarvester、
+  SpiderFoot、dnsx、tlsx、httpx、naabu、nmap、whatweb、wafw00f、katana、gowitness、
+  nuclei（**仅** takeover 模板）、subjack、Sn1per。每一条都可以独立开关。
+- **schema 增量**（纯加法，旧客户端忽略即可）：`ScanData.enrichment`
+  （`EnrichmentReport`：每个工具的健康状态 + 新增子域/IP/URL/邮箱/指纹计数 +
+  DNS 记忆增量）、`LiveAsset.tech`（技术指纹）。
+- **CLI**：`reconifyx tools [--json] [--refresh]`；`scan` 新增
+  `--active` / `--route` / `--tools` / `--no-adapters` / `--no-memory`。
+- **HTTP**：`GET /api/adapters` —— 能力矩阵 + 实际可用性 + 一句可直接照做的安装提示。
+- **WebUI**：新增「外部工具」面板（三种状态分色：ok / 未参与 / 降级）与扫描卡片上的
+  就绪进度条；存活资产表新增「技术栈」列。
+- **离线联调工具链** `scripts/fake_tools.py`：一条命令装出 18 个"假工具"，在无外网、
+  无任何真实二进制的机器上跑完整条真实管线（真的起子进程、真的读 stdout）。
+- **测试**：216 个新测试（总计 500 个）。每个适配器一份固定 fixture，唯一注入点是
+  `runner.execute`，不访问外网、不要求任何外部二进制已安装。
+
+### Changed
+
+- `basic.discover()` 新增可选参数 `skip_backbone_sources`（默认 `False`，行为与 1.0 一致）。
+  仅在"用户显式要求替换 + 适配器**确认就绪**"时传 `True`，跳过 crt.sh / CertSpotter / FOFA。
+- `AppSettings` 新增 40+ 个 `ADAPTER_*` 开关，每一个都在 `app/core/config.py` 里带中文注释
+  解释"为什么存在"。
+
+### Design decisions worth calling out
+
+- **"没装工具"不算 degraded。** 三态（正常 / 降级 / 未参与）分开记录。否则默认环境下
+  每次 Basic 扫描都会 `degraded=true`，而这个信号本来是"骨干数据源全挂、结果可能严重缺失"
+  的意思 —— 混在一起会让用户开始忽略它。
+- **主动扫描默认关闭。** 装完就能用被动路线（零暴露）；端口扫描、爬取、接管探测必须
+  `ADAPTER_ACTIVE_ENABLED=true` 显式打开。
+- **nmap 固定 `-T2 --version-light`**，nuclei 只允许 `takeover` 标签并 `-ni`（不向第三方
+  OOB 服务器登记资产）。目标是把噪声花在最有信息量的地方，而不是"扫得越多越好"。
+- **`ADAPTERS_ENABLED=false` 时输出与 1.0 完全一致**（`enrichment=null`）。这条由
+  `tests/test_adapter_pipeline.py::TestDisabledIsIdentity` 断言。
+
 ## [1.0.0] - 2026-11-22
 
 第一个公开版本。相比内部的 0.1.0 PoC，这是一次完整的重写与加固：

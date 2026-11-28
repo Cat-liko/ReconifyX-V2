@@ -18,7 +18,9 @@ def _client() -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
-async def _fake_discover(domain, settings):
+async def _fake_discover(domain, settings, **kwargs):
+    # **kwargs 是为了跟真实签名 `discover(domain, settings, *, skip_backbone_sources=False)`
+    # 对齐(1.1.0 新增的"适配器替换内置源"开关)。测试替身只关心返回值。
     return [domain, f"www.{domain}"], [], False, []
 
 
@@ -80,7 +82,7 @@ async def test_scan_job_completes_and_normalizes_domain(monkeypatch, tmp_path):
 async def test_duplicate_post_reuses_active_job(monkeypatch, tmp_path):
     calls = {"n": 0}
 
-    async def slow_discover(domain, settings):
+    async def slow_discover(domain, settings, **kwargs):
         calls["n"] += 1
         await asyncio.sleep(0.2)
         return [domain], [], False, []

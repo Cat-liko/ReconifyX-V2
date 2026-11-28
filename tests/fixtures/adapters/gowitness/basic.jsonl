@@ -1,0 +1,2 @@
+{"url": "https://www.example.com", "final_url": "https://www.example.com/", "response_code": 200, "title": "Example Domain", "technologies": [{"value": "WordPress"}, {"value": "PHP"}], "failed": false, "perception_hash": "9f2a1c"}
+{"url": "https://dead.example.com", "final_url": "", "response_code": 0, "title": "", "failed": true, "failed_reason": "connection refused"}

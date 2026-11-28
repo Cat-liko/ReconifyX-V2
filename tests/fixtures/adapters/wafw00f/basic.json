@@ -1,0 +1,16 @@
+[
+  {
+    "url": "https://www.example.com",
+    "detected": true,
+    "trigger_url": "https://www.example.com/?x=%3Cscript%3E",
+    "firewall": "Cloudflare",
+    "manufacturer": "Cloudflare Inc."
+  },
+  {
+    "url": "https://api.example.com",
+    "detected": false,
+    "trigger_url": null,
+    "firewall": "None",
+    "manufacturer": "None"
+  }
+]

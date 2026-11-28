@@ -1,0 +1,1 @@
+{"timestamp": "2026-01-01T00:00:00Z", "host": "api.example.com", "ip": "192.0.2.10", "port": "443", "probe_status": true, "tls_version": "tls13", "cipher": "TLS_AES_256_GCM_SHA384", "subject_cn": "api.example.com", "issuer_cn": "R3", "not_after": "2026-06-01T00:00:00Z", "subject_an": ["api.example.com", "staging.example.com", "*.wild.example.com", "other.example.net"]}

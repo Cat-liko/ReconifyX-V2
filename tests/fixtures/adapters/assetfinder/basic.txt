@@ -1,0 +1,6 @@
+www.example.com
+api.example.com
+*.dev.example.com
+example.com
+notexample.com
+mail.example.com:8443

@@ -14,7 +14,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.0.0"
+    VERSION: str = "1.1.0"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -198,6 +198,150 @@ class Settings(BaseSettings):
     HISTORY_DB_PATH: str = "data/reconifyx.db"
     # 每个 (domain, plan) 组合最多保留多少次历史扫描(超出按时间淘汰最老)
     HISTORY_MAX_SCANS_PER_DOMAIN: int = 50
+
+    # ==========================================================================
+    # 外部工具适配层(1.1.0)
+    #
+    # 定位:在 Basic / Pro / Ultra 外面加一层"翻译官",把成熟开源 ASM 工具
+    # (subfinder / amass / dnsx / tlsx / httpx / naabu / nmap / whatweb / nuclei …)
+    # 的产出翻译成 ReconifyX 已有的 schema。
+    #
+    # 设计文档:docs/ADAPTERS.md(为什么这么设计、每个工具的坑、测试策略)
+    # 管线里只增加"调用适配器并合并结果"的接线,评分与编排一行不改。
+    #
+    # 所有开关默认值的取舍原则:**装了就能用,没装零成本,主动扫描必须显式打开**。
+    # ==========================================================================
+
+    # 适配层总开关。设为 false 时,扫描输出与 1.0 **完全一致**(enrichment 为 null),
+    # 这也是回归测试的不变量。
+    ADAPTERS_ENABLED: bool = True
+
+    # 路线模式:
+    #   passive = 被动(第三方数据源) + DNS 解析档。默认。
+    #   both    = 加上主动(TCP/UDP 直连目标),还需 ADAPTER_ACTIVE_ENABLED=true
+    #   active  = 只跑主动(一般不用;调参时有用)
+    #   none    = 全部关闭(等价 ADAPTERS_ENABLED=false,但保留 enrichment 结构)
+    ADAPTER_ROUTE: str = "passive"
+
+    # 工具白名单。`auto` 或留空 = "装了就跑,没装就当没配"。
+    # 写成逗号清单(如 `subfinder,amass`)则只跑这几个 —— 此时"点名了却没装"会在
+    # notes 里明确告知,因为那是配置错误而不是"没装就跳过"。
+    ADAPTER_PASSIVE_TOOLS: str = "auto"
+    ADAPTER_DNS_TOOLS: str = "auto"
+    ADAPTER_ACTIVE_TOOLS: str = "auto"
+    # 黑名单(优先级高于白名单)。临时关掉某个爱出问题的工具时用。
+    ADAPTER_DISABLED_TOOLS: str = ""
+
+    # ---- 成本上限(每一条都对应一个会随目标数量增长的动作) ----
+    # 单个适配器的墙钟上限(秒)。可被适配器类的 timeout 覆盖(如 nmap 300s)。
+    ADAPTER_TIMEOUT_SECONDS: float = 120.0
+    # stdout 上限。超了立即 kill 并把 truncated=true(不是"先收完再判大小")。
+    ADAPTER_MAX_OUTPUT_BYTES: int = 32 * 1024 * 1024
+    # 同时跑几个适配器。每个是一个独立进程:开太多会在低配机器上把 CPU 与句柄
+    # 打满,而且那一瞬间的出站特征非常"扫描器"。4 是"够快又不显眼"的折中。
+    ADAPTER_MAX_CONCURRENCY: int = 4
+    # 喂给批量工具(httpx / naabu / nuclei)的目标数上限
+    ADAPTER_MAX_TARGETS: int = 2000
+    # 外部工具能带来的新增子域名上限。超出按字母序取前 N(随机截断会毁掉 diff)
+    ADAPTER_MAX_NEW_SUBDOMAINS: int = 5000
+    # 子域层级上限:超过判为第三方数据源拼出来的垃圾(如 a.b.c.d.example.com)
+    ADAPTER_MAX_SUB_DEPTH: int = 6
+    # 单个主机最多保留多少个技术指纹 / URL
+    ADAPTER_MAX_PRODUCTS_PER_HOST: int = 40
+    ADAPTER_MAX_URLS_PER_HOST: int = 20
+    # 工具定位 + 版本指纹的缓存秒数。太短会让每次扫描都 exec 十几次 -version。
+    ADAPTER_PROBE_TTL_SECONDS: int = 300
+
+    # ---- 主动扫描总闸与速率 ----
+    # 默认 false:装完就能用被动,主动扫描(端口/爬取/接管探测)必须显式打开。
+    ADAPTER_ACTIVE_ENABLED: bool = False
+    # 传给 naabu / httpx / katana / nuclei 的每秒请求数上限
+    ADAPTER_ACTIVE_RATE_LIMIT: int = 50
+    # 安全模式:拒绝 root-only 与高噪声用法(SYN 扫描 / ICMP 反查)。
+    # 关掉它之前请先读 docs/ADAPTERS.md §12 —— 那是"把自家出口 IP 打黑"的那条路。
+    ADAPTER_SAFE_MODE: bool = True
+    # 允许需要 root / 管理员权限的主动工具(SYN 扫描、Sn1per)
+    ADAPTER_ALLOW_ROOT_ACTIVE: bool = False
+
+    # ---- 重合功能替换 ----
+    # true 时:若某个 passive 子域名适配器**已就绪**(二进制存在 + 版本指纹通过),
+    # 则跳过内置的 crt.sh / CertSpotter / FOFA,子域清单完全由适配器提供。
+    # 收益是暴露面收敛(三个第三方请求 → 一个聚合器进程);风险是"适配器全挂则清单为空",
+    # 所以只在就绪探测通过时才跳过,且跳过会把 degraded 置回 true(绝不假装扫完)。
+    ADAPTER_REPLACE_BUILTIN_SUBDOMAINS: bool = False
+
+    # ---- 工具路径 ----
+    # 额外工具目录,会被**前置**到子进程的 PATH(便携版工具解到某目录时用)。
+    ADAPTER_BIN_DIR: str = ""
+    # 单项二进制覆盖,专治同名冲突。`httpx` 是最典型的:Python 的 httpx 包也会在
+    # PATH 上装一个 httpx.exe,而 ProjectDiscovery 的 httpx 才是我们要的。
+    SUBFINDER_BIN: str = ""
+    AMASS_BIN: str = ""
+    ASSETFINDER_BIN: str = ""
+    FINDOMAIN_BIN: str = ""
+    DNSX_BIN: str = ""
+    TLSX_BIN: str = ""
+    HTTPX_BIN: str = ""
+    NAABU_BIN: str = ""
+    NMAP_BIN: str = ""
+    WHATWEB_BIN: str = ""
+    WAFW00F_BIN: str = ""
+    KATANA_BIN: str = ""
+    NUCLEI_BIN: str = ""
+    SUBJACK_BIN: str = ""
+    GAU_BIN: str = ""
+    THEHARVESTER_BIN: str = ""
+    SPIDERFOOT_BIN: str = ""
+    GOWITNESS_BIN: str = ""
+    SN1PER_BIN: str = ""
+
+    # ---- 各工具自己的细项 ----
+    # naabu:true = 只用 Shodan InternetDB(一个包都不打目标),false = 真端口扫描。
+    # 这是本层唯一一个"同一个工具、两种曝光面"的开关,所以单独给一项。
+    NAABU_PASSIVE_ONLY: bool = True
+    NAABU_TOP_PORTS: int = 100
+    NAABU_EXCLUDE_CDN: bool = True
+    # nmap:每次扫描最多对多少个目标做服务版本探测(-sV 很慢,每个开放端口要多次探测)
+    NMAP_MAX_TARGETS: int = 25
+    # whatweb:每个目标要发十几次探测请求,是最贵的一个
+    WHATWEB_MAX_TARGETS: int = 50
+    # wafw00f:对每个目标会发若干次"带恶意 payload"的探测,而且严格串行
+    WAFW00F_MAX_TARGETS: int = 30
+    # katana 爬取深度
+    KATANA_DEPTH: int = 2
+    # gau 单次最多收多少条历史 URL
+    GAU_MAX_URLS: int = 2000
+    # theHarvester 的数据源(必须显式给,它没有默认源列表)
+    THEHARVESTER_SOURCES: str = "crtsh,certspotter,otx,urlscan,hackertarget"
+    # 截图:gowitness 第一次运行会下载一个 Chrome(几百 MB),必须明确同意才开
+    ADAPTER_SCREENSHOTS_ENABLED: bool = False
+    GOWITNESS_MAX_TARGETS: int = 50
+    # Sn1per:社区版是自定义 EULA(非 OSI 开源)、仅 Linux、需要 root
+    ADAPTER_SN1PER_ENABLED: bool = False
+    SN1PER_INSTALL_DIR: str = "/usr/share/sniper"
+
+    # ---- 被动 DNS 记忆(纯本地,零网络) ----
+    # 记下"这个域下我们曾经见过哪些主机名",本轮所有源都没给出时从记忆里补回来。
+    # 它解决的是 ASM 最严重的误报类型:"上游抖了"被误读成"资产少了 900 个"。
+    ADAPTER_DNS_MEMORY_ENABLED: bool = True
+    ADAPTER_DATA_DIR: str = "data/adapters"
+    # 超过这么多天没再出现就真的遗忘(否则清单只增不减,两年后就没意义了)
+    ADAPTER_DNS_MEMORY_RETAIN_DAYS: int = 180
+
+    # ---- 第三方数据源的 API key ----
+    # 全部可选:没有 key 时各工具会自己跳过需要 key 的源继续跑免费的(那是它们比
+    # 自研发现层强的地方之一)。key 以**环境变量**形式注入子进程,**绝不进 argv**
+    # —— argv 会进日志、进报告、进 /metrics。
+    SHODAN_API_KEY: str = ""
+    CENSYS_API_ID: str = ""
+    CENSYS_API_SECRET: str = ""
+    VIRUSTOTAL_API_KEY: str = ""
+    SECURITYTRAILS_API_KEY: str = ""
+    BINARYEDGE_API_KEY: str = ""
+    GITHUB_TOKEN: str = ""
+    URLSCAN_API_KEY: str = ""
+    CHAOS_KEY: str = ""
+    HUNTER_API_KEY: str = ""
 
 
 @lru_cache

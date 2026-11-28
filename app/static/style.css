@@ -298,3 +298,29 @@ pre.raw {
   .kv { grid-template-columns: 1fr; }
   .kv dt { margin-top: 6px; }
 }
+
+/* ---------- 外部工具适配层(1.1.0) ---------- */
+
+.adapter-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border);
+  font-size: 12px;
+}
+.adapter-bar .adapter-ok { color: var(--ok, #3fb950); font-weight: 600; }
+.adapter-bar .muted { color: var(--muted); }
+.adapter-missing {
+  flex-basis: 100%; margin-top: 8px; display: flex; flex-direction: column; gap: 6px;
+}
+.adapter-missing-row {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px;
+  padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--card-2, rgba(127, 127, 127, .06));
+}
+.adapter-missing-row code {
+  font-size: 11px; color: var(--muted); word-break: break-all;
+}
+
+/* 技术栈列：可能有很多指纹，限制宽度并允许折行，避免把表格撑爆 */
+.tech-cell { max-width: 260px; white-space: normal; word-break: break-word; font-size: 12px; }
+
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }

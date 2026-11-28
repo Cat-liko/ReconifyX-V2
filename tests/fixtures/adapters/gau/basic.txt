@@ -1,0 +1,5 @@
+https://api.example.com/v1/users?id=1
+https://api.example.com/backup/2023.sql
+http://www.example.com/index.html
+https://shop.example.com/cart
+https://evil.example.net/phish

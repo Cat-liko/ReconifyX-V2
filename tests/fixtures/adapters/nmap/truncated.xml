@@ -1,0 +1,37 @@
+<nmaprun scanner="nmap" version="7.94" xmloutputversion="1.05">
+    <host starttime="1750000000" endtime="1750000010">
+      <status state="up" reason="user-set"/>
+      <address addr="192.0.2.10" addrtype="ipv4"/>
+      <hostnames>
+        <hostname name="api.example.com" type="user"/>
+      </hostnames>
+      <ports>
+        <port protocol="tcp" portid="443">
+          <state state="open" reason="syn-ack" reason_ttl="53"/>
+          <service name="https" product="nginx" version="1.24.0" method="probed" conf="10">
+            <cpe>cpe:/a:igor:nginx:1.24.0</cpe>
+          </service>
+        </port>
+        <port protocol="tcp" portid="9">
+          <state state="closed" reason="reset"/>
+        </port>
+      </ports>
+    </host>
+    <host starttime="1750000000" endtime="1750000010">
+      <status state="up" reason="user-set"/>
+      <address addr="192.0.2.11" addrtype="ipv4"/>
+      <hostnames>
+        <hostname name="www.example.com" type="user"/>
+      </hostnames>
+      <ports>
+        <port protocol="tcp" portid="22">
+          <state state="open" reason="syn-ack" reason_ttl="53"/>
+          <service name="ssh" product="OpenSSH" version="8.2p1" method="probed" conf="10">
+            <cpe>cpe:/a:openbsd:openssh:8.2p1</cpe>
+          </service>
+        </port>
+        <port protocol="tcp" portid="9">
+          <state state="closed" reason="reset"/>
+        </port>
+      </ports>
+    </host>

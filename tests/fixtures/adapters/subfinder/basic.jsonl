@@ -1,0 +1,7 @@
+{"host": "api.example.com", "input": "example.com", "source": "crtsh"}
+{"host": "www.example.com", "input": "example.com", "source": "crtsh"}
+{"host": "*.wild.example.com", "input": "example.com", "source": "certspotter", "wildcard_certificate": true}
+{"host": "cdn.example.com", "input": "example.com", "sources": ["crtsh", "virustotal"]}
+{"host": "evil-example.com", "input": "example.com", "source": "threatcrowd"}
+{"host": "a.b.c.d.e.f.g.example.com", "input": "example.com", "source": "urlscan"}
+{"host": "bad_host.example.com", "input": "example.com", "source": "otx"}

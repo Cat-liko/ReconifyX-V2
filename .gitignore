@@ -36,3 +36,10 @@ data/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# 离线联调工具链（scripts/fake_tools.py --install ./tools 的产物，是本机生成的垫片）
+tools/
+
+# 适配层运行时状态（被动 DNS 记忆库、SpiderFoot 的独立数据目录）
+# 注：data/ 已经在上面被忽略，这一条是为了在 .gitignore 里显式说明适配层也写 data/
+data/adapters/

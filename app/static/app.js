@@ -620,6 +620,15 @@ function buildTabs() {
   }
   const hasIntel = (data.live_assets || []).some((a) => a.tls || a.security);
   if (hasIntel) tabs.push({ id: 'web', label: '证书与响应头', build: () => panelWeb(data) });
+  // 外部工具总账：只有真的启用了适配层才会出现（1.0 时代的旧结果没有这个字段）
+  if (data.enrichment && (data.enrichment.sources || []).length) {
+    tabs.push({
+      id: 'enrichment',
+      label: '外部工具',
+      count: data.enrichment.subdomains_added || undefined,
+      build: () => panelEnrichment(data.enrichment),
+    });
+  }
   if ((job.sources || []).length) tabs.push({ id: 'sources', label: '数据源', build: () => panelSources(job) });
   tabs.push({ id: 'diff', label: '对比', build: () => panelDiff() });
   tabs.push({ id: 'raw', label: '原始 JSON', build: () => panelRaw(job) });
@@ -805,17 +814,156 @@ function panelLive(data) {
     asset.status_code,
     { text: asset.title || '-', title: asset.title || '' },
     { text: asset.server || '-', cls: 'nowrap' },
+    // 技术指纹（1.1.0）：由外部工具（httpx -td / whatweb）补齐；空表示没跑或未识别
+    { text: (asset.tech || []).join(', ') || '-', cls: 'tech-cell' },
     tlsCell(asset.tls),
     asset.security ? pill(asset.security.grade, asset.security.score >= 75 ? 'ok' : asset.security.score >= 60 ? 'warning' : 'critical') : '-',
   ]);
   box.append(
     searchableTable(
-      ['URL', '状态', '标题', 'Server', '证书', '安全头'],
+      ['URL', '状态', '标题', 'Server', '技术栈', '证书', '安全头'],
       rows,
-      { placeholder: '过滤 URL / 标题 / Server…', empty: '没有存活资产' }
+      { placeholder: '过滤 URL / 标题 / Server / 技术栈…', empty: '没有存活资产' }
     )
   );
   return box;
+}
+
+// ==================== 渲染:外部工具适配层 ====================
+
+/**
+ * 外部工具总账。
+ *
+ * 三种状态必须分开显示，否则用户会误判环境：
+ *   ok       跑了并有产出   → 绿
+ *   未参与    没装 / 没启用  → 灰（什么都不用做）
+ *   降级      跑了但不可信   → 黄（要人看一眼）
+ */
+function panelEnrichment(enrichment) {
+  const box = el('div');
+  const routeNames = {
+    passive: '被动（第三方数据源 + DNS，不打目标的机器）',
+    both: '被动 + 主动（会直连目标主机）',
+    active: '仅主动',
+    none: '已关闭',
+  };
+  box.append(
+    kv([
+      ['路线', routeNames[enrichment.route] || enrichment.route || '-'],
+      [
+        '被动 DNS 记忆',
+        enrichment.dns_memory
+          ? `已知 ${fmtInt(enrichment.dns_memory.total_known)} · 补回 ${fmtInt(enrichment.dns_memory.recalled)} · 首次出现 ${fmtInt(enrichment.dns_memory.new_hosts)}`
+          : '未启用',
+      ],
+    ])
+  );
+
+  const stats = [
+    ['新增子域', enrichment.subdomains_added],
+    ['新增 IP', enrichment.assets_added],
+    ['存活端点', enrichment.endpoints_added],
+    ['历史 URL', enrichment.urls_found],
+    ['邮箱', enrichment.emails_found],
+    ['带指纹主机', enrichment.tech_hosts],
+  ].filter((pair) => pair[1]);
+  if (stats.length) {
+    const wrap = el('div', 'chips');
+    stats.forEach(([label, value]) => wrap.append(pill(`${label} ${fmtInt(value)}`, 'muted')));
+    box.append(wrap);
+  }
+
+  if (enrichment.note) box.append(el('div', 'empty', enrichment.note));
+
+  const sources = enrichment.sources || [];
+  if (!sources.length) {
+    box.append(el('div', 'empty', '本次没有调用任何外部工具（未安装 / 未启用 / 当前计划不使用）。'));
+    return box;
+  }
+
+  box.append(el('h2', null, '工具状态'));
+  box.append(
+    searchableTable(
+      ['工具', '能力', '路线', '状态', '条数', '耗时', '版本', '说明'],
+      sources.map((src) => {
+        const status = src.ok
+          ? pill('ok', 'ok')
+          : src.skipped
+            ? pill('未参与', 'muted')
+            : pill('降级', 'warning');
+        return [
+          { text: src.name, cls: 'mono' },
+          { text: src.capability || '-', cls: 'nowrap' },
+          { text: src.route || '-', cls: 'nowrap' },
+          status,
+          fmtInt(src.count),
+          src.duration_ms ? `${Math.round(src.duration_ms / 100) / 10}s` : '-',
+          { text: src.version || '-', cls: 'nowrap' },
+          { text: src.reason || (src.notes || []).join('; ') || '-', cls: 'mono' },
+        ];
+      }),
+      { placeholder: '过滤工具…', empty: '没有工具信息' }
+    )
+  );
+  if (enrichment.degraded) {
+    box.append(
+      el(
+        'div',
+        'empty',
+        '有外部工具跑了但结果不可信（超时 / 崩溃 / 输出被截断）。结果仍可使用，但可能不完整。'
+      )
+    );
+  }
+  return box;
+}
+
+/** 扫描卡片上的适配器就绪提示（数据来自 /api/adapters）。 */
+async function loadAdapterBar() {
+  const bar = $('adapterBar');
+  if (!bar) return;
+  let info;
+  try {
+    info = await api('/api/adapters');
+  } catch {
+    return; // 适配层不可用时静默隐藏，不打扰主流程
+  }
+  bar.replaceChildren();
+  if (!info || !info.enabled) {
+    bar.append(el('span', 'muted', '外部工具适配层：已关闭'));
+    return;
+  }
+  const ready = info.available_count || 0;
+  const enabled = info.enabled_count || 0;
+  const label = el(
+    'span',
+    ready ? 'adapter-ok' : 'muted',
+    `外部工具：${fmtInt(ready)}/${fmtInt(enabled)} 就绪（共 ${fmtInt(info.count)} 个适配器）`
+  );
+  bar.append(label);
+  bar.append(el('span', 'muted', ` · 路线 ${info.route}${info.active_enabled ? ' · 主动扫描已开' : ''}`));
+
+  const missing = (info.adapters || []).filter((row) => row.enabled && !row.available);
+  if (missing.length) {
+    const toggle = el('button', 'ghost small', '查看缺失的工具');
+    toggle.type = 'button';
+    toggle.addEventListener('click', () => {
+      const existing = bar.querySelector('.adapter-missing');
+      if (existing) {
+        existing.remove();
+        return;
+      }
+      const list = el('div', 'adapter-missing');
+      missing.forEach((row) => {
+        const item = el('div', 'adapter-missing-row');
+        item.append(el('span', 'mono', row.name));
+        item.append(el('span', 'muted', row.reason || ''));
+        if (row.install_hint) item.append(el('code', null, row.install_hint));
+        list.append(item);
+      });
+      bar.append(list);
+    });
+    bar.append(toggle);
+  }
 }
 
 function panelDns(dns) {
@@ -1185,6 +1333,13 @@ async function boot() {
       'error'
     );
     $('keyWrap').hidden = false;
+  }
+  // 适配器就绪状态独立加载：它失败不该影响扫描主流程，所以不放在上面的 try 里
+  $('adapterBar').hidden = false;
+  try {
+    await loadAdapterBar();
+  } catch (_) {
+    $('adapterBar').hidden = true;
   }
 }
 

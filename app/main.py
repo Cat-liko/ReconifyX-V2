@@ -64,6 +64,7 @@ from app.schemas.scan import (
     ScanJobCreate,
     ScanJobStatus,
     ScanResponse,
+    SourceHealth,
     UltraScanData,
     UltraScanResponse,
     utcnow_iso,
@@ -78,6 +79,11 @@ from app.services import (
     risk_service,
     takeover_service,
 )
+
+# 外部工具适配层(1.1.0)—— 只做"调用工具 + 合并结果",不改本模块的编排结构。
+# 设计见 docs/ADAPTERS.md,pipeline 里的每个 augment_* 都保证不抛异常。
+from app.services.adapters import dns_memory as adapter_dns_memory
+from app.services.adapters import pipeline as adapter_pipeline
 
 settings = get_settings()
 
@@ -225,17 +231,48 @@ async def _store_cached(key: str, payload: Any, degraded: bool) -> None:
 
 
 async def _run_discovery(domain_key: str):
-    """Basic:被动子域名发现 + DNS 情报(两条并发),产出 ScanData。"""
+    """Basic:被动子域名发现 + DNS 情报(两条并发),产出 ScanData。
+
+    1.1.0 增加的外部工具适配层只做两件事,插在原有两条并发之间:
+      a) **可选替换**:若配置了 `ADAPTER_REPLACE_BUILTIN_SUBDOMAINS` 且有一个
+         passive 子域名适配器**确认就绪**(二进制 + 版本指纹),跳过内置的
+         crt.sh / CertSpotter / FOFA —— 对外请求从"三个第三方 + 一个工具"收敛成
+         "一个成熟聚合器",暴露面更小;
+      b) **合并增强**:把外部工具发现的子域 / IP / 端口并进结果,并在
+         `enrichment` 里如实记录每个工具的健康状态。
+     两步都不会抛异常(见 app/services/adapters/pipeline.py)。
+    """
+    replaced_by = await adapter_pipeline.builtin_replacement(settings)
+
     (subdomains, assets, degraded, sources), dns_intel = await asyncio.gather(
-        basic.discover(domain_key, settings),
+        basic.discover(
+            domain_key, settings, skip_backbone_sources=bool(replaced_by)
+        ),
         dns_service.collect(domain_key, settings),
     )
+
+    if replaced_by:
+        # 如实登记"内置源这次没跑,由谁替代" —— 用户看清单时必须知道数据来自谁
+        sources = list(sources or []) + [
+            SourceHealth(
+                name="builtin-subdomains",
+                ok=False,
+                count=0,
+                detail=f"replaced by adapter: {replaced_by}",
+            )
+        ]
+
+    enrichment, subdomains, assets, sources, degraded = await adapter_pipeline.augment_passive(
+        domain_key, subdomains, assets, degraded, sources, settings
+    )
+
     data = ScanData(
         total_found=len(subdomains),
         subdomains=subdomains,
         total_assets=len(assets),
         assets=assets,
         dns=dns_intel,
+        enrichment=enrichment,
     )
     data.risk = risk_service.assess(data)
     await _store_cached(domain_key, (data, degraded, sources), degraded)
@@ -270,12 +307,30 @@ async def _run_pro_discovery(domain_key: str):
         audit_service.audit_email_security_full(domain_key, base.subdomains, settings),
     )
 
+    # 外部工具主动增强:技术指纹 / 端口 / TLS SAN 扩张 / 历史 URL / OSINT。
+    # `live_assets` 是本次新造的对象,可以就地补 `tech`;`base.enrichment` 来自缓存,
+    # 必须深拷贝 —— 否则会改掉缓存里 Basic 结果的那一份。
+    enrichment, subdomains, assets, live_assets, sources, degraded = (
+        await adapter_pipeline.augment_active(
+            domain_key,
+            base.subdomains,
+            base.assets,
+            live_assets,
+            base.enrichment.model_copy(deep=True) if base.enrichment else None,
+            degraded,
+            sources,
+            settings,
+            band="pro",
+        )
+    )
+
     data = ProScanData(
-        total_found=base.total_found,
-        subdomains=base.subdomains,
-        total_assets=base.total_assets,
-        assets=base.assets,
+        total_found=len(subdomains),
+        subdomains=subdomains,
+        total_assets=len(assets),
+        assets=assets,
         dns=base.dns,
+        enrichment=enrichment,
         total_live=len(live_assets),
         live_assets=live_assets,
         probe_complete=probe_complete,
@@ -312,12 +367,31 @@ async def _run_ultra_discovery(domain_key: str):
         cname_fanout, probe_bodies, settings
     )
 
+    # 外部工具增强(Ultra = Pro 阶段 + 接管阶段,与上面的支线结构一一对应)
+    enrichment, subdomains, assets, live_assets, sources, degraded = (
+        await adapter_pipeline.augment_active(
+            domain_key,
+            base.subdomains,
+            base.assets,
+            live_assets,
+            base.enrichment.model_copy(deep=True) if base.enrichment else None,
+            degraded,
+            sources,
+            settings,
+            band="ultra",
+        )
+    )
+    enrichment, subdomains = await adapter_pipeline.augment_takeover(
+        domain_key, subdomains, enrichment, settings
+    )
+
     data = UltraScanData(
-        total_found=base.total_found,
-        subdomains=base.subdomains,
-        total_assets=base.total_assets,
-        assets=base.assets,
+        total_found=len(subdomains),
+        subdomains=subdomains,
+        total_assets=len(assets),
+        assets=assets,
         dns=base.dns,
+        enrichment=enrichment,
         total_live=len(live_assets),
         live_assets=live_assets,
         probe_complete=probe_complete,
@@ -704,6 +778,11 @@ STATIC_DIR = _static_dir()
 async def lifespan(_app: FastAPI):
     quiet_windows_reset_noise()
     await history.init()
+    # 被动 DNS 记忆:建库。失败只记日志并自我停用 —— 记忆是增强,不能拖死服务。
+    try:
+        await adapter_dns_memory.get_store(settings).init()
+    except Exception:  # noqa: BLE001
+        logger.warning("adapter dns memory init failed", exc_info=True)
     METRICS.gauge(
         "reconifyx_build_info", 1, version=settings.VERSION, project=settings.PROJECT_NAME
     )
@@ -712,6 +791,10 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         await history.close()
+        try:
+            await adapter_dns_memory.get_store(settings).close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 app = FastAPI(
@@ -859,6 +942,11 @@ def _api_meta() -> ApiMeta:
             "job_ttl_seconds": settings.JOB_TTL_SECONDS,
             "cache_ttl_seconds": settings.CACHE_TTL_SECONDS,
             "cache_stale_max_seconds": settings.CACHE_STALE_MAX_SECONDS,
+            # 外部工具适配层的成本上限(见 docs/ADAPTERS.md §12)
+            "adapter_max_targets": settings.ADAPTER_MAX_TARGETS,
+            "adapter_max_new_subdomains": settings.ADAPTER_MAX_NEW_SUBDOMAINS,
+            "adapter_timeout_seconds": settings.ADAPTER_TIMEOUT_SECONDS,
+            "adapter_active_enabled": bool(settings.ADAPTER_ACTIVE_ENABLED),
         },
     )
 
@@ -867,6 +955,43 @@ def _api_meta() -> ApiMeta:
 async def api_meta():
     """给 WebUI / CLI 的能力与限额元信息。前端据此渲染计划卡片与鉴权输入框。"""
     return _api_meta()
+
+
+# 强制重新探测工具可用性的最小间隔。版本探测要 exec 十几个子进程,不能让一个
+# 未鉴权的端点被反复触发(它会拉起真实进程)。缓存本身是 300s,这里再兜一道。
+_ADAPTER_PROBE_MIN_INTERVAL = 60.0
+_last_adapter_probe = 0.0
+
+
+@app.get("/api/adapters", tags=["meta"])
+async def api_adapters(refresh: bool = Query(False, description="强制重新探测工具可用性")):
+    """外部工具适配层的能力矩阵 + 实际可用性。
+
+    这是"这个功能到底装没装好"的唯一权威答案:前端面板与 `reconifyx tools`
+    都读它。字段里的 `reason` 是一句可以直接照做的话(缺哪个二进制、需要什么 key、
+    或者"PATH 上那个 httpx 是 Python 的")。
+    """
+    global _last_adapter_probe
+    force = bool(refresh) and (time.time() - _last_adapter_probe) > _ADAPTER_PROBE_MIN_INTERVAL
+    if force:
+        _last_adapter_probe = time.time()
+
+    rows = await adapter_pipeline.adapter_health(settings, force=force)
+    return {
+        "status": "ok",
+        "enabled": bool(settings.ADAPTERS_ENABLED),
+        "route": str(settings.ADAPTER_ROUTE),
+        "active_enabled": bool(settings.ADAPTER_ACTIVE_ENABLED),
+        "safe_mode": bool(settings.ADAPTER_SAFE_MODE),
+        "replace_builtin": bool(settings.ADAPTER_REPLACE_BUILTIN_SUBDOMAINS),
+        "dns_memory_enabled": bool(settings.ADAPTER_DNS_MEMORY_ENABLED),
+        "count": len(rows),
+        "enabled_count": sum(1 for row in rows if row.get("enabled")),
+        "available_count": sum(
+            1 for row in rows if row.get("enabled") and row.get("available")
+        ),
+        "adapters": rows,
+    }
 
 
 # ---------------- 健康检查与指标 ----------------

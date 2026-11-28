@@ -176,3 +176,61 @@ Ultra:  ensure_discovery ──┬─ probe_with_bodies ─┐
 - `build_payload`：落盘 / 导出 / diff 共用的结果 dict；
 - `_probe_coverage_note`：Pro 与 Ultra 的覆盖度文案；
 - `_is_fofa_noise` → `publicsuffix.embedded_registrable_domain`：噪声判定只有一处规则。
+
+## 12. 外部工具适配层（1.1.0）
+
+1.0 的发现层是自建的（crt.sh + CertSpotter + FOFA），有三个真实短板：证书透明度看不到
+没签过证书的名字、技术指纹只有 FOFA 一家、探活是自研的轻量 HTTP。社区里这些能力早就被
+做透了。
+
+1.1 的做法不是重写，而是在管线**外面**加一层"翻译官"：每个外部工具一个适配器文件，
+对外只暴露 `run(target, options) -> AdapterResult`。完整设计见
+[`docs/ADAPTERS.md`](ADAPTERS.md)。
+
+### 三条约束（写进代码，不靠自觉）
+
+1. **不改 `risk_service.py` 的评分逻辑**。适配器的新信号只通过已有字段进入评分视野
+   （`assets[].products`、`live_assets[].tech`、`enrichment`），权重调整是独立决策。
+2. **不改编排结构**。`_run_discovery` / `_run_pro_discovery` / `_run_ultra_discovery`
+   各只多一处"调用 + 元组重绑定"，`asyncio.gather` 与"墙钟取 max"的设计原样保留。
+3. **`run()` 永不抛异常**。适配器是增强，它挂掉不能让一次扫描 500。
+
+### 降级语义扩了一层，但没有弄脏原来的
+
+1.0 的 `degraded` 只有一种含义：骨干数据源全挂。适配层引入后，一个工具"没装"是常态，
+   不能因此把整次扫描标成 degraded —— 那会让这个信号彻底失效。所以拆成三态：
+
+| 状态 | `ok` | `skipped` | `degraded` | 含义 | 用户动作 |
+|---|---|---|---|---|---|
+| 正常 | ✅ | | | 跑通并解析出数据 | 无 |
+| 降级 | | | ✅ | 超时 / 崩溃 / 输出超标 / 解析失败 | 看 `degraded_reason` |
+| 未参与 | | ✅ | | 没装 / 未启用 / 需要 root 或 key | **什么都不用做** |
+
+**"没装工具"不算降级**，这是这一层最重要的一条判断：`degraded` 在本项目里意味着
+"结果可能严重缺失"，把两者混在一起，用户会开始无意识地忽略它。
+
+### 成本与暴露面
+
+三个全局上限（`ADAPTER_TIMEOUT_SECONDS` / `ADAPTER_MAX_OUTPUT_BYTES` /
+`ADAPTER_MAX_CONCURRENCY`）与四道闸（主动路线总闸、root 闸、安全模式、API key 闸）。
+所有"随目标数量增长"的动作都有显式上限，理由与 §7 一致。
+
+主动扫描默认**关闭**（`ADAPTER_ACTIVE_ENABLED=false`）：装完就能用被动，主动要显式打开。
+nmap 固定 `-T2 --version-light`，nuclei 只允许 `takeover` 标签并 `-ni`（关掉向第三方
+OOB 服务器登记资产）—— 对一个"检查自家服务器安全性"的工具，把自己的出口 IP 打黑或者把
+资产信息广播出去，都是不可接受的副作用。
+
+### 被动 DNS 记忆
+
+一个本地 SQLite 记下"这个域下我们曾经见过哪些主机名"。它解决 ASM 最严重的误报类型：
+
+    周一 1200 个子域 → 周二 300 个（上游抖了，不是资产少了）
+
+本轮所有源都没给出时从记忆里补回来，并在 `enrichment.dns_memory.recalled` 标出补了多少。
+`first_seen` 同时就是变更信号：`new_hosts` = 今天首次出现。
+
+### 一个可验证的不变量
+
+`ADAPTERS_ENABLED=false` 时，扫描输出与 1.0 **完全一致**（只有多出的 `enrichment=null`）。
+这条由 `tests/test_adapter_pipeline.py::TestDisabledIsIdentity` 断言 —— 它是"只加一层、
+不动原逻辑"最硬的证据。

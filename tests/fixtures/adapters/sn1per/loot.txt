@@ -1,0 +1,6 @@
+# file: domains/example.com.txt
+www.example.com
+api.example.com
+
+# file: nmap/nmap-example.com.xml
+<?xml version="1.0"?><nmaprun scanner="nmap" version="7.94"><host><status state="up"/><address addr="192.0.2.10" addrtype="ipv4"/><hostnames><hostname name="api.example.com" type="user"/></hostnames><ports><port protocol="tcp" portid="443"><state state="open"/><service name="https" product="nginx" version="1.24.0"/></port></ports></host></nmaprun>

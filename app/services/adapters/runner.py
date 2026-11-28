@@ -1,0 +1,433 @@
+"""外部子进程执行器 —— 超时、输出上限、进程树回收、环境净化。
+
+为什么不用 `subprocess.run(..., timeout=)` / `check_output`
+----------------------------------------------------------
+三条都踩过:
+
+  1. **`timeout=` 只等进程退出,不管 pipe**。一个不停输出的子进程可以靠 pipe 反压把
+     父进程的读取端永久挂住;`timeout` 触发时 `subprocess` 还会先 kill 再 `communicate()`,
+     在 Windows 上偶发死锁(读到 stream 已关闭)。
+  2. **`check_output` 先收全部再返回**。一个吐 2 GB 的坏二进制会先把内存吃光 ——
+     本项目的目标机是"用户自己的笔记本",OOM 就是事故。
+  3. **`shell=True`**。目标域名是攻击者可控值,拼进 shell 字符串等于开放命令注入。
+
+本模块用 `asyncio.create_subprocess_exec` + **边读边计数**,读满上限立即 kill,
+超时也 kill 整棵进程树。两条 stream 并发读取,避免经典的单 pipe 死锁。
+
+环境变量白名单
+--------------
+外部工具是第三方代码。全量继承环境意味着本进程里任何 `AWS_SECRET_ACCESS_KEY` /
+`GITHUB_TOKEN` / `DATABASE_URL` 都会漏给它。默认最小权限:只给能跑起来所必需的,
+再加代理(否则企业网里工具全连不上)。
+"""
+
+import asyncio
+import os
+import shutil
+import signal
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+#: 单次 read 的块大小。64 KiB 是 pipe buffer 的常见上限附近,再大也不会更快。
+_READ_CHUNK = 64 * 1024
+
+#: stderr 单独限 64 KiB。它只用来解释"为什么失败",不需要全量。
+_STDERR_MAX_BYTES = 64 * 1024
+
+#: kill 之后等进程真正消失的宽限时间。超过就放弃等待(不阻塞管线)。
+_KILL_GRACE_SECONDS = 5.0
+
+#: 白名单:子进程能拿到的父进程环境变量(大小写都保留,Windows 不区分但两者都可能存在)
+_ENV_WHITELIST = (
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TZ",
+    "USER",
+    "USERNAME",
+    "LOGNAME",
+    "SHELL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+)
+
+#: 代理:企业网里没有它,所有外部工具会"连不上",用户会误以为工具坏了
+_PROXY_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+)
+
+#: 恒定注入:关掉颜色 / 关掉 Python 的编码坑 / 关掉交互式提问
+_CONST_ENV = {
+    "NO_COLOR": "1",
+    "CLICOLOR": "0",
+    "TERM": "dumb",
+    "PYTHONIOENCODING": "utf-8",
+    "PYTHONUNBUFFERED": "1",
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+}
+
+#: 第三方数据源的 API key 环境变量名。
+#:
+#: 为什么必须单独列出来:我们对子进程用的是**白名单**环境(见模块 docstring),
+#: 而大多数工具只从环境变量读 key。如果不在白名单里,用户在 shell 里
+#: `export SHODAN_API_KEY=...` 之后跑扫描,key 会被我们默默剥掉 —— 表现是
+#: "怎么一个子域都没有",而且没有任何报错。这类故障极难查,所以宁可显式列全。
+_KEY_ENV_NAMES = (
+    "SHODAN_API_KEY",
+    "CENSYS_API_ID",
+    "CENSYS_API_SECRET",
+    "VIRUSTOTAL_API_KEY",
+    "VT_API_KEY",
+    "SECURITYTRAILS_API_KEY",
+    "BINARYEDGE_API_KEY",
+    "GITHUB_TOKEN",
+    "URLSCAN_API_KEY",
+    "CHAOS_KEY",
+    "HUNTER_API_KEY",
+    "FOFA_EMAIL",
+    "FOFA_KEY",
+    "SPYSE_API_TOKEN",
+    "FB_APP_ID",
+    "FB_APP_SECRET",
+    "PDCP_API_KEY",
+)
+
+#: Windows 上禁止弹控制台窗口。本项目会以 exe 形态双击运行,弹一堆黑窗不可接受。
+_CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
+@dataclass
+class CommandResult:
+    """一次子进程调用的结果。**不含**任何解码后的业务判断。"""
+
+    argv: List[str]
+    returncode: Optional[int] = None
+    stdout: str = ""
+    stderr: str = ""
+    timed_out: bool = False
+    truncated: bool = False
+    duration_ms: int = 0
+    error: Optional[str] = None
+
+
+class _Buffers:
+    """读缓冲。可变对象,超时被取消时仍能取回已读到的部分。"""
+
+    __slots__ = ("stdout", "stderr", "truncated", "hit_cap")
+
+    def __init__(self) -> None:
+        self.stdout = bytearray()
+        self.stderr = bytearray()
+        self.truncated = False
+        self.hit_cap = False
+
+
+def _build_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """组装子进程环境:白名单继承 + 恒定项 + 调用方追加(API key 在这里进)。"""
+    env: Dict[str, str] = {}
+    source = os.environ
+    for key in _ENV_WHITELIST + _PROXY_VARS + _KEY_ENV_NAMES:
+        value = source.get(key)
+        if value:
+            env[key] = value
+    env.update(_CONST_ENV)
+
+    # ADAPTER_BIN_DIR 前置到 PATH:用户把便携版工具解到某个目录时,不需要改系统 PATH
+    extra_path = (source.get("ADAPTER_BIN_DIR") or "").strip()
+    if extra_path:
+        env["PATH"] = extra_path + os.pathsep + env.get("PATH", "")
+
+    for key, value in (extra or {}).items():
+        if value:
+            env[str(key)] = str(value)
+    return env
+
+
+# ---------------------------------------------------------------------------
+# 一次性工作目录
+# ---------------------------------------------------------------------------
+
+
+def make_workdir(prefix: str = "reconifyx-adapter-") -> str:
+    """建一次性工作目录。
+
+    为什么必须隔离:whatweb / spiderfoot / gowitness 这类工具默认往 cwd 或 $HOME
+    丢文件。用固定路径在并发扫描时会互相覆盖(同一域名被 Basic+Pro 同时扫是常态),
+    写用户 home 更是不可接受。
+    """
+    return tempfile.mkdtemp(prefix=prefix)
+
+
+def drop_workdir(path: str) -> None:
+    """删除工作目录。失败静默:临时目录残留不该影响扫描结果。"""
+    if not path:
+        return
+    shutil.rmtree(path, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 进程管理
+# ---------------------------------------------------------------------------
+
+
+def _spawn_kwargs() -> Dict[str, Any]:
+    """平台相关的 spawn 参数。
+
+    POSIX 用 `start_new_session` 让子进程自成一个进程组 —— kill 时能整组回收,
+    否则 `sh -c "a | b"` 形态会留下孤儿进程继续跑(继续打目标,用户却以为扫完了)。
+    """
+    kwargs: Dict[str, Any] = {
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = _CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    return kwargs
+
+
+async def _kill_tree(proc: asyncio.subprocess.Process) -> None:
+    """回收整棵进程树。永远不抛异常 —— 清理失败不能盖掉真正的原因。"""
+    if proc.returncode is not None:
+        return
+
+    # Windows: taskkill /T 是唯一可靠的"连同子进程一起杀"的方式。
+    # 顺序很重要 —— 先 taskkill,它会把整棵树带走;之后再 proc.kill() 兜底。
+    if os.name == "nt":
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/PID",
+                str(proc.pid),
+                "/T",
+                "/F",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=_CREATE_NO_WINDOW,
+            )
+            await asyncio.wait_for(killer.wait(), 3.0)
+        except Exception:  # noqa: BLE001 - 没有 taskkill 就退化成单进程 kill
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:  # noqa: BLE001
+            pass
+
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        await asyncio.wait_for(proc.wait(), _KILL_GRACE_SECONDS)
+    except Exception:  # noqa: BLE001 - 放弃等待,不让一次清理拖住管线
+        pass
+
+    # 显式关闭 transport。
+    # 不关的话:进程对象被 GC 时,`BaseSubprocessTransport.__del__` 会
+    # `loop.call_soon(...)`;如果那时事件循环已经关闭(测试、或服务关停),
+    # 就会抛 "Event loop is closed" 的无关警告。这里提前收尾,GC 就没事可做。
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        try:
+            transport.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _pump(proc: asyncio.subprocess.Process, buf: _Buffers, max_bytes: int) -> None:
+    """并发读 stdout / stderr,边读边计数。
+
+    任一 stream 读满上限 → **立即置标记并 kill**,让另一条 stream 尽快 EOF。
+    不这么做的话:被截断的那条不再读、子进程写不进去而阻塞、另一条永远等不到 EOF,
+    整体只能靠超时收场 —— 而超时会把已经读到的好数据一起丢掉。
+    """
+
+    async def drain(stream: Any, store: bytearray, limit: int) -> None:
+        while True:
+            chunk = await stream.read(_READ_CHUNK)
+            if not chunk:
+                return
+            room = limit - len(store)
+            if room <= 0:
+                buf.truncated = True
+                buf.hit_cap = True
+                await _kill_tree(proc)
+                return
+            store.extend(chunk[:room])
+            if len(chunk) > room:
+                buf.truncated = True
+                buf.hit_cap = True
+                await _kill_tree(proc)
+                return
+
+    await asyncio.gather(
+        drain(proc.stdout, buf.stdout, max_bytes),
+        drain(proc.stderr, buf.stderr, _STDERR_MAX_BYTES),
+    )
+
+
+def _decode(raw: bytes) -> str:
+    """按 UTF-8 解,坏字节替换而不是抛异常。
+
+    工具输出编码是外部输入:中文 Windows 上 Python 工具默认 cp936,某些工具还会输出
+    Latin-1 的证书主体。解不动就替换 —— 丢几个字符远好过整条结果 failed。
+    """
+    return (raw or b"").decode("utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------------------
+# 主入口
+# ---------------------------------------------------------------------------
+
+
+async def execute(
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    max_bytes: int,
+    cwd: Optional[str] = None,
+    env_extra: Optional[Dict[str, str]] = None,
+) -> CommandResult:
+    """执行一个外部命令。**永不抛异常**,所有问题都落在返回值里。
+
+    这是整个适配层唯一的外部命令出口 —— 测试只需要 mock 这一个函数,就能让任意
+    适配器在离线下"跑起来"(见 docs/ADAPTERS.md §15)。
+    """
+    argv_list = [str(a) for a in argv]
+    started = time.perf_counter()
+
+    def elapsed() -> int:
+        return int((time.perf_counter() - started) * 1000)
+
+    if not argv_list:
+        return CommandResult(argv=[], error="empty command line", duration_ms=elapsed())
+
+    buf = _Buffers()
+    proc: Optional[asyncio.subprocess.Process] = None
+    timed_out = False
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv_list,
+            cwd=cwd or None,
+            env=_build_env(env_extra),
+            **_spawn_kwargs(),
+        )
+    except FileNotFoundError:
+        return CommandResult(
+            argv=argv_list,
+            error=f"executable not found at run time: {argv_list[0]}",
+            duration_ms=elapsed(),
+        )
+    except OSError as exc:
+        return CommandResult(
+            argv=argv_list,
+            error=f"failed to start process: {type(exc).__name__}: {exc}",
+            duration_ms=elapsed(),
+        )
+    except Exception as exc:  # noqa: BLE001 - 任何 spawn 异常都不该炸管线
+        return CommandResult(
+            argv=argv_list,
+            error=f"failed to start process: {type(exc).__name__}",
+            duration_ms=elapsed(),
+        )
+
+    try:
+        try:
+            await asyncio.wait_for(_pump(proc, buf, max(1024, max_bytes)), timeout)
+            # stream 已 EOF,进程退出应该几乎瞬时;仍给宽限防止极端情况挂住
+            try:
+                await asyncio.wait_for(proc.wait(), _KILL_GRACE_SECONDS)
+            except asyncio.TimeoutError:
+                timed_out = True
+                await _kill_tree(proc)
+        except asyncio.TimeoutError:
+            timed_out = True
+            await _kill_tree(proc)
+    except asyncio.CancelledError:
+        # 上层被取消(客户端断开 / 服务关停):一定要把子进程带走,否则它继续打目标
+        await _kill_tree(proc)
+        raise
+    except Exception as exc:  # noqa: BLE001
+        await _kill_tree(proc)
+        return CommandResult(
+            argv=argv_list,
+            returncode=proc.returncode,
+            stdout=_decode(bytes(buf.stdout)),
+            stderr=_decode(bytes(buf.stderr)),
+            truncated=buf.truncated,
+            duration_ms=elapsed(),
+            error=f"execution failed: {type(exc).__name__}: {exc}",
+        )
+
+    result = CommandResult(
+        argv=argv_list,
+        returncode=proc.returncode,
+        stdout=_decode(bytes(buf.stdout)),
+        stderr=_decode(bytes(buf.stderr)),
+        timed_out=timed_out,
+        truncated=buf.truncated,
+        duration_ms=elapsed(),
+    )
+    if timed_out and not result.stdout and not result.stderr:
+        result.error = f"timed out after {timeout:g}s (no output)"
+    return result
+
+
+def which(name: str, extra_dir: str = "") -> Optional[str]:
+    """在 PATH(+ ADAPTER_BIN_DIR)里找可执行文件。"""
+    if not name:
+        return None
+    if extra_dir:
+        candidate = Path(extra_dir) / name
+        if candidate.is_file():
+            return str(candidate)
+        for suffix in (".exe", ".cmd", ".bat"):
+            candidate = Path(extra_dir) / (name + suffix)
+            if candidate.is_file():
+                return str(candidate)
+    found = shutil.which(name)
+    return found or None
+
+
+def python_ok() -> bool:
+    """Python 解释器是否可用(theHarvester / SpiderFoot / sn1per 依赖它)。"""
+    return bool(sys.executable) and Path(sys.executable).is_file()

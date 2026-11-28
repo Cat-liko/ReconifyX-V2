@@ -60,6 +60,40 @@ ReconifyX 用三条逐层加深的管线回答这四个问题，并把"数据可
 所有计划都会额外产出**风险总账**（0-100 加权分 + A-F 等级 + 按严重度排序的聚合项），
 Ultra 与 Pro 的结果还能和该域名的上一次扫描做**差异对比**。
 
+## 外部工具适配层（1.1.0）
+
+自建的发现层有三个短板：证书透明度看不到没签过证书的名字、技术指纹只有 FOFA 一家、
+探活是轻量的自研实现。1.1 的做法不是重写，而是在管线**外面**加一层"翻译官"：
+
+**19 个开源 ASM 工具的适配器**，每个工具一个文件，对外只暴露
+`run(target, options) -> AdapterResult`。评分逻辑与管线编排一行不改。
+
+| 路线 | 说明 | 工具 |
+|---|---|---|
+| **被动** `passive` | 一个包都不打目标，只查第三方数据源 | subfinder、amass、assetfinder、findomain、gau、theHarvester、SpiderFoot |
+| **解析** `dns` | 只打 DNS（查询目标的权威 NS） | dnsx、tlsx（证书 SAN 反推隐藏子域） |
+| **主动** `active` | TCP/UDP 直连目标主机 | httpx、naabu、nmap、whatweb、wafw00f、katana、nuclei（仅 takeover 模板）、subjack、gowitness、Sn1per |
+
+```bash
+reconifyx tools                            # 哪些工具就绪、哪些没装、怎么装
+reconifyx scan example.com                 # 默认:被动路线,零暴露
+reconifyx scan example.com --active        # 加上主动扫描（会直连目标）
+reconifyx scan example.com --tools subfinder,dnsx --route both
+reconifyx scan example.com --no-adapters   # 完全关闭,输出与 1.0 一致
+```
+
+设计要点（详见 [`docs/ADAPTERS.md`](docs/ADAPTERS.md)）：
+
+- **默认零成本**：装了就跑，没装什么都不做（不报错、不降级）；
+- **主动扫描默认关闭**：`ADAPTER_ACTIVE_ENABLED=false`，要显式打开；
+- **三态降级**：把"没装"(skipped) / "跑了但不可信"(degraded) / "正常" 分开，不让
+  "没装工具"污染 `degraded` 这个信号；
+- **同名不同程序**：PATH 上的 `httpx` 可能是 Python 的 httpx 包，适配层用版本指纹
+  识别出来并明确告诉你（`HTTPX_BIN` 可指定真实路径）；
+- **被动 DNS 记忆**：本地 SQLite 记住曾见过的主机名，上游抖动时从记忆里补回，
+  避免把"上游挂了"误读成"资产少了 900 个"；
+- **可验证的不变量**：`ADAPTERS_ENABLED=false` 时输出与 1.0 完全一致（有测试断言）。
+
 ## 不只是网页
 
 ```bash
@@ -173,6 +207,14 @@ print(data.total_found, data.total_live, data.risk.risk_score)
 | `PROBE_TLS_ENABLED` / `PROBE_TLS_MAX_TARGETS` | `true` / `200` | 证书情报开关与成本上限 |
 | `HISTORY_ENABLED` / `HISTORY_DB_PATH` | `true` / `data/reconifyx.db` | 扫描历史（SQLite），用于 diff |
 | `RESULT_DIR` | `res` | 结果 JSON 落盘目录 |
+| `ADAPTERS_ENABLED` | `true` | 外部工具适配层总开关。关掉时输出与 1.0 完全一致 |
+| `ADAPTER_ROUTE` | `passive` | `passive` / `both` / `active` / `none` |
+| `ADAPTER_ACTIVE_ENABLED` | `false` | 主动扫描总闸（端口/爬取/接管探测） |
+| `ADAPTER_REPLACE_BUILTIN_SUBDOMAINS` | `false` | 用就绪的子域名工具**替换**内置 crt.sh/CertSpotter/FOFA |
+| `ADAPTER_BIN_DIR` | 空 | 额外工具目录，前置到子进程 `PATH` |
+| `ADAPTER_TIMEOUT_SECONDS` / `ADAPTER_MAX_OUTPUT_BYTES` / `ADAPTER_MAX_CONCURRENCY` | `120` / `32 MiB` / `4` | 单个外部工具的成本上限 |
+| `ADAPTER_DNS_MEMORY_ENABLED` / `ADAPTER_DATA_DIR` | `true` / `data/adapters` | 被动 DNS 记忆（本地 SQLite，零网络） |
+| `SHODAN_API_KEY` 等 | 空 | 第三方数据源的 key，全部可选；以环境变量注入子进程，不进命令行 |
 
 完整清单见 [`app/core/config.py`](app/core/config.py) —— 每一项都带中文注释说明为什么存在。
 

@@ -192,6 +192,70 @@ class RiskSummary(BaseModel):
     )
 
 
+# ==================== 外部工具适配层(1.1.0) ====================
+
+# 这一块是**纯增量**:所有字段都有默认值,旧客户端忽略它即可。
+# 为什么不把外部工具的产出直接混进 subdomains / assets:
+#   用户必须能一眼分清"这个数字是 ReconifyX 自己算的"还是"某个外部工具给的",
+#   否则工具挂了、工具给出脏数据时,没人能判断清单为什么变短了。
+#   所以外部贡献单独成表,同时在合并时**真的**把新子域并进 subdomains
+#   (否则适配层就只是个装饰品),两边都如实记录。
+
+
+class EnrichmentSource(BaseModel):
+    """单个外部工具本次调用的健康状态。字段与 adapters.AdapterResult 对齐。"""
+
+    name: str = Field(..., description="适配器名,如 subfinder")
+    capability: str = Field(..., description="能力:subdomain / dns / http / tech / takeover …")
+    route: str = Field(..., description="曝光面:passive / dns / active")
+    ok: bool = Field(False, description="是否真的产出了可解析数据")
+    skipped: bool = Field(False, description="根本没跑(未启用 / 没装 / 需要 root)")
+    degraded: bool = Field(False, description="跑了但结果不可信")
+    reason: Optional[str] = Field(None, description="跳过或降级的原因(英文)")
+    count: int = Field(0, description="贡献的观测条数")
+    duration_ms: int = Field(0, description="本次调用耗时(毫秒)")
+    version: Optional[str] = Field(None, description="工具版本")
+    notes: List[str] = Field(default_factory=list, description="人读补充说明")
+
+
+class DnsMemorySummary(BaseModel):
+    """被动 DNS 记忆库的本轮增量。
+
+    它是"风险变化监控"最便宜的实现:不依赖两次扫描的 diff,记忆库自己有时间轴。
+    `new_hosts` 就是"本次首次出现"—— 在 ASM 里这几乎总意味着"有人刚上线了东西"。
+    """
+
+    total_known: int = Field(0, description="记忆库里该域已知的主机总数")
+    recalled: int = Field(0, description="本轮从记忆库补回的主机数(在线源没给出的)")
+    new_hosts: int = Field(0, description="本轮首次出现的主机数(first_seen = 今天)")
+
+
+class EnrichmentReport(BaseModel):
+    """一次扫描里外部工具适配层的总账。
+
+    `enabled=False` 表示适配层整体关闭 —— 此时其余字段全为默认值,且整份报告与
+    1.0 的输出**完全一致**(这是"只加一层、不动原逻辑"的可验证证据)。
+    """
+
+    enabled: bool = Field(False, description="适配层是否启用")
+    route: str = Field("passive", description="本次生效的路线模式:passive / both / active / none")
+    sources: List[EnrichmentSource] = Field(
+        default_factory=list, description="每个被调用(或本应调用)的工具的健康状态"
+    )
+    subdomains_added: int = Field(0, description="外部工具带来的新增子域名数")
+    assets_added: int = Field(0, description="外部工具带来的新增 IP 资产数")
+    endpoints_added: int = Field(0, description="外部工具带来的新增存活端点(URL/状态码)")
+    urls_found: int = Field(0, description="收集到的历史 / 爬取 URL 总数")
+    emails_found: int = Field(0, description="OSINT 源收集到的邮箱数")
+    tech_hosts: int = Field(0, description="被补上技术指纹的主机数")
+    truncated: bool = Field(False, description="是否因上限截断了新增项")
+    degraded: bool = Field(False, description="是否有工具跑了但结果不可信")
+    note: str = Field("", description="覆盖度 / 截断的人读说明(英文)")
+    dns_memory: Optional[DnsMemorySummary] = Field(
+        None, description="被动 DNS 记忆库增量(关闭时为 None)"
+    )
+
+
 # ==================== 发现层(Basic) ====================
 
 
@@ -204,6 +268,9 @@ class ScanData(BaseModel):
     assets: List[AssetRecord] = Field(default_factory=list, description="IP+端口+指纹的富资产清单")
     dns: Optional[DnsIntel] = Field(None, description="主域 DNS 情报(A/NS/MX/TXT/CAA/SOA)")
     risk: Optional[RiskSummary] = Field(None, description="整次扫描的风险总账")
+    enrichment: Optional[EnrichmentReport] = Field(
+        None, description="外部工具适配层的总账(未启用时为 None,与 1.0 输出完全一致)"
+    )
 
 
 class ScanResponse(BaseModel):
@@ -235,6 +302,13 @@ class LiveAsset(BaseModel):
     content_type: Optional[str] = Field(None, description="Content-Type 响应头")
     # follow_redirects=False,手动记录 301/302 的 Location,暴露跳转链路
     redirect_to: Optional[str] = Field(None, description="3xx 时的 Location 跳转目标")
+    tech: List[str] = Field(
+        default_factory=list,
+        description=(
+            "技术 / 产品指纹(1.1.0 新增)。自研探活不产出这一项,由外部工具"
+            "(httpx -tech-detect / whatweb)补齐。空列表 = 没跑或未识别,不代表没有技术栈。"
+        ),
+    )
     tls: Optional[TlsInfo] = Field(None, description="该端点的 TLS 证书情报(仅 https)")
     security: Optional[SecurityHeaders] = Field(
         None, description="安全响应头评估(缺什么 / 配错了什么)"

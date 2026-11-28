@@ -1,0 +1,3 @@
+[{"target":"http://a.example.com","http_status":200,"request_config":{},"plugins":{"WordPress":{"version":["6.0"]}}},
+{"target":"http://b.example.com","http_status":200,"request_config":{},"plugins":{"Joomla":{"version":["4.2"]}}},
+{"target":"http://c.exam

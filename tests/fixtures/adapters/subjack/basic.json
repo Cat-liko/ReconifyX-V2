@@ -1,0 +1,1 @@
+[{"subdomain": "cdn.example.com", "vulnerable": true, "service": "unclaimed s3 bucket"}, {"subdomain": "dev.example.com", "vulnerable": false}]

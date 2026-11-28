@@ -19,6 +19,7 @@ WebUI 适合"看一眼";但真正要接进 CI / 定时任务 / 运维脚本时,�
 import argparse
 import asyncio
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -202,11 +203,198 @@ def _print_summary(
                 f"{_fmt_int(getattr(src, 'count', 0)):>8}  {p(detail, 'dim')}"
             )
 
+    # ---- 外部工具适配层 ----
+    _print_enrichment(result.get("enrichment"), p)
+
+
+def _print_enrichment(enrichment: Any, p: _Painter) -> None:
+    """打印外部工具适配层的总账。
+
+    刻意把"跑了没产出"(ok=false, skipped=false)与"根本没装"(skipped=true)分开显示:
+    前者要人去查,后者什么都不用做。混在一起打印会让人以为环境坏了。
+    """
+    if not enrichment:
+        return
+    rows = enrichment.get("sources") or []
+    if not rows:
+        return
+
+    _section("外部工具", p)
+    for row in rows:
+        name = str(row.get("name") or "?")
+        reason = row.get("reason") or ""
+        version = row.get("version") or ""
+        label = f"{name}{('/' + str(version)) if version else ''}"
+        if row.get("ok"):
+            mark = p("ok  ", "green")
+        elif row.get("skipped"):
+            mark = p("--  ", "dim")
+        else:
+            mark = p("fail", "red")
+        print(
+            f"  {mark}  {label:<22}"
+            f"{_fmt_int(row.get('count', 0)):>7}"
+            f"  {p(reason, 'dim')}"
+        )
+
+    bits = []
+    for key, label in (
+        ("subdomains_added", "新增子域"),
+        ("assets_added", "新增 IP"),
+        ("endpoints_added", "存活端点"),
+        ("urls_found", "URL"),
+        ("emails_found", "邮箱"),
+        ("tech_hosts", "带指纹主机"),
+    ):
+        value = enrichment.get(key) or 0
+        if value:
+            bits.append(f"{label} {_fmt_int(value)}")
+    memory = enrichment.get("dns_memory") or {}
+    if memory:
+        recalled = memory.get("recalled") or 0
+        new_hosts = memory.get("new_hosts") or 0
+        if recalled:
+            bits.append(f"记忆补回 {_fmt_int(recalled)}")
+        if new_hosts:
+            bits.append(f"首次出现 {_fmt_int(new_hosts)}")
+    if bits:
+        print("  " + p("  ".join(bits), "cyan"))
+    note = enrichment.get("note") or ""
+    if note:
+        print("  " + p(note, "dim"))
+
 
 # ==================== 子命令 ====================
 
 
+def _apply_adapter_overrides(args: argparse.Namespace) -> None:
+    """把 CLI 的适配层开关写进环境变量,并清掉 Settings 缓存。
+
+    为什么必须走环境变量:`app.main` 在 import 时就绑定了 `settings = get_settings()`,
+    而 `get_settings` 是 `lru_cache`。所以覆盖只能在 `import app.main` **之前**做 ——
+    这也保证了"CLI 参数"与"用户自己 export 环境变量"是同一套机制,没有两个真值来源。
+
+    `--no-adapters` 优先于其它开关:用户明确要求关掉时,不该被别的默认值重新打开。
+    """
+    from app.core.config import get_settings
+
+    pairs: List[tuple] = []
+    if getattr(args, "no_adapters", False):
+        pairs.append(("ADAPTERS_ENABLED", "false"))
+    else:
+        route = getattr(args, "route", None)
+        if getattr(args, "active", False):
+            pairs.append(("ADAPTER_ACTIVE_ENABLED", "true"))
+            # `--active` 必须同时放开路线闸,否则用户会看到"我明明加了 --active,
+            # 怎么一个主动工具都没跑"——因为默认 ADAPTER_ROUTE=passive 会把
+            # active 路线的适配器整批过滤掉。显式给了 --route 时以它为准。
+            if not route:
+                pairs.append(("ADAPTER_ROUTE", "both"))
+        if route:
+            pairs.append(("ADAPTER_ROUTE", route))
+        tools = getattr(args, "tools", None)
+        if tools:
+            # 同一个清单同时喂三条白名单:用户说"只跑这几个",就是只跑这几个
+            for field in ("ADAPTER_PASSIVE_TOOLS", "ADAPTER_DNS_TOOLS", "ADAPTER_ACTIVE_TOOLS"):
+                pairs.append((field, tools))
+        if getattr(args, "no_memory", False):
+            pairs.append(("ADAPTER_DNS_MEMORY_ENABLED", "false"))
+
+    for key, value in pairs:
+        os.environ[key] = str(value)
+    if pairs:
+        get_settings.cache_clear()
+
+
+def _do_tools(args: argparse.Namespace) -> int:
+    """列出外部工具适配层的能力矩阵与实际可用性。
+
+    这是"到底装没装好"的唯一权威答案 —— 比让用户去翻日志、猜 PATH 强。
+    `reason` 字段是一句可以直接照做的话。
+    """
+    from app.core import config
+    from app.services.adapters import pipeline as adapter_pipeline
+
+    settings = config.get_settings()
+    rows = asyncio.run(adapter_pipeline.adapter_health(settings, force=args.refresh))
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "enabled": bool(settings.ADAPTERS_ENABLED),
+                    "route": str(settings.ADAPTER_ROUTE),
+                    "active_enabled": bool(settings.ADAPTER_ACTIVE_ENABLED),
+                    "safe_mode": bool(settings.ADAPTER_SAFE_MODE),
+                    "adapters": rows,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return EXIT_OK
+
+    p = _Painter(_use_color(args))
+    print()
+    print(p(f"{_project_name()} v{_version()} · 外部工具适配层", "bold"))
+    print(p("─" * 78, "dim"))
+    mode = "启用" if settings.ADAPTERS_ENABLED else p("已关闭", "yellow")
+    active = "开" if settings.ADAPTER_ACTIVE_ENABLED else p("关", "dim")
+    print(
+        f"  适配层 {mode}   路线 {settings.ADAPTER_ROUTE}   主动扫描 {active}   "
+        f"安全模式 {settings.ADAPTER_SAFE_MODE}"
+    )
+    print(
+        p(
+            "  被动 = 一个包都不打目标;主动 = 直连目标主机,需显式打开",
+            "dim",
+        )
+    )
+
+    if not rows:
+        print()
+        print(p("  适配层已关闭(ADAPTERS_ENABLED=false)", "yellow"))
+        return EXIT_OK
+
+    print()
+    header = f"  {'状态':<6}{'工具':<14}{'能力':<12}{'路线':<9}{'版本':<12}说明"
+    print(p(header, "bold"))
+    for row in rows:
+        if row["available"]:
+            mark = p("就绪", "green")
+        elif row["enabled"]:
+            mark = p("缺失", "yellow")
+        else:
+            mark = p("未启用", "dim")
+        reason = row.get("reason") or ""
+        if row["available"]:
+            reason = p("ok", "dim")
+        print(
+            f"  {mark:<6}{row['name']:<14}{row['capability']:<12}"
+            f"{row['route']:<9}{str(row.get('version') or '-'):<12}{reason}"
+        )
+
+    ready = sum(1 for row in rows if row["available"] and row["enabled"])
+    enabled = sum(1 for row in rows if row["enabled"])
+    print()
+    print(
+        f"  共 {len(rows)} 个适配器,本次配置启用 {enabled} 个,其中 {ready} 个就绪。"
+    )
+    missing = [row for row in rows if row["enabled"] and not row["available"]]
+    if missing:
+        print()
+        print(p("  已启用但不可用:", "yellow"))
+        for row in missing[:8]:
+            hint = row.get("install_hint") or ""
+            print(f"    {row['name']:<14}{p(hint, 'dim')}")
+    print()
+    print(p("  提示:用 `reconifyx tools --json` 可机器读取;`--refresh` 强制重新探测。", "dim"))
+    return EXIT_OK
+
+
 def _do_scan(args: argparse.Namespace) -> int:
+    _apply_adapter_overrides(args)
+
     from app.main import build_payload, scan_domain, settings
     from app.services import export_service
 
@@ -455,6 +643,15 @@ def _use_color(args: argparse.Namespace) -> bool:
         return False
 
 
+def registry_route_choices():
+    """argparse 的 choices 必须在 build_parser 阶段就确定。
+
+    延迟 import 是因为 `app.services.adapters` 会连带 import 完 19 个适配器模块 ——
+    `reconifyx --help` 不该为此付代价。
+    """
+    return ("passive", "both", "active", "none")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="reconifyx",
@@ -496,7 +693,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scan.add_argument("-q", "--quiet", action="store_true", help="不打印人类可读摘要")
     scan.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
+    # ---- 外部工具适配层(1.1.0)----
+    scan.add_argument(
+        "--active",
+        action="store_true",
+        help="打开主动扫描(端口 / 探活 / 爬取 / 接管探测)。默认只用被动的第三方数据源。",
+    )
+    scan.add_argument(
+        "--route",
+        choices=registry_route_choices(),
+        help="适配层路线:passive(默认) / both / active / none",
+    )
+    scan.add_argument(
+        "--tools",
+        metavar="LIST",
+        help="只跑这些外部工具,逗号分隔(如 subfinder,amass,dnsx)",
+    )
+    scan.add_argument(
+        "--no-adapters",
+        action="store_true",
+        help="完全关闭外部工具适配层(输出与 1.0 一致)",
+    )
+    scan.add_argument(
+        "--no-memory",
+        action="store_true",
+        help="本轮不读写被动 DNS 记忆库",
+    )
     scan.set_defaults(func=_do_scan)
+
+    # ---- tools ----
+    tools = sub.add_parser("tools", help="查看外部工具适配层:哪些就绪、哪些没装、怎么装")
+    tools.add_argument("--json", action="store_true", help="输出 JSON")
+    tools.add_argument(
+        "--refresh", action="store_true", help="强制重新探测(默认缓存 5 分钟)"
+    )
+    tools.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
+    tools.set_defaults(func=_do_tools)
 
     # ---- dns ----
     dns = sub.add_parser("dns", help="只查 DNS 记录(不跑子域名发现)")

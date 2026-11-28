@@ -1,0 +1,11 @@
+[
+{"generated": 1750000000, "type": "Domain Name", "data": "www.example.com", "module": "sfp_dnsresolve", "source": "example.com"}
+,
+{"generated": 1750000001, "type": "IP Address", "data": "192.0.2.10", "module": "sfp_dnsresolve", "source": "www.example.com"}
+,
+{"generated": 1750000002, "type": "Email Address", "data": "admin@example.com", "module": "sfp_email", "source": "example.com"}
+,
+{"generated": 1750000003, "type": "URL", "data": "https://www.example.com/login", "module": "sfp_spider", "source": "www.example.com"}
+,
+{"generated": 1750000004, "type": "Domain Name", "data": "sub.example.com", "module": "sfp_crt", "source": "example.com"}
+]

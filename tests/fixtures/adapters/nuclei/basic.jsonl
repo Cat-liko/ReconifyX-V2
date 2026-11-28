@@ -1,0 +1,2 @@
+{"template-id": "s3-takeover", "info": {"name": "AWS S3 Bucket Takeover", "severity": "high"}, "host": "s3.example.com", "matched-at": "https://s3.example.com/", "type": "http"}
+{"template-id": "azure-takeover", "info": {"name": "Azure Takeover", "severity": "medium"}, "host": "azure.example.com", "matched-at": "http://azure.example.com/", "type": "http"}

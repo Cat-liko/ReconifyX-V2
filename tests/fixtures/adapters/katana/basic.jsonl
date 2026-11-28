@@ -1,0 +1,2 @@
+{"timestamp": "2026-01-01T00:00:00Z", "request": {"method": "GET", "endpoint": "https://www.example.com/login"}, "response": {"status_code": 200, "technologies": ["WordPress"]}, "source": "https://www.example.com", "tag": "a", "attribute": "href"}
+{"request": {"method": "GET", "endpoint": "https://api.example.com/v1/users"}, "response": {"status_code": 401}, "tag": "script", "attribute": "src"}

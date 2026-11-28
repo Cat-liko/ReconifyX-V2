@@ -1,0 +1,3 @@
+{"url": "https://api.example.com", "host": "api.example.com", "status_code": 200, "title": "API Gateway", "webserver": "nginx", "tech": ["Nginx", "PHP", "Laravel"], "cdn_name": "cloudflare", "a": ["192.0.2.10"], "port": "443", "content_type": "text/html"}
+{"url": "http://www.example.com", "host": "www.example.com", "status_code": 301, "webserver": "Apache", "tech": ["WordPress 6.4"], "final_url": "https://www.example.com/", "a": ["192.0.2.11"]}
+{"url": "https://dead.example.com", "host": "dead.example.com", "failed": true}

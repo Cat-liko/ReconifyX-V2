@@ -1,0 +1,1 @@
+{"cmd": "-d example.com -b crtsh -f harvest", "hosts": ["mail.example.com", "www.example.com", "evil.net"], "emails": ["admin@example.com", "ops@example.com", "not-an-email"], "ips": ["192.0.2.10", "192.0.2.11"], "vhosts": ["vhost.example.com"], "shodan": []}

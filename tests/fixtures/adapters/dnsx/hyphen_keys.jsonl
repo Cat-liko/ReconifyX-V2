@@ -1,0 +1,1 @@
+{"host": "www.example.com", "a": "192.0.2.10,192.0.2.11", "cname": "www.example.com.cdn.cloudflare.net", "cdn-name": "cloudflare", "cdn-type": "cdn", "query-time": "12ms", "status_code": "NOERROR"}

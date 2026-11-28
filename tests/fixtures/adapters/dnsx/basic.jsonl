@@ -1,0 +1,4 @@
+{"host": "api.example.com", "a": ["192.0.2.10"], "aaaa": ["2001:db8::10"], "cname": ["api-lb.example.net"], "status_code": "NOERROR"}
+{"host": "dev.example.com", "a": ["192.0.2.11"], "status_code": "NOERROR"}
+{"host": "dead.example.com", "status_code": "NXDOMAIN"}
+{"host": "cdn.example.com", "cname": ["x.fastly.net"]}

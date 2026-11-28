@@ -253,7 +253,10 @@ def _merge_ip_maps(target: Dict[str, Set[str]], src: Dict[str, Set[str]]) -> Non
 
 
 async def discover(
-    domain: str, settings: Settings
+    domain: str,
+    settings: Settings,
+    *,
+    skip_backbone_sources: bool = False,
 ) -> Tuple[List[str], List[AssetRecord], bool, List[SourceHealth]]:
     """异步入口:并发聚合免费被动源。
 
@@ -264,6 +267,17 @@ async def discover(
 
     返回 (去重升序 FQDN 列表, 轻量资产清单, degraded, 各源健康明细)。
     degraded=True 表示所有"骨干"证书透明度源均失败,结果可能不完整。
+
+    ``skip_backbone_sources``(1.1.0 新增,默认 False = 行为与 1.0 完全一致)
+    ---------------------------------------------------------------------
+    为 True 时跳过 crt.sh / CertSpotter / FOFA 三个内置源。调用方是
+    `main._run_discovery`,它只在**适配器替换**生效时传 True:
+    已有一个 passive 子域名适配器(subfinder 等)通过了"二进制存在 + 版本指纹"
+    的就绪探测,由它提供子域清单。
+
+    为什么这个开关必须由调用方决定,而不是在这里自己判断:这里是纯发现逻辑,
+    不该知道适配层的存在(否则 `basic.py` 与适配层互相依赖,以后谁都不敢改)。
+    判定"谁该供数据"是编排层的职责。
     """
     domain = _clean_host(domain)
 
@@ -271,11 +285,24 @@ async def discover(
     async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
         # 所有源立即并发开跑,等各自跑完(单条超时由 SOURCE_TIMEOUT_SECONDS 约束)。
         # gather(return_exceptions=True) 让单源异常不拖垮整体,结果里的 Exception 由下游兜底。
-        tasks = [
-            asyncio.create_task(_fetch_crtsh(client, domain, settings)),
-            asyncio.create_task(_fetch_certspotter(client, domain, settings)),
-            asyncio.create_task(_fetch_fofa(client, domain, settings)),
-        ]
+        tasks = []
+        if not skip_backbone_sources:
+            tasks = [
+                asyncio.create_task(_fetch_crtsh(client, domain, settings)),
+                asyncio.create_task(_fetch_certspotter(client, domain, settings)),
+                asyncio.create_task(_fetch_fofa(client, domain, settings)),
+            ]
+        if not tasks:
+            # 内置源被适配器替换:不建立任何出站请求,直接返回"空但非降级"的结果,
+            # 由调用方的 augment_passive 决定 degraded 的最终取值。
+            return [], [], False, [
+                SourceHealth(
+                    name="builtin-subdomains",
+                    ok=False,
+                    count=0,
+                    detail="skipped: replaced by adapter",
+                )
+            ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
     # 主干 fqdn(证书透明度 + 被动DNS,数据干净)与 FOFA fqdn 分开收集:

@@ -1,0 +1,25 @@
+OWASP Amass v5.0.0
+[INF] Starting enumeration for example.com
+
+Session Scope
+--------------------------------------------
+
+FQDN:
+
+api.example.com
+mail.example.com
+dev.example.com
+
+IP Address:
+
+192.0.2.10
+192.0.2.11
+
+ASN:
+
+AS64500
+
+Netblock:
+
+192.0.2.0/24
+

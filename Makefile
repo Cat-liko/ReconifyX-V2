@@ -7,7 +7,7 @@ PORT ?= 8000
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-dev test lint format run build-exe docker-build docker-run clean
+.PHONY: help install install-dev test lint format tools fixtures fake-tools run build-exe docker-build docker-run clean
 
 help: ## 显示本帮助
 	@echo "用法：make <target>"
@@ -22,6 +22,15 @@ install-dev: ## 安装开发/测试依赖
 
 test: ## 运行测试（全部离线，无需外网）
 	$(PYTHON) -m pytest -q
+
+tools: ## 查看外部工具适配层状态（哪些就绪 / 缺什么 / 怎么装）
+	$(PYTHON) -m reconifyx tools
+
+fixtures: ## 重新生成适配器测试 fixture（一般只在改工具输出格式时用）
+	$(PYTHON) scripts/make_adapter_fixtures.py
+
+fake-tools: ## 装一套假工具到 ./tools，用于零网络端到端联调
+	$(PYTHON) scripts/fake_tools.py --install ./tools
 
 lint: ## 静态检查：ruff + pyflakes + compileall
 	$(PYTHON) -m ruff check .

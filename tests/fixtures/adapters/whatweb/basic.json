@@ -1,0 +1,1 @@
+[{"target": "http://www.example.com", "http_status": 200, "request_config": {}, "plugins": {"HTTPServer": {"string": ["nginx"]}, "WordPress": {"version": ["6.4.2"], "certainty": 80}, "PHP": {"version": ["8.1.27"]}, "IP": {"string": ["192.0.2.11"]}, "Country": {"string": ["UNITED STATES"]}, "Title": {"string": ["Example Site"]}}}]

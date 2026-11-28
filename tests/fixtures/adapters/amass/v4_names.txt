@@ -1,0 +1,8 @@
+[INFO] 2026-01-01 12:00:00 Starting passive enumeration
+api.example.com
+staging.example.com
+www.example.com
+admin.example.com
+example.com
+notexample.com
+[INFO] 2026-01-01 12:04:11 Enumeration complete

@@ -66,6 +66,43 @@ Every plan additionally produces a **risk ledger** (0â€“100 weighted score + Aâ€
 findings aggregated by severity), and Pro/Ultra results can be **diffed** against the
 previous scan of the same domain.
 
+## External tool adapter layer (1.1.0)
+
+The built-in discovery layer has three real gaps: Certificate Transparency cannot see
+names that never had a certificate, technology fingerprints came from one source (FOFA),
+and liveness probing was a deliberately lightweight home-grown implementation.
+
+1.1 does not rewrite any of it. It adds a **translation layer outside the pipeline**:
+one adapter file per tool, each exposing only `run(target, options) -> AdapterResult`.
+Scoring logic and pipeline orchestration are untouched.
+
+**19 adapters** over mature open-source ASM tools, in three routes:
+
+| Route | Meaning | Tools |
+|---|---|---|
+| `passive` | Not a single packet to the target; third-party data only | subfinder, amass, assetfinder, findomain, gau, theHarvester, SpiderFoot |
+| `dns` | DNS only (queries the target's authoritative NS) | dnsx, tlsx (certificate SAN expansion) |
+| `active` | Direct TCP/UDP to target hosts | httpx, naabu, nmap, whatweb, wafw00f, katana, nuclei (takeover templates only), subjack, gowitness, Sn1per |
+
+```bash
+reconifyx tools                            # what is ready, what is missing, how to install
+reconifyx scan example.com                 # default: passive route, zero exposure
+reconifyx scan example.com --active        # add active scanning
+reconifyx scan example.com --no-adapters   # fully off; output identical to 1.0
+```
+
+Design highlights (see `docs/ADAPTERS.md`):
+
+- **zero cost by default** - installed tools run, missing tools are a no-op (not an error);
+- **active scanning is off by default** (`ADAPTER_ACTIVE_ENABLED=false`);
+- **three-state degradation** - "not installed" (`skipped`) never pollutes the `degraded`
+  signal that means "results may be seriously incomplete";
+- **same name, different program** - the `httpx` on `PATH` may be the Python package; the
+  adapter detects it by version fingerprint, with `HTTPX_BIN` as the escape hatch;
+- **passive DNS memory** - a local SQLite of every hostname ever seen for a domain, so an
+  upstream outage is never misread as "900 assets disappeared";
+- **a testable invariant** - with `ADAPTERS_ENABLED=false` the output is byte-identical to 1.0.
+
 ## Not just a web page
 
 ```bash
