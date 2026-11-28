@@ -18,6 +18,14 @@
    - uvicorn 的协议 / 循环后端是运行时按平台字符串选出来的,模块图扫不到。
    漏掉它们不会在构建期报错,而是在双击 exe 后运行时才炸。
 
+   **1.1.0 起不需要为适配层加 hiddenimports**:``launcher.py`` 静态 import 了
+   ``app.main``,而 ``app.main`` 静态 import 了 ``app.services.adapters.pipeline``,
+   后者又在 ``adapters/__init__.py`` 里把 19 个适配器模块全部静态 import 了一遍
+   (为了触发 `@register` 自注册)。整条链对 PyInstaller 的模块图是可见的。
+   ``base.py`` 里 `from app.services.adapters import locate, runner` 虽然是函数内导入,
+   但 PyInstaller 扫的是字节码,一样能跟到。
+   如果以后把注册改成"按目录扫描动态 import",这里就必须补 hiddenimports。
+
 3. ``console=True`` 是刻意的:同一个 exe 既是"双击起服务",也是
    ``ReconifyX.exe scan example.com`` 的命令行工具。要无窗口双击体验的话,
    应该另做一个 windowed 版本,而不是把 CLI 阉掉。

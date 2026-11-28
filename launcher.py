@@ -32,7 +32,9 @@ from app.core.net import PREFERRED_PORTS, pick_socket
 HOST = "127.0.0.1"
 
 #: 顶层可见的子命令(其余参数一律按 ``serve`` 处理)
-CLI_COMMANDS = frozenset({"scan", "dns", "serve", "version"})
+#: 新增子命令时必须同步这里,否则 ``ReconifyX.exe tools`` 会被当成"起服务" ——
+#: 双击 exe 的使用者会看到一个服务启动了,却拿不到他要的那份工具清单。
+CLI_COMMANDS = frozenset({"scan", "dns", "serve", "version", "tools"})
 
 #: 顶层选项:必须原样透传,不能补 ``serve`` 前缀(argparse 的子命令解析器不认识它们)
 TOP_LEVEL_FLAGS = frozenset({"-h", "--help", "--version"})
