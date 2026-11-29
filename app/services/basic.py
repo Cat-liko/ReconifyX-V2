@@ -29,11 +29,18 @@ from app.core.config import Settings
 from app.core.domain import FQDN_RE
 from app.core.publicsuffix import embedded_registrable_domain
 from app.schemas.scan import AssetRecord, SourceHealth
+from app.services import sources as passive_sources
+from app.services.sources.base import SourceResult
 
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
 # 哪些源属于"骨干":骨干失败才算 degraded(增强源限流是常态,不影响完整性判断)
 _BACKBONE_SOURCES = {"crt.sh", "certspotter"}
+
+#: 单源产出的容器。1.1.1 起统一在 `app/services/sources/base.py` 定义(12 个新源
+#: 与这三个老源共用同一个类),下游的合并逻辑因此一行都不用改。
+_SourceResult = SourceResult
+
 
 
 def _is_fofa_noise(h: str, domain: str, max_depth: int) -> bool:
@@ -72,25 +79,6 @@ def _is_valid_fqdn(h: str, domain: str) -> bool:
     if not (h == domain or h.endswith("." + domain)):
         return False
     return FQDN_RE.fullmatch(h) is not None
-
-
-class _SourceResult:
-    """单源产出:主机名集合 + IP 映射 + 健康状态。"""
-
-    __slots__ = ("fqdns", "ip_by_fqdn", "ip_meta", "health")
-
-    def __init__(self, name: str):
-        self.fqdns: Set[str] = set()
-        self.ip_by_fqdn: Dict[str, Set[str]] = {}
-        # IP → {"ports": set[int], "products": set[str]}:富资产元数据(目前仅 FOFA 提供)
-        self.ip_meta: Dict[str, Dict[str, Set]] = {}
-        self.health = SourceHealth(name=name, ok=False, count=0, detail="")
-
-    def finalize(self, ok: bool, detail: str = "") -> "_SourceResult":
-        self.health.ok = ok
-        self.health.count = len(self.fqdns)
-        self.health.detail = detail
-        return self
 
 
 # ---------------- 各数据源 ----------------
@@ -252,6 +240,91 @@ def _merge_ip_maps(target: Dict[str, Set[str]], src: Dict[str, Set[str]]) -> Non
         target.setdefault(fqdn, set()).update(ips)
 
 
+def _annotate_unique(source_results: List[SourceResult], domain: str) -> None:
+    """给每个源的 detail 追加"只有它找到了 N 个主机"。
+
+    "多加几个源"是这一版的产品诉求,但半年后一定会有人问"这些源到底有没有用"。
+    没有数字就没人敢删,清单只会无限变长。
+
+    两个刻意的选择:
+
+    1. **只统计被采纳的主机**(通过归属与 FQDN 校验的)。否则一个返回了 30 条
+       别人家域名的源会显示"30 个独有主机",而它们一条都没进清单 —— 那种数字
+       比没有数字更糟。
+    2. **用计数法而不是两两求差**:host → 有多少个源见过它,只见过一次的才算独有。
+       两两求差是 O(源数² × 主机数),泛解析域名上会真的卡住。
+    """
+    if len(source_results) < 2:
+        return
+    accepted: Dict[str, Set[str]] = {
+        res.health.name: {h for h in res.fqdns if _is_valid_fqdn(h, domain)}
+        for res in source_results
+    }
+    seen_count: Dict[str, int] = {}
+    for hosts in accepted.values():
+        for host in hosts:
+            seen_count[host] = seen_count.get(host, 0) + 1
+    for res in source_results:
+        hosts = accepted.get(res.health.name) or set()
+        unique = sum(1 for host in hosts if seen_count.get(host) == 1)
+        if not unique:
+            continue
+        extra = f"{unique} host(s) no other source had"
+        res.health.detail = f"{res.health.detail}; {extra}" if res.health.detail else extra
+
+
+async def _await_extra(
+    tasks: Dict["asyncio.Task", object], settings: Settings
+) -> List[SourceResult]:
+    """等冗余源跑完,但**整组**受 `PASSIVE_EXTRA_BUDGET_SECONDS` 约束。
+
+    为什么需要这层而不是只靠单源超时:单源超时是"每个 12 秒",12 个源里只要有一个
+    在滴数据,一次 Basic 就被它拖到几十秒 —— 而"多加几个源"绝不该让扫描慢一个数量级。
+    预算是全组共享的:20 秒到了还没回来的一律按"超时"记账并取消,已经回来的照常
+    合并(它们本来就是可选增强)。
+
+    返回的顺序与 `extra_sources` 一致(dict 保序),所以报告与 diff 是稳定的。
+    """
+    if not tasks:
+        return []
+    try:
+        budget = float(getattr(settings, "PASSIVE_EXTRA_BUDGET_SECONDS", 20.0) or 20.0)
+    except (TypeError, ValueError):
+        budget = 20.0
+    budget = max(1.0, budget)
+
+    done, pending = await asyncio.wait(set(tasks), timeout=budget)
+    for task in pending:
+        task.cancel()
+    if pending:
+        # 取消之后必须再 await 一次,否则事件循环关闭时会有
+        # "Task was destroyed but it is pending" 的噪声。
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    out: List[SourceResult] = []
+    for task, source in tasks.items():
+        name = str(getattr(source, "name", "unknown"))
+        if task in done:
+            try:
+                result = task.result()
+            except asyncio.CancelledError:
+                result = None
+            except Exception as exc:  # noqa: BLE001 - 单源崩溃不许拖垮整层
+                out.append(SourceResult(name).finalize(False, type(exc).__name__))
+                continue
+        else:
+            result = None
+        if not isinstance(result, SourceResult):
+            reason = (
+                f"timed out after {budget:g}s (shared budget for {len(tasks)} sources)"
+                if task not in done
+                else "no result"
+            )
+            result = SourceResult(name).finalize(False, reason)
+        out.append(result)
+    return out
+
+
 async def discover(
     domain: str,
     settings: Settings,
@@ -278,21 +351,40 @@ async def discover(
     为什么这个开关必须由调用方决定,而不是在这里自己判断:这里是纯发现逻辑,
     不该知道适配层的存在(否则 `basic.py` 与适配层互相依赖,以后谁都不敢改)。
     判定"谁该供数据"是编排层的职责。
+
+    ``PASSIVE_EXTRA_SOURCES``(1.1.1 新增,默认 auto)
+    ----
+    除了上面三个源,再并发跑 `app/services/sources/` 里的 12 个冗余源。
+    auto = 能跑的都跑(缺 key 的静默跳过);none = 只保留 1.0 的三个;
+    逗号清单 = 只跑点名的,点名却没配 key 的会以"跳过"出现在 sources 里
+    (那是配置错误,必须让用户看见)。
     """
     domain = _clean_host(domain)
+
+    # 冗余源只在"内置骨干真的在自己供数据"时才跑。被适配器替换时整层跳过,
+    # 因为那种配置的诉求是"少发请求、少暴露",不该再补 12 个第三方。
+    extra_sources: List = []
+    missing_sources: List[Tuple[str, str]] = []
+    if not skip_backbone_sources:
+        extra_sources, missing_sources = passive_sources.select_sources(settings)
 
     headers = {"User-Agent": "ReconifyX/0.1 (+asm-discovery)"}
     async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
         # 所有源立即并发开跑,等各自跑完(单条超时由 SOURCE_TIMEOUT_SECONDS 约束)。
         # gather(return_exceptions=True) 让单源异常不拖垮整体,结果里的 Exception 由下游兜底。
-        tasks = []
+        legacy_tasks = []
+        extra_tasks: Dict[asyncio.Task, object] = {}
         if not skip_backbone_sources:
-            tasks = [
+            legacy_tasks = [
                 asyncio.create_task(_fetch_crtsh(client, domain, settings)),
                 asyncio.create_task(_fetch_certspotter(client, domain, settings)),
                 asyncio.create_task(_fetch_fofa(client, domain, settings)),
             ]
-        if not tasks:
+            # 冗余源:与骨干同一批并发(create_task 立刻调度),墙钟受最慢的那个约束,
+            # 整组另有一道共享预算(见 _await_extra)。
+            for extra in extra_sources:
+                extra_tasks[asyncio.create_task(extra.fetch(client, domain, settings))] = extra
+        if not legacy_tasks and not extra_tasks:
             # 内置源被适配器替换:不建立任何出站请求,直接返回"空但非降级"的结果,
             # 由调用方的 augment_passive 决定 degraded 的最终取值。
             return [], [], False, [
@@ -303,7 +395,11 @@ async def discover(
                     detail="skipped: replaced by adapter",
                 )
             ]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        # 先起冗余源(已在上面 create_task),再等骨干:两者本来就是同时在飞。
+        results = list(
+            await asyncio.gather(*legacy_tasks, return_exceptions=True) if legacy_tasks else []
+        )
+        results.extend(await _await_extra(extra_tasks, settings))
 
     # 主干 fqdn(证书透明度 + 被动DNS,数据干净)与 FOFA fqdn 分开收集:
     # 正常路径子域名列表只用干净源;FOFA 的子域名仅在主干全空时兜底顶上,
@@ -314,12 +410,14 @@ async def discover(
     ip_meta: Dict[str, Dict[str, Set]] = {}  # IP → {ports, products},目前仅 FOFA 填充
     health: List[SourceHealth] = []
     backbone_ok = False
+    source_results: List[SourceResult] = []
 
     for res in results:
         if isinstance(res, Exception):
             # 兜底防止未知源崩溃
             health.append(SourceHealth(name="unknown", ok=False, detail=type(res).__name__))
             continue
+        source_results.append(res)
         if res.health.name == "fofa":
             fofa_fqdns.update(res.fqdns)
         else:
@@ -342,6 +440,8 @@ async def discover(
     # 子域名放进来顶上 —— 核心诉求"调用后绝不返回空"。此时结果已标 degraded。
     if not clean_fqdns:
         clean_fqdns = sorted({f for f in fofa_fqdns if _is_valid_fqdn(f, domain)})
+
+    _annotate_unique(source_results, domain)
 
     # 资产聚合:免费源带出的 IP → 主机名,并叠加 FOFA 的端口 / 指纹(若有)
     # 先按 IP 归并成 set,最后一次性排序:旧实现每插一条就 sorted(set(...) | {...}),
@@ -371,4 +471,11 @@ async def discover(
             rec.products = sorted(set(rec.products) | meta["products"])
 
     assets = sorted(assets_by_ip.values(), key=lambda r: r.ip)
+
+    # 点名了却没配 key 的源:如实登记为"跳过"。这不是失败(不参与 degraded),
+    # 但必须让用户看见 —— 他写进 PASSIVE_EXTRA_SOURCES 的名字被静默忽略,
+    # 是那种几个月后才发现"原来一直没跑"的坑。
+    for name, reason in missing_sources:
+        health.append(SourceHealth(name=name, ok=False, count=0, detail=f"skipped: {reason}"))
+
     return clean_fqdns, assets, degraded, health

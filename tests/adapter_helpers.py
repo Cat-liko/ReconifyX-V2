@@ -36,6 +36,9 @@ def make_settings(**overrides: Any) -> Any:
     settings.ADAPTERS_ENABLED = True
     settings.ADAPTER_ROUTE = "both"
     settings.ADAPTER_ACTIVE_ENABLED = True
+    # 授权范围:适配器测试关心的是"命令怎么拼、输出怎么解",不是"这个域归谁"。
+    # 用 any 把范围闸的干扰排除掉;范围闸自己有专门的测试(test_adapter_scope.py)。
+    settings.ADAPTER_ACTIVE_SCOPE = "any"
     settings.ADAPTER_SAFE_MODE = False
     settings.ADAPTER_ALLOW_ROOT_ACTIVE = True
     settings.ADAPTER_DNS_MEMORY_ENABLED = False

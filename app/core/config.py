@@ -14,7 +14,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.0"
+    VERSION: str = "1.1.1"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -79,6 +79,68 @@ class Settings(BaseSettings):
     # FOFA 去噪:domain= 是模糊命中,常混入别人拿本域当反代/DNS 后缀拼出的脏数据
     # (如 aaa.bbb.chinaoct.com.example.com)。子域层级超过此值视为拼接噪声,丢弃。
     FOFA_MAX_SUB_DEPTH: int = 5
+
+    # ==========================================================================
+    # 被动数据源冗余(1.1.1)
+    #
+    # 为什么要把源从 3 个加到 15 个:ASM 的漏报几乎全部来自"单一数据源覆盖不全"。
+    # 每个源都有自己看不见的资产 —— crt.sh 只看公开 CT 日志、Hackertarget 只看
+    # 它自己的历史解析、Shodan 只看被它扫到过的 IP、Wayback 只看被爬过的页面。
+    # 所以"多源并集"是唯一可靠的覆盖策略,冗余本身就是功能。
+    #
+    # 代价被三项设计压住:
+    #   1) 全部并发,且整组只共享一份墙钟预算(PASSIVE_EXTRA_BUDGET_SECONDS),
+    #      不会因为某一个源在滴数据就把一次 Basic 拖到几十秒;
+    #   2) 单源失败只影响它自己 —— 而且新源**一个都不在骨干名单里**(骨干仍是
+    #      crt.sh / CertSpotter),所以它们挂了不会把整次扫描判成 degraded;
+    #   3) 需要 key 的源没配 key 就直接跳过(记 skipped,不算失败)。
+    #
+    # auto = 默认集启用:免 key 且当前可用的源全跑;需要 key 的源没 key 就静默跳过;
+    #        少数"确定性不可用"的源(anubis / threatminer)默认关,点名可开;
+    # none = 只保留 1.0 的那三个源;逗号清单 = 只跑点名的几个。
+    PASSIVE_EXTRA_SOURCES: str = "auto"
+    # 单源最多采纳多少条主机名。某些源对"泛解析"域名会返回几万条,
+    # 不设这道闸会把一次 Basic 扫描撑成 MB 级 JSON。
+    PASSIVE_MAX_RESULTS_PER_SOURCE: int = 3000
+    # 冗余源的**共享**墙钟预算(秒)。单看每个源都有自己的 SOURCE_TIMEOUT_SECONDS,
+    # 但 12 个源里只要有一个在滴数据,一次 Basic 就会被它拖到几十秒 —— 而
+    # "多几个源"绝不该让扫描变慢一个数量级。超预算的源按"超时"记账并取消,
+    # 已经回结果的照常合并(它们本来就是可选的增强)。
+    PASSIVE_EXTRA_BUDGET_SECONDS: float = 20.0
+
+    # ---- 免 key 冗余源(默认全开)----
+    # Hackertarget:免费额度小(约 50 次/天)但会同时给出 host,ip,性价比高
+    HACKERTARGET_URL: str = "https://api.hackertarget.com/hostsearch/?q={domain}"
+    # AlienVault OTX 被动 DNS(开源情报库里最全的免费被动 DNS 之一,分页 500/页)
+    # ⚠️ 匿名访问已被 OTX 关闭(实测固定返回 429 "Anonymous access ... limited"),
+    # 所以这个源**必须有 key 才会跑**。key 免费:https://otx.alienvault.com/ → Settings。
+    OTX_URL: str = "https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns"
+    OTX_API_KEY: str = ""
+    OTX_MAX_PAGES: int = 2
+    # urlscan.io 历史扫描结果(能看到别人扫过的页面 → 域名 + IP)
+    URLSCAN_SEARCH_URL: str = "https://urlscan.io/api/v1/search/"
+    URLSCAN_MAX_RESULTS: int = 1000
+    # Wayback CDX:从"被归档过的 URL"里反推主机名,是 CT 之外最独立的旁路证据
+    WAYBACK_CDX_URL: str = "https://web.archive.org/cdx/search/cdx"
+    WAYBACK_MAX_RESULTS: int = 2000
+    # ThreatMiner(免费、无需 key;服务端偶发 5xx,失败只影响它自己)
+    THREATMINER_URL: str = "https://api.threatminer.org/v2/domain.php"
+    # Anubis(jldc.me):老牌免费源,覆盖面不错但可用性一般
+    ANUBIS_URL: str = "https://jldc.me/anubis/subdomains/{domain}"
+    # RapidDNS:对国内域名覆盖尤其好;没有官方 API,走 HTML 表格解析
+    RAPIDDNS_URL: str = "https://rapiddns.io/subdomain/{domain}"
+
+    # ---- 需要 API key 的冗余源(没配 key 自动跳过)----
+    SHODAN_DNS_URL: str = "https://api.shodan.io/dns/domain/{domain}"
+    # Shodan 的 /dns/domain 一页约 100 条,`more` 为真才值得翻;免费 key 额度很紧。
+    SHODAN_MAX_PAGES: int = 2
+    SECURITYTRAILS_URL: str = "https://api.securitytrails.com/v1/domain/{domain}/subdomains"
+    SECURITYTRAILS_MAX_PAGES: int = 2
+    VIRUSTOTAL_SUBDOMAINS_URL: str = "https://www.virustotal.com/api/v3/domains/{domain}/subdomains"
+    VIRUSTOTAL_MAX_PAGES: int = 2
+    # ProjectDiscovery Chaos 数据集 API(免费 key,覆盖他们的公开 bug bounty 资产库)
+    CHAOS_DNS_URL: str = "https://dns.projectdiscovery.io/dns/{domain}/subdomains"
+    BINARYEDGE_URL: str = "https://api.binaryedge.io/v1/query/domain/{domain}"
 
     # 深度测绘(host/search)翻页控制 —— 预留给 Pro / Ultra,Basic 不使用
     SEARCH_MAX_PAGES: int = 1
@@ -217,11 +279,12 @@ class Settings(BaseSettings):
     ADAPTERS_ENABLED: bool = True
 
     # 路线模式:
-    #   passive = 被动(第三方数据源) + DNS 解析档。默认。
-    #   both    = 加上主动(TCP/UDP 直连目标),还需 ADAPTER_ACTIVE_ENABLED=true
+    #   passive = 被动(第三方数据源) + DNS 解析档。
+    #   both    = 再加上主动(TCP/UDP 直连目标)。默认 —— 但主动还要过下面
+    #             "授权范围"那道闸,装了工具也不会对没授权的域名发包。
     #   active  = 只跑主动(一般不用;调参时有用)
     #   none    = 全部关闭(等价 ADAPTERS_ENABLED=false,但保留 enrichment 结构)
-    ADAPTER_ROUTE: str = "passive"
+    ADAPTER_ROUTE: str = "both"
 
     # 工具白名单。`auto` 或留空 = "装了就跑,没装就当没配"。
     # 写成逗号清单(如 `subfinder,amass`)则只跑这几个 —— 此时"点名了却没装"会在
@@ -253,8 +316,25 @@ class Settings(BaseSettings):
     ADAPTER_PROBE_TTL_SECONDS: int = 300
 
     # ---- 主动扫描总闸与速率 ----
-    # 默认 false:装完就能用被动,主动扫描(端口/爬取/接管探测)必须显式打开。
-    ADAPTER_ACTIVE_ENABLED: bool = False
+    # 默认开(1.1.1 起)。但"开"不等于"随便打":真正的闸是下面那个授权范围
+    # (`ADAPTER_ACTIVE_SCOPE` / `ADAPTER_ACTIVE_ALLOWLIST`)。
+    # 两层为什么都要:前者是"这台机器上的运营者想不想主动扫描",后者是
+    # "这个域名归不归他管"。前者是偏好,后者是法律边界,不能合成一个开关。
+    ADAPTER_ACTIVE_ENABLED: bool = True
+    # 主动扫描的目标范围。三档:
+    #   allowlist = 只打 ADAPTER_ACTIVE_ALLOWLIST 里的域(默认,出厂值只含
+    #               官方公开测试靶和 RFC 2606 保留域,所以默认状态下打不到任何真实业务)
+    #   off       = 主动扫描一律拒绝(即使 ADAPTER_ACTIVE_ENABLED=true)
+    #   any       = 不检查目标。**只有在你已获得书面授权时才用**
+    ADAPTER_ACTIVE_SCOPE: str = "allowlist"
+    # 授权的目标域(逗号分隔)。匹配规则是"按标签的后缀匹配":
+    # 写了 example.com 就同时覆盖 a.example.com,但绝不覆盖 badexample.com。
+    # 另外 *_TEST_TLDS 里的保留域(.test / .example / .invalid / .localhost)
+    # 永远放行 —— 它们按 RFC 2606/6761 保留,不属于任何人,扫它们无害。
+    # 换成你们自己的域名就把它加进来(或用 CLI:scan <域名> --authorize <域名>)。
+    ADAPTER_ACTIVE_ALLOWLIST: str = (
+        "scanme.nmap.org,scanme.sh,example.com,example.net,example.org"
+    )
     # 传给 naabu / httpx / katana / nuclei 的每秒请求数上限
     ADAPTER_ACTIVE_RATE_LIMIT: int = 50
     # 安全模式:拒绝 root-only 与高噪声用法(SYN 扫描 / ICMP 反查)。

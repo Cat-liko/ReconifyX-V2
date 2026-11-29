@@ -94,7 +94,7 @@ reconifyx scan example.com --no-adapters   # fully off; output identical to 1.0
 Design highlights (see `docs/ADAPTERS.md`):
 
 - **zero cost by default** - installed tools run, missing tools are a no-op (not an error);
-- **active scanning is off by default** (`ADAPTER_ACTIVE_ENABLED=false`);
+- **active scanning is on, but scope-gated** (`ADAPTER_ACTIVE_SCOPE=allowlist`, factory allowlist holds only the official public test targets and RFC-reserved domains, so out of the box no active request can reach a real business system);
 - **three-state degradation** - "not installed" (`skipped`) never pollutes the `degraded`
   signal that means "results may be seriously incomplete";
 - **same name, different program** - the `httpx` on `PATH` may be the Python package; the

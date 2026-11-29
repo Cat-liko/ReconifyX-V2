@@ -446,9 +446,9 @@ class BaseAdapter:
         def elapsed() -> int:
             return int((time.perf_counter() - started) * 1000)
 
-        # ---- 1) 硬闸:主动扫描总闸 / root / API key ----
+        # ---- 1) 硬闸:主动扫描总闸 / 授权范围 / root / API key ----
         try:
-            reason = self._gate_reason()
+            reason = self._gate_reason(target)
         except Exception:  # noqa: BLE001 - 闸门自身出错不能炸管线
             reason = "adapter gate raised; skipped"
         if reason:
@@ -610,8 +610,12 @@ class BaseAdapter:
 
     # -- 内部 -------------------------------------------------------------
 
-    def _gate_reason(self) -> Optional[str]:
-        """返回跳过原因;None 表示可以继续。"""
+    def _gate_reason(self, target: Optional[str] = None) -> Optional[str]:
+        """返回跳过原因;None 表示可以继续。
+
+        `target` 只有主动路线用得上 —— 被动工具不需要知道目标归属,
+        主动工具必须知道"这一下要打在谁身上、那个人允不允许"。
+        """
         settings = self._settings
 
         # 适配器自己的开关(gowitness 需要同意下载浏览器、sn1per 需要显式启用)。
@@ -620,11 +624,18 @@ class BaseAdapter:
         if not self.is_available():
             return "disabled by its own adapter setting"
 
-        # 主动路线总闸。默认关 —— 装完就能用被动,主动必须显式打开。
-        if self.route is Route.ACTIVE and not getattr(
-            settings, "ADAPTER_ACTIVE_ENABLED", False
-        ):
-            return "active route disabled (set ADAPTER_ACTIVE_ENABLED=true)"
+        # 主动路线:两道闸,回答两个不同的问题。
+        #   1) 运营者想不想主动扫描?(偏好)
+        #   2) 这个目标归不归他管?(法律边界)
+        # 合成一个开关一定会错 —— 偏好不该覆盖边界,见 scope.py 的说明。
+        if self.route is Route.ACTIVE:
+            if not getattr(settings, "ADAPTER_ACTIVE_ENABLED", False):
+                return "active route disabled (set ADAPTER_ACTIVE_ENABLED=true)"
+            from app.services.adapters import scope
+
+            scope_reason = scope.active_scope_reason(settings, target or "")
+            if scope_reason:
+                return scope_reason
 
         if self.needs_root:
             if getattr(settings, "ADAPTER_SAFE_MODE", True) and not getattr(

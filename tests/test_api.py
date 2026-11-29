@@ -167,6 +167,25 @@ async def _wait_completed(client, job_id, tries=200):
     raise AssertionError(f"job did not finish: {job}")
 
 
+async def test_adapters_endpoint_reports_scope_and_sources():
+    """`/api/adapters` 是"这功能到底能干什么"的唯一权威答案,必须带上授权结论。
+
+    前端据此显示"主动仅授权域 N 个" —— 少了这两个字段,前端只能撒谎说"已开启"。
+    """
+    async with _client() as c:
+        resp = await c.get("/api/adapters")
+    assert resp.status_code == 200
+    body = resp.json()
+    scope = body["active_scope"]
+    assert scope["mode"] in {"allowlist", "any", "off"}
+    assert isinstance(scope["allowlist"], list)
+    # 出厂清单只含公开测试靶 / 保留域,这是"默认不会打到真实业务"的证据
+    assert "scanme.nmap.org" in scope["defaults"]
+    passive = body["passive_sources"]
+    assert passive["total"] >= 12
+    assert passive["configured"] >= 5      # 5 个免 key 的源在任何机器上都可用（另 2 个需 key / 默认关）
+
+
 async def test_meta_and_probes():
     async with _client() as c:
         meta = await c.get("/api/meta")

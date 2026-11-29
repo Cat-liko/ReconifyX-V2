@@ -1,7 +1,7 @@
 # 外部工具适配层（Adapter Layer）设计
 
 > 状态：**阶段 1 已交付，阶段 2/3 已实现**
-> 版本：ReconifyX 1.1.0
+> 版本：ReconifyX 1.1.1（适配层自 1.1.0 引入；§18 / §19 为 1.1.1 新增）
 > 读者：维护者、二次开发者、把 ReconifyX 接进自家 CI 的安全团队
 
 这份文档解释"为什么适配层长成这样"。接口细节在 `app/services/adapters/base.py`，
@@ -281,12 +281,17 @@ class BaseAdapter:
 | `dns` | 只打 DNS：查询目标**权威 NS** | 目标域的 DNS 运营方能看到我们的递归解析器出口 IP | dnsx, tlsx |
 | `active` | TCP/UDP 直连目标主机 | 目标的 WAF / IDS / 运维看得一清二楚 | httpx, naabu, nmap, whatweb, wafw00f, katana, gowitness, nuclei, subjack, sn1per |
 
-对外只有两个开关（对应用户的两条路线）：
+对外是三个开关：路线、主动总闸、授权范围。
 
 ```bash
-ADAPTER_ROUTE=passive   # 默认：零暴露，Basic 用
-ADAPTER_ROUTE=both      # 被动 + 解析 + 主动（主动需额外打开 ADAPTER_ACTIVE_ENABLED）
+ADAPTER_ROUTE=both              # 默认（1.1.1 起）：被动 + DNS + 主动
+ADAPTER_ROUTE=passive           # 零暴露：只被动 + DNS，一个 TCP 包都不打目标
+ADAPTER_ACTIVE_ENABLED=true     # 默认（1.1.1 起）：运营者愿不愿意做主动扫描
+ADAPTER_ACTIVE_SCOPE=allowlist  # 默认：只打授权清单里的域（判定逻辑见 §18）
 ```
+
+`both` + `true` 不等于"随便打"：主动路线能不能真的发包，由 §18 的授权范围决定。
+出厂清单只含官方公开测试靶与 RFC 保留域，所以默认配置下仍然打不到任何真实业务系统。
 
 `dns` 档归到"主动路线"里，但**默认随 passive 一起跑**——因为它的噪声是"一次 DNS 查询"，
 而收益是"证书 SAN 反推出的隐藏子域"，性价比极高。想彻底静默就设
@@ -324,7 +329,7 @@ ADAPTER_ROUTE=both      # 被动 + 解析 + 主动（主动需额外打开 ADAPT
 - 只在**就绪探测通过**时才跳过（`shutil.which` + 版本指纹，不是"配置里写了"）；
 - 跳过时 `SourceHealth` 里明确登记一条 `{name: "builtin-subdomains", ok: false,
   detail: "replaced by adapter: subfinder"}`，让用户知道清单来自谁；
-- 若适配器实际产出为 0 而内置源没跑，`augment_basic` 会把 `degraded` 置回 `true`
+- 若适配器实际产出为 0 而内置源没跑，`augment_passive` 会把 `degraded` 置回 `true`
   并写明原因——**绝不假装扫完了**（DESIGN.md §5 的同一原则）。
 
 ---
@@ -366,9 +371,9 @@ docstring 记录了该工具的全部坑（那些坑比这张表长得多，也�
 发现层强的地方——**降级是工具内建的行为，不是我们要处理的分支**。
 
 一个特别的例子：**naabu 默认走被动模式**。`-passive` 查 Shodan InternetDB，一个包都不打
-目标，所以这个适配器在 `ADAPTER_PASSIVE_ONLY` 为真时会把**自己的 route 改写成
+目标，所以这个适配器在 `NAABU_PASSIVE_ONLY` 为真时会把**自己的 route 改写成
 `passive`** —— 曝光面必须如实声明，否则路由闸门就是错的。要真正的端口测绘就设
-`NAABU_PASSIVE_ONLY=false` 并打开主动扫描。
+`NAABU_PASSIVE_ONLY=false`：那时它才走 §18 的授权范围闸门（主动总闸自 1.1.1 起默认已开）。
 
 ---
 
@@ -440,7 +445,8 @@ CREATE TABLE hosts (
 
 | 机制 | 默认 | 说明 |
 |---|---|---|
-| `ADAPTER_ACTIVE_ENABLED` | `false` | 主动扫描总闸。默认关：装完就能用被动，主动要显式打开 |
+| `ADAPTER_ACTIVE_ENABLED` | `true` | 主动扫描总闸。1.1.1 起默认开；但"开"只表示运营者愿意，真正能否发包由下一行的授权范围决定 |
+| `ADAPTER_ACTIVE_SCOPE` | `allowlist` | 目标授权判定。出厂只放行官方测试靶与 RFC 保留域 —— 默认配置打不到任何真实业务系统。详见 §18 |
 | `ADAPTER_ACTIVE_RATE_LIMIT` | `50` | 传给 naabu/httpx/katana 的每秒请求数（`-rate-limit` / `-rl`） |
 | `ADAPTER_MAX_TARGETS` | `2000` | 喂给外部工具的目标数上限。超出按"有证书的主机优先"排序后截断 |
 | `ADAPTER_MAX_CONCURRENCY` | `4` | 同时跑几个适配器。开太多会把本机 CPU/句柄打满，也让整批请求更像扫描 |
@@ -468,7 +474,7 @@ CREATE TABLE hosts (
 async def _run_discovery(domain_key):
     (subdomains, assets, degraded, sources), dns_intel = await asyncio.gather(...)
     # ↓ 新增：适配器增强（被动路线）。只合并，不改发现逻辑。
-    enrichment, subdomains, assets, sources, degraded = await enrich.augment_basic(
+    enrichment, subdomains, assets, sources, degraded = await enrich.augment_passive(
         domain_key, subdomains, assets, sources, degraded, settings
     )
     data = ScanData(..., enrichment=enrichment)
@@ -477,8 +483,9 @@ async def _run_discovery(domain_key):
 Pro / Ultra 同理各加一处。`augment_*` 内部**永不抛异常**（任何异常 → 返回原值 +
 一条 `skipped` 记录），所以对接线代码是零风险的。
 
-`app/services/basic.py` 只加一个可选参数 `skip_backbone_sources: bool = False`
-（默认 `False`，行为与 1.0 完全一致），用于 §8 的替换策略。
+`app/services/basic.py` 在 1.1.0 加了一个可选参数 `skip_backbone_sources: bool = False`
+（默认 `False`，行为与 1.0 完全一致），用于 §8 的替换策略；1.1.1 又加了冗余被动源的
+接线（`PASSIVE_EXTRA_SOURCES`，见 §19）—— 两处都是"不改变既有返回值"的加法。
 
 ---
 
@@ -489,10 +496,12 @@ Pro / Ultra 同理各加一处。`augment_*` 内部**永不抛异常**（任何�
 ```bash
 # 总开关
 ADAPTERS_ENABLED=true
-ADAPTER_ROUTE=passive                # passive | both | none
+ADAPTER_ROUTE=both                   # passive | active | both | none（1.1.1 起默认 both）
 ADAPTER_PASSIVE_TOOLS=auto           # auto | 逗号白名单
 ADAPTER_DNS_TOOLS=auto
-ADAPTER_ACTIVE_ENABLED=false         # 主动扫描总闸
+ADAPTER_ACTIVE_ENABLED=true          # 主动扫描总闸（1.1.1 起默认开）
+ADAPTER_ACTIVE_SCOPE=allowlist       # allowlist | off | any（见 §18）
+ADAPTER_ACTIVE_ALLOWLIST=scanme.nmap.org,scanme.sh,example.com,example.net,example.org
 ADAPTER_ACTIVE_TOOLS=auto
 
 # 成本与安全
@@ -506,7 +515,12 @@ ADAPTER_ACTIVE_RATE_LIMIT=50
 ADAPTER_SAFE_MODE=true
 ADAPTER_ALLOW_ROOT_ACTIVE=false
 ADAPTER_BIN_DIR=                     # 额外工具目录（前置到 PATH）
-ADAPTER_REPLACE_BUILTIN_SUBDOMAINS=false
+ADAPTER_REPLACE_BUILTIN_SUBDOMAINS=false   # 1.1.1 的决定：不替换，内置三源保留
+
+# 被动冗余源（1.1.1）
+PASSIVE_EXTRA_SOURCES=auto           # auto | none | 逗号清单
+PASSIVE_MAX_RESULTS_PER_SOURCE=3000
+PASSIVE_EXTRA_BUDGET_SECONDS=20      # 冗余源整组共享的墙钟预算
 
 # 被动 DNS 记忆
 ADAPTER_DNS_MEMORY_ENABLED=true
@@ -585,3 +599,269 @@ ADAPTER_BIN_DIR=./tools reconifyx scan example.com --active -p ultra
 Windows 上装的是 `.cmd` 垫片（实测 `CreateProcess` 能直接执行 `.cmd`），POSIX 上是
 `#!/bin/sh` 脚本。SpiderFoot 的 `sf.py` 例外地装成真的 `.py` 文件 —— 适配器用
 `[sys.executable, sf.py]` 调它，`.cmd` 垫片会被 Python 当脚本解析而失败。
+
+---
+
+## 18. 主动扫描的授权范围（1.1.1）
+
+§12 讲的是"怎么把噪声花在最有信息量的地方"。这一节讲更前面的一件事：**这一下到底允不允许打出去。**
+
+### 18.1 三层闸，回答三个不同的问题
+
+| 旋钮 | 回答的问题 | 性质 | 出厂值 |
+|---|---|---|---|
+| `ADAPTER_ACTIVE_ENABLED` | 这台机器上的运营者想不想做主动扫描？ | 偏好 | `true` |
+| `ADAPTER_ACTIVE_SCOPE` | 用什么策略判定目标归属？ | 策略 | `allowlist` |
+| `ADAPTER_ACTIVE_ALLOWLIST` | 具体哪些域是授权的？ | 事实 | 官方测试靶 + RFC 保留域 |
+
+把它们合成一个布尔值，最常见的失败形态是这样：为了在 CI 里跑通 httpx，临时
+`export ADAPTER_ACTIVE_ENABLED=true`；这份环境变量被复制进另一个项目；那个项目扫的
+是客户给的第三方域名。"我打开了主动扫描"于是被自动解释成"任何域名都可以打" —— 而
+没有任何人能回答"谁批准了打这个域"。
+
+反方向同样成立：如果把"清单非空"当成总闸（清单里有东西就开打），一条为临时测试加
+进去的条目会永久留在清单里，半年后没人敢删，也没人说得清它当初是干什么的。
+
+**偏好是当下的、会变的、可以随手打开的；边界是长期的、要留痕的、不能被顺手打开的。**
+它们必须能在不同时间、由不同的人、以不同的力气改动，所以是三个旋钮，不是一个。
+
+实现只有一处：`app/services/adapters/scope.py` 负责判定，`base.py::_gate_reason` 的
+主动分支负责调用。所有主动工具的闸门都从这里过，测试才可能覆盖全。
+
+### 18.2 allowlist 的匹配规则
+
+- **按标签后缀匹配，不是子串**（`merge.is_within`）：写 `example.com` 覆盖
+  `a.example.com` 与 `example.com` 本身，但**绝不**覆盖 `badexample.com`，也绝不覆盖
+  `corp.example.com.evil.net`。少写那个点就是把别人的域名当成自己的资产 —— 这类 bug
+  在安全工具里不可接受，所以宁可要求"必须带点"。
+- **输入先归一化**：`https://A.Example.com:8443/login` 会被理解成 `a.example.com`；
+  尾部根点去掉、`*.` 前缀剥掉、大小写统一。命令行里粘贴 URL 是常态，要么正确理解，
+  要么明确拒绝，绝不能拿 `https://...` 去比后缀（那样永远不匹配，而用户会以为
+  "我明明授权了"）。
+- **裸 IP 只做精确匹配**：清单里的 `10.0.0.5` 不会放行 `10.0.0.50`，也不会因为
+  `10.0.0.5` 以 `0.0.5` 结尾就放行别人 —— 后缀匹配对 IP 毫无意义。
+- **RFC 保留域永远放行**：`.test` / `.example` / `.invalid` / `.localhost`
+  （RFC 2606 / 6761）不受清单影响。它们不属于任何人，拿来冒烟测试最安全。
+- **清单为空 = 谁都不许**（保留域除外）。漏配的方向必须是"打不出去"，不能是"全都放行"。
+- **策略值写错会回落到最安全档**：`ADAPTER_ACTIVE_SCOPE=allow-list` 这种拼写不会被
+  当成 `any`，而是回落成 `allowlist`。宽松永远不能是打字错误的结果。
+- 被拒绝时的理由串会指路（原样出现在 `enrichment.sources[].reason` 里）：
+
+  ```
+  target example.org is not in the active-scan scope; add it to ADAPTER_ACTIVE_ALLOWLIST (currently: …). passive results are unaffected
+  ```
+
+### 18.3 出厂值为什么只放行官方测试靶与保留域
+
+出厂清单是 `scanme.nmap.org, scanme.sh, example.com, example.net, example.org`：
+
+- `scanme.nmap.org` 是 Nmap 的官方测试机，其页面明确写明欢迎扫描；
+- `scanme.sh` 是 ProjectDiscovery 提供的公开测试目标；
+- `example.com / .net / .org` 按 RFC 2606 保留给文档使用，没有真实业务承载。
+
+也就是说：**什么都不配的情况下，主动扫描打不到任何一个真实业务系统。** 这不是
+"默认值保守一点比较好"，而是这一层唯一负责任的出厂姿态：使用者必须做一次"我知道我在
+打谁"的动作，主动测绘才会真的发生。要扫自己的服务器，就把域名写进
+`ADAPTER_ACTIVE_ALLOWLIST`，或用 CLI 的 `--authorize`（见 18.6）。
+
+### 18.4 `any` 的风险
+
+`ADAPTER_ACTIVE_SCOPE=any` 关掉的是"目标归属"这个维度：任何域都会真的收到包。
+它的正确用法只有一种：**你手上有对这批目标的书面授权，且是单次任务**。不适合写进
+`.env` 长期驻留，更不适合写进 CI 的默认模板 —— 因为那时它已经没人盯着了。
+
+两个必须知道的后果：
+
+1. 报告里的 `enrichment.active_scope.note` 会明写
+   `active scope = any: target authorization is NOT checked`，CLI 会用红色打印这一行。
+   这不是装饰：它让"我们当时没检查授权"成为报告的一部分，而不是事后才想起来的细节。
+2. `authorized: true` 在 `any` 模式下没有含义（它只是"策略不拦"）。三个月后看到这份
+   报告的人，无法从中知道到底有没有人批准过 —— 该被追问的就是这个。
+
+真要长期封死主动扫描，用 `ADAPTER_ACTIVE_SCOPE=off`，不要只把
+`ADAPTER_ACTIVE_ENABLED` 设成 false：后者会被一次 `--authorize` 顺手打开，前者不会。
+
+### 18.5 未授权为什么是 `skipped` 而不是 `degraded`
+
+三态语义见 §4.3。未授权属于"根本没跑"，不是"跑了但结果不可信"：
+
+- `degraded` 在本项目里是"结果可能严重缺失"的信号（§4.3、DESIGN.md §5）。一旦它也被
+  用来表示"配置不满足"，用户会开始忽略它 —— 这和 1.1.0 把"外部工具没装"从 degraded
+  里摘出去是同一条判断。
+- 未授权恰恰是配置**正常**的状态：出厂配置就没授权任何真实域名。如果这算 degraded，
+  默认配置每天都会产出成片的 degraded，这个字段立刻失去信息量。
+- `skipped` 会带着 `reason` 出现在 `enrichment.sources[]` 里，用户能直接照做；
+  `degraded` 会把 `enrichment.degraded` 一起弄脏，进而让"完整性"这类信号失真。
+
+同一个结论在报告里有三处可见：`enrichment.sources[]`（每个主动工具各一条 reason）、
+`enrichment.active_scope`（结论 + 当时生效的清单）、`GET /api/adapters` 的
+`active_scope`（前端用它回答"我现在点一下会不会有包打到别人家"）。
+
+![授权状态在报告里的一行](screenshots/active-scope.png)
+
+### 18.6 `--authorize` 的用法
+
+```bash
+# 单次授权。会顺手把主动扫描打开，并把 route 切到 both（除非你显式给了 --route）
+reconifyx scan corp.example.com --authorize corp.example.com
+
+# 多个域：可重复，也可逗号分隔
+reconifyx scan corp.example.com --authorize corp.example.com,example.org \
+    --authorize api.example.net
+
+# 反过来：CI 里统一关掉主动（这比把 enabled 设 false 更难被意外覆盖）
+reconifyx scan example.com --scope off
+```
+
+`--authorize` 往 `ADAPTER_ACTIVE_ALLOWLIST` **追加**（不是替换），同时把
+`ADAPTER_ACTIVE_ENABLED` 置 true —— 授权了却不打开主动，等于白授权。它**不**持久化到
+`.env`：下次不带这个参数就没有这条授权。要长期授权，写进配置文件，并且在代码评审里
+能看见那一行。
+
+它只解决"目标落在范围内"。除此之外仍需：路线允许主动、工具真的装好、不触发 root /
+API key 闸（闸门顺序见 18.7）。
+
+### 18.7 这道闸管不到的地方（最容易误判的四处）
+
+1. **只管 `route=active`**。`dns` 档（dnsx / tlsx）不在这道闸里：它们会向目标的权威 NS
+   发起查询，目标域的 DNS 运营方能看到我们的递归出口 IP。要彻底静默，把
+   `ADAPTER_DNS_TOOLS=` 清空，而不是指望授权范围。
+2. **naabu 默认不经过它**。`NAABU_PASSIVE_ONLY=true`（默认）时 naabu 把自己的 route
+   改写成 `passive`（查 Shodan InternetDB，零包直达目标）；只有 `=false` 的真端口扫描
+   才进这道闸。
+3. **闸在定位之前**。未授权时连"装没装"都不探测（不 exec 任何二进制）。所以
+   "装了 httpx 但没授权"的表现是 `skipped` + 一句授权原因，而不是"没装 httpx"。
+4. **闸门顺序是有意的**：适配器自身开关 → 主动总闸 → 授权范围 → root → API key。
+   最便宜、最该先回答的问题排在最前面；把授权放在 root 之后会让用户收到
+   "缺少权限"的错误提示，而真实原因是"这个域不归你"。
+
+---
+
+## 19. 被动数据源冗余（1.1.1）
+
+被动源从 3 个扩到 15 个：保留 1.0 的 crt.sh / CertSpotter / FOFA，新增 12 个冗余源。
+代码在 `app/services/sources/`，一个源一个文件，`base.py` 定义 `PassiveSource` 契约，
+`__init__.py` 用 `pkgutil` 自动发现 —— 加一个源只需要放一个文件，不会漏改 `__all__`。
+
+### 19.1 三个源为什么不够
+
+不是因为它们"质量差"，而是因为**每个源都有自己看不见的资产**：
+
+- crt.sh 与 CertSpotter 读的是同一份公开证书透明度日志。它们共享同一个盲区：
+  **没签过证书的名字**（内网别名、只走 HTTP 的 `dev-api`、`jenkins`、`staging`）
+  永远不出现。两个源在这里不是冗余，是同一只眼睛看两遍。
+- FOFA 只覆盖它能查到的部分，而且是借用的私人中转，稳定性不由我们控制。
+
+于是漏报长成这样：
+
+1. 一个只在被动 DNS 历史里出现过的旧名字（`old-vpn.example.com`，证书早过期、
+   解析已指向别处）—— 只有 SecurityTrails / VirusTotal / OTX 这类被动 DNS 库有。
+2. 一个只在归档里出现过的后台地址（`https://admin.example.com/login`）—— 只有
+   Wayback CDX 能从"被归档的 URL"反推出主机名。
+3. 一个只在某次全网扫描的 IP 上做过反解的名字 —— 查 DNS 库查不到，查"谁扫过这个 IP"
+   才查得到（Shodan / BinaryEdge）。
+
+这些例子的共同点：**它们不是解析 bug，是数据源覆盖面的差异。** 任何单源策略都一定漏，
+所以并集不是"多买一份保险"，而是唯一可靠的策略。冗余本身就是功能。
+
+### 19.2 12 个源各自覆盖什么
+
+| 源 | key | 它看得见什么别人看不见的 | 主要配置 |
+|---|---|---|---|
+| hackertarget | 免 | 同时给 host + ip，额度小（约 50 次/天）但便宜 | `HACKERTARGET_URL` |
+| otx | 免 | AlienVault 被动 DNS 库，分页 500 条/页 | `OTX_URL` / `OTX_MAX_PAGES=2` |
+| urlscan | 免（可选 key 提额） | 别人扫过的页面 → 域名 + IP | `URLSCAN_SEARCH_URL` / `URLSCAN_MAX_RESULTS=1000` |
+| wayback | 免 | 归档 URL 反推主机名，是 CT 之外最独立的旁路证据 | `WAYBACK_CDX_URL` / `WAYBACK_MAX_RESULTS=2000` |
+| threatminer | 免 | 免费的被动 DNS；服务端偶发 5xx，失败只算它自己 | `THREATMINER_URL` |
+| anubis | 免 | 老牌免费源，覆盖不错但可用性一般 | `ANUBIS_URL` |
+| rapiddns | 免 | 对国内域名覆盖尤其好；没有 API，走 HTML 表格解析（最脆的一个） | `RAPIDDNS_URL` |
+| shodan | `SHODAN_API_KEY` | 被它扫到过的 IP → 反查域名 | `SHODAN_DNS_URL` / `SHODAN_MAX_PAGES=2` |
+| securitytrails | `SECURITYTRAILS_API_KEY` | 商业被动 DNS，历史解析记录 | `SECURITYTRAILS_URL` / `..._MAX_PAGES=2` |
+| virustotal | `VIRUSTOTAL_API_KEY` | 子域分页 | `VIRUSTOTAL_SUBDOMAINS_URL` / `..._MAX_PAGES=2` |
+| chaos | `CHAOS_KEY`（免费 key） | ProjectDiscovery 的公开 bug bounty 资产库 | `CHAOS_DNS_URL` |
+| binaryedge | `BINARYEDGE_API_KEY` | 商业扫描数据 | `BINARYEDGE_URL` |
+
+合计 3 + 12 = 15。免 key 的 7 个在 `auto` 下默认就跑；需要 key 的 5 个没配 key 就静默
+跳过（`auto` 模式下"没配就别跑"不是错误）。每个源的 URL 都有覆盖项，只为自建镜像 /
+内网代理准备 —— 默认值就是官方地址。
+
+### 19.3 为什么它们一个都不算骨干
+
+`degraded` 在本项目里只有一个含义：**证书透明度骨干源（crt.sh + CertSpotter）全挂，
+子域清单可能严重缺失**（`basic._BACKBONE_SOURCES`）。新加的 12 个源覆盖都偏窄，把任何
+一个算进骨干判定都有两个后果：
+
+- 向上：`degraded` 会退化成"总有几源是好的"，于是几乎永远是 false —— 真正"清单可能
+  缺一半"的那一次，没人再注意。
+- 向下：一次 Shodan 限流就会把一次完整的扫描标成"结果不可信"，用户开始追一个并不
+  存在的故障。
+
+宁可让它稀少而可信。**信号稀释不是理论问题**：一个总在报警的字段，等于没有这个字段。
+
+代价要如实付：骨干挂了而冗余源还在出货时，清单不是空的，于是"空清单"这个最直观的
+提示消失了。所以 `pipeline.augment_passive` 会额外补一句 note：
+
+```
+certificate-transparency sources failed, but N secondary source(s) still reported M host(s); coverage is likely incomplete
+```
+
+—— 既承认"不是空的"，也明说"覆盖仍不完整"。只说前半句会让人以为没事，只说后半句
+又解释不了清单为什么不是空的。
+
+还有一个必须知道的交互：`ADAPTER_REPLACE_BUILTIN_SUBDOMAINS=true` 且某个被动子域名
+适配器确认就绪时，内置三源整层跳过，**12 个冗余源也一起跳过**（`basic.discover` 里的
+`if not skip_backbone_sources`）。因为那种配置的诉求是"少发请求、少暴露"，不该再补
+12 个第三方。
+
+### 19.4 "N host(s) no other source had" 怎么用
+
+每个源的 `detail` 里会追加一句 `N host(s) no other source had`：只有它找到的主机数
+（算法是"并集 − 其它源"，每个源一次集合差，零网络、零存储成本）。它是"冗余到底值不值"
+的唯一答案，也是删源的依据：
+
+- 连续多轮 `N=0`，而且这个源经常限流或失败 → 删掉。它占着墙钟、占着一个失败计数，
+  什么也没带来。
+- `N` 很大，但带进来的总是归属校验要丢掉的东西 → 先按 19.5 定位是解析问题还是数据源
+  本身脏，再决定修解析还是删源。
+- `N` 只在你关心的那类目标上才大（比如国内域名之于 rapiddns）→ 保留，但别指望它对
+  海外域名有用。
+
+注意这个数字只在**本次并集**里有意义：少了某个源，别的源的 N 会跟着变。别拿两轮不同
+源组合的 N 直接比大小，那是在比较两个不同的坐标系。
+
+### 19.5 排查某个源带进脏数据
+
+被动源是外部输入，一定有人（或某个源的泛解析）带进不属于你的域名。归属校验在
+`basic.discover` 里统一做（不是每个源自己判 —— 一处规则胜过多处），所以先核对数据源，
+再怀疑校验。
+
+1. **先拿基线**：`reconifyx scan example.com --no-sources`（等价于
+   `PASSIVE_EXTRA_SOURCES=none`），只跑 1.0 的三个源。
+2. **再逐个点名**：`PASSIVE_EXTRA_SOURCES=rapiddns reconifyx scan example.com`
+   （Windows PowerShell：`$env:PASSIVE_EXTRA_SOURCES='rapiddns'; reconifyx scan example.com`）。
+   点名却没配 key 的源会以 `skipped: requires XXX_API_KEY (not configured)` 出现在
+   `sources` 里 —— 那是配置错误，必须让用户看见，而不是静默忽略（这条和适配层的
+   三态语义同源：别让"可选的没装"淹没"该有的出了问题"）。
+3. **对比** `sources[].count` 与清单里的可疑主机；定位到源之后看它的 `detail`：
+   解析失败会写清是谁的错，而不是抛异常（`fetch()` 永不抛异常是硬约定）。
+
+### 19.6 限流、key 与截断
+
+| 机制 | 默认 | 说明 |
+|---|---|---|
+| 单源超时 | `SOURCE_TIMEOUT_SECONDS=12` | 慢源（OTX 分页）可用 `timeout_mult` 放宽 |
+| 整组预算 | `PASSIVE_EXTRA_BUDGET_SECONDS=20` | 选中的冗余源共享的墙钟上限（auto 下最多 12 个）。超预算的按超时记账并取消（`timed out after 20s (shared budget for N sources)`），已经回来的照常合并 |
+| 单源上限 | `PASSIVE_MAX_RESULTS_PER_SOURCE=3000` | 边解析边判，不是先收完再截；泛解析域名能把一次扫描撑成 MB 级 JSON |
+| 缺 key | — | `auto` 下静默跳过；点名了才报 `skipped: requires …` |
+| 401 / 429 / 5xx | — | 只影响该源自己，不会让 Basic 扫描 500 |
+| key 泄露 | — | `detail` 里绝不写 URL / query / API key（httpx 的异常信息常带完整 URL） |
+
+并行度：12 个冗余源与骨干源同时开跑（`create_task` 立即调度），所以墙钟不是 12 次
+超时相加。但"同时跑"仍有一个隐性代价：只要有**一个**源在滴数据，整次 Basic 就会被它拖住。
+所以冗余源另有一道整组共享预算（`PASSIVE_EXTRA_BUDGET_SECONDS`，默认 20 秒）——
+到点没回来的按超时记账并取消，已经回来的照常合并。这是"多几个源"与"别让扫描慢一个
+数量级"之间的显式取舍，不是靠运气。
+
+真实的代价在出站请求数：一次 Basic 扫描的最大外联从 3 个第三方变成 15 个。这是这一版
+明确接受的成本；不接受就用 `--no-sources` 或 `PASSIVE_EXTRA_SOURCES=none` 退回 1.0 的
+行为 —— 有退路，才敢默认打开。

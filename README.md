@@ -53,7 +53,7 @@ ReconifyX 用三条逐层加深的管线回答这四个问题，并把"数据可
 
 | 计划 | 做什么 | 增量产出 |
 |---|---|---|
-| **Basic** | 被动子域名发现（证书透明度 + 可选 FOFA）+ DNS 情报 | 子域名、IP 资产、A/AAAA/NS/MX/TXT/CAA/SOA |
+| **Basic** | 被动子域名发现（证书透明度 + 12 个冗余源 + 可选 FOFA）+ DNS 情报 | 子域名、IP 资产、A/AAAA/NS/MX/TXT/CAA/SOA |
 | **Pro** | Basic + 高并发 HTTP 探活 + TLS 证书 + 安全响应头 + 全域 SPF/DMARC 审计 | 存活资产、证书有效期/信任链、缺失的安全头、可伪造的邮件域 |
 | **Ultra** | Pro + 子域名接管检测（CNAME × 悬空页面指纹双信号） | High/Low 置信度的接管结论 |
 
@@ -76,23 +76,46 @@ Ultra 与 Pro 的结果还能和该域名的上一次扫描做**差异对比**�
 
 ```bash
 reconifyx tools                            # 哪些工具就绪、哪些没装、怎么装
-reconifyx scan example.com                 # 默认:被动路线,零暴露
-reconifyx scan example.com --active        # 加上主动扫描（会直连目标）
+reconifyx scan example.com                 # 默认:被动 + DNS,零暴露
+reconifyx scan example.com --authorize corp.example.com   # 授权后才会主动扫描
 reconifyx scan example.com --tools subfinder,dnsx --route both
-reconifyx scan example.com --no-adapters   # 完全关闭,输出与 1.0 一致
+reconifyx scan example.com --no-adapters   # 完全关闭适配层,输出与 1.0 一致
+reconifyx scan example.com --no-sources    # 只跑 1.0 的三个被动源
 ```
 
 设计要点（详见 [`docs/ADAPTERS.md`](docs/ADAPTERS.md)）：
 
 - **默认零成本**：装了就跑，没装什么都不做（不报错、不降级）；
-- **主动扫描默认关闭**：`ADAPTER_ACTIVE_ENABLED=false`，要显式打开；
+- **主动扫描默认开，但只打授权域**：`ADAPTER_ACTIVE_SCOPE=allowlist`，出厂清单只含
+  官方公开测试靶（`scanme.nmap.org` / `scanme.sh`）与 RFC 保留域，
+  所以默认状态下**一个主动请求都打不到真实业务系统**；要扫自己的服务器必须显式授权；
 - **三态降级**：把"没装"(skipped) / "跑了但不可信"(degraded) / "正常" 分开，不让
-  "没装工具"污染 `degraded` 这个信号；
+  "没装工具"污染 `degraded` 这个信号；未授权的主动工具同样是 skipped；
 - **同名不同程序**：PATH 上的 `httpx` 可能是 Python 的 httpx 包，适配层用版本指纹
   识别出来并明确告诉你（`HTTPX_BIN` 可指定真实路径）；
 - **被动 DNS 记忆**：本地 SQLite 记住曾见过的主机名，上游抖动时从记忆里补回，
   避免把"上游挂了"误读成"资产少了 900 个"；
-- **可验证的不变量**：`ADAPTERS_ENABLED=false` 时输出与 1.0 完全一致（有测试断言）。
+- **可验证的不变量**：`ADAPTERS_ENABLED=false` + `PASSIVE_EXTRA_SOURCES=none` 时输出
+  与 1.0 完全一致（有测试断言）。
+
+## 被动数据源冗余（1.1.1）
+
+漏报几乎全部来自"单一数据源看不见"。1.1.1 把内置被动源从 3 个扩到 **15 个**，
+一个源一个文件（`app/services/sources/`），并发跑、互不影响：
+
+| 类型 | 源 |
+|---|---|
+| 骨干（CT） | crt.sh、CertSpotter |
+| 第三方（带 IP+端口+指纹） | FOFA（需密码） |
+| 免 key 冗余 | Hackertarget、OTX、urlscan、Wayback CDX、ThreatMiner、Anubis、RapidDNS |
+| 需 key 冗余 | Shodan、SecurityTrails、VirusTotal、Chaos、BinaryEdge（没 key 自动跳过） |
+
+- **冗余不稀释 `degraded`**：新源一个都不算骨干，`degraded` 仍然只在 CT 全挂时为真；
+- **每个源的独有贡献会写在报告里**（`N host(s) no other source had`）——
+  半年后想知道"这个源到底有没有用"，看这个数就能决定删不删；
+- **可按源关闭**：`PASSIVE_EXTRA_SOURCES=none` 全关，或 `PASSIVE_EXTRA_SOURCES=otx,urlscan`
+  只留点名的（点名却没配 key 的会以 `skipped` 出现在报告里，不会静默消失）。
+
 
 ## 不只是网页
 
@@ -208,8 +231,10 @@ print(data.total_found, data.total_live, data.risk.risk_score)
 | `HISTORY_ENABLED` / `HISTORY_DB_PATH` | `true` / `data/reconifyx.db` | 扫描历史（SQLite），用于 diff |
 | `RESULT_DIR` | `res` | 结果 JSON 落盘目录 |
 | `ADAPTERS_ENABLED` | `true` | 外部工具适配层总开关。关掉时输出与 1.0 完全一致 |
-| `ADAPTER_ROUTE` | `passive` | `passive` / `both` / `active` / `none` |
-| `ADAPTER_ACTIVE_ENABLED` | `false` | 主动扫描总闸（端口/爬取/接管探测） |
+| `ADAPTER_ROUTE` | `both` | `both` / `passive` / `active` / `none` |
+| `ADAPTER_ACTIVE_ENABLED` | `true` | 主动扫描总闸（端口/爬取/接管探测），只表示"运营者愿意" |
+| `ADAPTER_ACTIVE_SCOPE` | `allowlist` | 目标授权策略：`allowlist` / `off` / `any` |
+| `ADAPTER_ACTIVE_ALLOWLIST` | 官方测试靶 + RFC 保留域 | 允许主动扫描的域（按标签后缀匹配） |
 | `ADAPTER_REPLACE_BUILTIN_SUBDOMAINS` | `false` | 用就绪的子域名工具**替换**内置 crt.sh/CertSpotter/FOFA |
 | `ADAPTER_BIN_DIR` | 空 | 额外工具目录，前置到子进程 `PATH` |
 | `ADAPTER_TIMEOUT_SECONDS` / `ADAPTER_MAX_OUTPUT_BYTES` / `ADAPTER_MAX_CONCURRENCY` | `120` / `32 MiB` / `4` | 单个外部工具的成本上限 |

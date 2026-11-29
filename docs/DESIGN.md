@@ -212,10 +212,13 @@ Ultra:  ensure_discovery ──┬─ probe_with_bodies ─┐
 ### 成本与暴露面
 
 三个全局上限（`ADAPTER_TIMEOUT_SECONDS` / `ADAPTER_MAX_OUTPUT_BYTES` /
-`ADAPTER_MAX_CONCURRENCY`）与四道闸（主动路线总闸、root 闸、安全模式、API key 闸）。
+`ADAPTER_MAX_CONCURRENCY`）与五道闸（主动路线总闸、目标授权范围、root 闸、安全模式、
+API key 闸）。
 所有"随目标数量增长"的动作都有显式上限，理由与 §7 一致。
 
-主动扫描默认**关闭**（`ADAPTER_ACTIVE_ENABLED=false`）：装完就能用被动，主动要显式打开。
+主动扫描自 1.1.1 起默认**开启**（`ADAPTER_ROUTE=both`、`ADAPTER_ACTIVE_ENABLED=true`），
+但真正的闸是目标授权范围（`ADAPTER_ACTIVE_SCOPE` / `ADAPTER_ACTIVE_ALLOWLIST`，见 §13）：
+出厂清单只含官方公开测试靶与 RFC 保留域，所以默认配置仍然打不到任何真实业务系统。
 nmap 固定 `-T2 --version-light`，nuclei 只允许 `takeover` 标签并 `-ni`（关掉向第三方
 OOB 服务器登记资产）—— 对一个"检查自家服务器安全性"的工具，把自己的出口 IP 打黑或者把
 资产信息广播出去，都是不可接受的副作用。
@@ -234,3 +237,54 @@ OOB 服务器登记资产）—— 对一个"检查自家服务器安全性"的�
 `ADAPTERS_ENABLED=false` 时，扫描输出与 1.0 **完全一致**（只有多出的 `enrichment=null`）。
 这条由 `tests/test_adapter_pipeline.py::TestDisabledIsIdentity` 断言 —— 它是"只加一层、
 不动原逻辑"最硬的证据。
+
+## 13. 1.1.1：把"能不能打"和"该不该打"分开
+
+### 13.1 两个旋钮：偏好与边界
+
+1.1.1 把主动扫描的默认值翻成"开"（`ADAPTER_ROUTE=both`、`ADAPTER_ACTIVE_ENABLED=true`），
+同时新增 `ADAPTER_ACTIVE_SCOPE` / `ADAPTER_ACTIVE_ALLOWLIST`。这看起来是"一开一关互相
+抵消"，其实是两个不同维度：
+
+- `ADAPTER_ACTIVE_ENABLED` 是**偏好**：这台机器上的运营者想不想做主动扫描。它会变、
+  可以随手改，改错的后果是"这次什么都没打"。
+- `ADAPTER_ACTIVE_SCOPE` 加清单是**边界**：哪些域归我们管。它决定"会不会打到别人的
+  服务器上"，改错的后果是不可逆的。
+
+合成一个开关的失败场景不是假想。为了在 CI 里跑通 httpx，导出一次
+`ADAPTER_ACTIVE_ENABLED=true`；这份环境变量被复制进另一个项目；那个项目扫的是客户给的
+第三方域名 —— "我打开了主动扫描"被自动解释成"任何域名都可以打"，而没有人能回答
+"谁批准了打这个域"。反方向同样成立：如果把"清单非空"当作总闸，一条为临时测试加进去的
+条目会永久留在清单里，半年后没人敢删，也没人记得它当初解决的是什么问题。
+
+偏好与边界必须能在不同时间、由不同的人、以不同的力气改动。这就是为什么它落成三个设置项
+（意愿 / 策略 / 清单），而不是一个布尔值。判定集中在 `app/services/adapters/scope.py`，
+闸门在 `base.py::_gate_reason` 的主动分支里 —— 收成一处，才可能被测试和审计覆盖。
+
+### 13.2 加了 12 个源，但不许它们参与 degraded
+
+`degraded` 在这个项目里只有一个含义：证书透明度骨干源全挂，子域清单可能严重缺失。
+1.1.1 把被动源从 3 个扩到 15 个，但 `_BACKBONE_SOURCES` 仍然只有 crt.sh 与 CertSpotter。
+
+这是**信号稀释**问题，不是"新源质量差"的问题：12 个源覆盖都偏窄（Shodan 只看被扫过的
+IP、Wayback 只看被爬过的页面）。让它们参与判定，`degraded` 就退化成"总有几源是好的"，
+于是几乎永远是 false —— 真正该报警的那一次（CT 全挂、清单可能缺一半）没人再看。
+宁可少一个信号，也不能弄脏已有的信号；这和 1.1.0 把"外部工具没装"从 degraded 里摘出去
+是同一条判断。
+
+代价要如实付：骨干挂了而冗余源还在出货时，清单不是空的，于是"空清单"这个最直观的提示
+消失了。所以 pipeline 额外补一句 note —— 承认有别的源看到了东西，同时明说覆盖仍不完整。
+只说其中一句都会误导。
+
+### 13.3 `enrichment.active_scope` 为什么必须进报告
+
+报告会被转发、被存档、被三个月后的自己（或审计）当成"当时的证据"。一份标着
+`authorized: true` 的报告，如果只有这一个布尔值，它就是一句无人能核对的自我声明：
+
+- `mode` 说清当时用的是哪套策略（`allowlist` / `any` / `off`）；
+- `target` 是判定过的归一化域名，不是用户随手粘贴进来的那条 URL；
+- `allowlist` 是**当时生效的那份清单**，配置后来改过也不影响这份报告给出的答案；
+- `note` 在需要提醒时非空（例如 `any` 会明确写出"没有检查目标归属"）。
+
+所以它由 pipeline 在组装报告时填入，而不是从配置里现查；Basic（被动路线）也会填 ——
+"这个域现在允不允许被主动扫"是报告的属性，不只是"这次执行了什么动作"。

@@ -207,6 +207,41 @@ def _print_summary(
     _print_enrichment(result.get("enrichment"), p)
 
 
+def _print_active_scope(scope_info: Any, p: _Painter) -> None:
+    """打印主动扫描的授权结论 —— "这一下会不会打到别人家的服务器"。
+
+    三档要说清楚,因为它们的后果差别极大:
+      allowlist + 授权 = 会真的发包给这个域;
+      allowlist + 未授权 = 一个包都不发(被动结果照旧);
+      any = 不检查目标(必须让用户看到,不能默默发生)。
+    """
+    if not scope_info:
+        return
+    mode = str(scope_info.get("mode") or "allowlist")
+    target = str(scope_info.get("target") or "")
+    allow = scope_info.get("allowlist") or []
+    authorized = bool(scope_info.get("authorized"))
+
+    _section("主动扫描授权", p)
+    if mode == "any":
+        print("  " + p("any —— 不检查目标归属(仅在已获书面授权时使用)", "red"))
+    elif mode == "off":
+        print("  " + p("off —— 主动扫描已被策略关闭", "yellow"))
+    elif authorized:
+        print(f"  allowlist —— {p(target, 'bold')} 在授权范围内,允许主动扫描")
+    else:
+        print(
+            f"  allowlist —— {p(target, 'bold')} "
+            + p("不在授权范围内,本次只做被动测绘", "yellow")
+        )
+    if allow:
+        shown = ", ".join(allow[:6]) + (" …" if len(allow) > 6 else "")
+        print("  " + p(f"授权清单 {len(allow)} 条:{shown}", "dim"))
+    note = scope_info.get("note") or ""
+    if note:
+        print("  " + p(note, "dim"))
+
+
 def _print_enrichment(enrichment: Any, p: _Painter) -> None:
     """打印外部工具适配层的总账。
 
@@ -215,6 +250,11 @@ def _print_enrichment(enrichment: Any, p: _Painter) -> None:
     """
     if not enrichment:
         return
+
+    # 授权状态先打印:它决定了"外部工具"那一段里为什么有的工具是 `--`(跳过)。
+    # 放在最后会让人先看到一串跳过、再去找原因。
+    _print_active_scope(enrichment.get("active_scope"), p)
+
     rows = enrichment.get("sources") or []
     if not rows:
         return
@@ -299,6 +339,31 @@ def _apply_adapter_overrides(args: argparse.Namespace) -> None:
                 pairs.append((field, tools))
         if getattr(args, "no_memory", False):
             pairs.append(("ADAPTER_DNS_MEMORY_ENABLED", "false"))
+        if getattr(args, "no_sources", False):
+            # 只保留 1.0 的三个源。这是"我只想要原来那份结果"时的开关,
+            # 也是排查"是不是某个新源把脏数据带进来了"的第一招。
+            pairs.append(("PASSIVE_EXTRA_SOURCES", "none"))
+
+        # ---- 主动扫描的授权范围 ----
+        # --authorize 与 --scope 走"追加/覆盖配置",而不是另开一套内存里的真值:
+        # 环境变量是唯一真值来源,报告里记录的也是最终生效的那份清单。
+        authorize = getattr(args, "authorize", None)
+        scope_choice = getattr(args, "scope", None)
+        if authorize:
+            extra: List[str] = []
+            for chunk in authorize:
+                extra.extend(
+                    part for part in str(chunk).replace(";", ",").split(",") if part.strip()
+                )
+            current = str(get_settings().ADAPTER_ACTIVE_ALLOWLIST or "")
+            merged = ([current] if current.strip() else []) + extra
+            pairs.append(("ADAPTER_ACTIVE_ALLOWLIST", ",".join(merged)))
+            # 授权了却不打开主动,等于白授权 —— 用户显然是想打这个域,替他打开。
+            pairs.append(("ADAPTER_ACTIVE_ENABLED", "true"))
+            if not getattr(args, "route", None):
+                pairs.append(("ADAPTER_ROUTE", "both"))
+        if scope_choice:
+            pairs.append(("ADAPTER_ACTIVE_SCOPE", scope_choice))
 
     for key, value in pairs:
         os.environ[key] = str(value)
@@ -313,10 +378,14 @@ def _do_tools(args: argparse.Namespace) -> int:
     `reason` 字段是一句可以直接照做的话。
     """
     from app.core import config
+    from app.services import sources as passive_sources
     from app.services.adapters import pipeline as adapter_pipeline
+    from app.services.adapters import scope as adapter_scope
 
     settings = config.get_settings()
     rows = asyncio.run(adapter_pipeline.adapter_health(settings, force=args.refresh))
+    scope_rows = adapter_scope.summary(settings)
+    passive_rows = passive_sources.describe(settings)
 
     if args.json:
         print(
@@ -326,6 +395,8 @@ def _do_tools(args: argparse.Namespace) -> int:
                     "route": str(settings.ADAPTER_ROUTE),
                     "active_enabled": bool(settings.ADAPTER_ACTIVE_ENABLED),
                     "safe_mode": bool(settings.ADAPTER_SAFE_MODE),
+                    "active_scope": scope_rows,
+                    "passive_sources": passive_rows,
                     "adapters": rows,
                 },
                 ensure_ascii=False,
@@ -350,6 +421,53 @@ def _do_tools(args: argparse.Namespace) -> int:
             "dim",
         )
     )
+
+    # ---- 主动扫描的授权范围(比"有没有装工具"更容易出事)----
+    mode = str(scope_rows.get("mode") or "allowlist")
+    allowed = scope_rows.get("allowlist") or []
+    print()
+    if mode == "any":
+        print("  " + p("主动授权 any —— 不检查目标归属,仅在已获书面授权时使用", "red"))
+    elif mode == "off":
+        print("  " + p("主动授权 off —— 主动扫描已被策略关闭", "yellow"))
+    else:
+        print(
+            f"  主动授权 allowlist —— 只打这 {len(allowed)} 个域(及其子域):"
+        )
+        for entry in allowed[:10]:
+            print("    " + p(entry, "dim"))
+        if len(allowed) > 10:
+            print("    " + p(f"… 以及另外 {len(allowed) - 10} 条", "dim"))
+        print(
+            "  "
+            + p(
+                "要扫自己的服务器:reconifyx scan <域> --authorize <域> "
+                "(或把它写进 ADAPTER_ACTIVE_ALLOWLIST)",
+                "dim",
+            )
+        )
+
+    # ---- 被动源(1.1.1 的冗余)----
+    ready_passive = [r for r in passive_rows if r["configured"] and r["selected"]]
+    pending = [r for r in passive_rows if not r["configured"]]
+    default_off = [
+        r for r in passive_rows if r["configured"] and not r["selected"]
+    ]
+    print()
+    print(
+        f"  被动冗余源 {len(ready_passive)}/{len(passive_rows)} 在用"
+        + (f"(未配 key:{', '.join(r['name'] for r in pending[:8])})" if pending else "")
+    )
+    if default_off:
+        print(
+            "  "
+            + p(
+                f"  默认关闭:{', '.join(r['name'] for r in default_off)}"
+                " —— 上游当前不可用;点名即可启用",
+                "dim",
+            )
+        )
+    print("  " + p(f"PASSIVE_EXTRA_SOURCES={settings.PASSIVE_EXTRA_SOURCES}", "dim"))
 
     if not rows:
         print()
@@ -697,12 +815,29 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--active",
         action="store_true",
-        help="打开主动扫描(端口 / 探活 / 爬取 / 接管探测)。默认只用被动的第三方数据源。",
+        help="打开主动扫描(端口 / 探活 / 爬取 / 接管探测)。默认已开,但仍受 --authorize 授权范围约束。",
     )
     scan.add_argument(
         "--route",
         choices=registry_route_choices(),
-        help="适配层路线:passive(默认) / both / active / none",
+        help="适配层路线:both(默认) / passive / active / none",
+    )
+    scan.add_argument(
+        "--authorize",
+        metavar="DOMAINS",
+        action="append",
+        help=(
+            "声明本次扫描已获授权的域名(逗号分隔,可重复)。"
+            "只有落在授权范围内的目标才会被主动扫描;出厂值只含官方公开测试靶。"
+        ),
+    )
+    scan.add_argument(
+        "--scope",
+        choices=("allowlist", "any", "off"),
+        help=(
+            "主动扫描的授权策略:allowlist(默认,只打授权域)/ off(一律不主动)/ "
+            "any(不检查目标 —— 只有你已获书面授权时才用)"
+        ),
     )
     scan.add_argument(
         "--tools",
@@ -713,6 +848,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-adapters",
         action="store_true",
         help="完全关闭外部工具适配层(输出与 1.0 一致)",
+    )
+    scan.add_argument(
+        "--no-sources",
+        action="store_true",
+        help="只跑 1.0 的三个内置被动源,不跑 12 个冗余源",
     )
     scan.add_argument(
         "--no-memory",

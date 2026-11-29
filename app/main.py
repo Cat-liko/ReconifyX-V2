@@ -84,6 +84,7 @@ from app.services import (
 # 设计见 docs/ADAPTERS.md,pipeline 里的每个 augment_* 都保证不抛异常。
 from app.services.adapters import dns_memory as adapter_dns_memory
 from app.services.adapters import pipeline as adapter_pipeline
+from app.services.adapters import scope as adapter_scope
 
 settings = get_settings()
 
@@ -963,6 +964,24 @@ _ADAPTER_PROBE_MIN_INTERVAL = 60.0
 _last_adapter_probe = 0.0
 
 
+def _passive_sources_summary() -> Dict[str, Any]:
+    """被动源的配置状态(纯本地判断,不发请求,可以随便调)。
+
+    为什么放在 `/api/adapters` 而不是另开端点:运维要回答的问题只有一个 ——
+    "这个功能现在到底能干什么"。拆成两个端点,他就一定只看其中一个。
+    """
+    from app.services import sources as passive_sources
+
+    rows = passive_sources.describe(settings)
+    return {
+        "total": len(rows),
+        "configured": sum(1 for row in rows if row["configured"]),
+        "selected": sum(1 for row in rows if row["configured"] and row["selected"]),
+        "mode": str(getattr(settings, "PASSIVE_EXTRA_SOURCES", "auto")),
+        "items": rows,
+    }
+
+
 @app.get("/api/adapters", tags=["meta"])
 async def api_adapters(refresh: bool = Query(False, description="强制重新探测工具可用性")):
     """外部工具适配层的能力矩阵 + 实际可用性。
@@ -983,6 +1002,10 @@ async def api_adapters(refresh: bool = Query(False, description="强制重新探
         "route": str(settings.ADAPTER_ROUTE),
         "active_enabled": bool(settings.ADAPTER_ACTIVE_ENABLED),
         "safe_mode": bool(settings.ADAPTER_SAFE_MODE),
+        # 主动扫描的授权范围。放在这里是刻意的:前端要能一句话回答
+        # "我现在点一下,会不会有包打到别人家的服务器上"。
+        "active_scope": adapter_scope.summary(settings),
+        "passive_sources": _passive_sources_summary(),
         "replace_builtin": bool(settings.ADAPTER_REPLACE_BUILTIN_SUBDOMAINS),
         "dns_memory_enabled": bool(settings.ADAPTER_DNS_MEMORY_ENABLED),
         "count": len(rows),

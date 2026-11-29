@@ -31,11 +31,12 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from app.schemas.scan import (
+    ActiveScopeSummary,
     AssetRecord,
     DnsMemorySummary,
     EnrichmentReport,
 )
-from app.services.adapters import dns_memory, merge, registry
+from app.services.adapters import dns_memory, merge, registry, scope
 from app.services.adapters.base import (
     AdapterObservation,
     AdapterOptions,
@@ -64,6 +65,11 @@ _TAKEOVER_CAPS = {
     Capability.ORCHESTRATE,
 }
 
+#: 1.0 就有的三个内置源 + 适配层的汇总项。判断"谁算骨干之外的第二证据源"时排除它们。
+_LEGACY_SOURCE_NAMES = frozenset(
+    {"crt.sh", "certspotter", "fofa", "builtin-subdomains", "adapters", "unknown"}
+)
+
 
 @dataclass
 class _Phase:
@@ -84,8 +90,27 @@ def _route_mode(settings: Any) -> str:
     return str(getattr(settings, "ADAPTER_ROUTE", "passive") or "passive").strip().lower()
 
 
-def _report(settings: Any) -> EnrichmentReport:
-    return EnrichmentReport(enabled=True, route=_route_mode(settings))
+def _active_scope(domain: str, settings: Any) -> ActiveScopeSummary:
+    """主动授权结论 —— 每次都记,不管这次有没有真的跑主动工具。
+
+    理由:用户看 Basic 报告时就应该知道"这个域现在允许被主动扫吗"。
+    等他在 Ultra 阶段发现"怎么什么主动工具都没跑"再回头查配置,已经晚了。
+    """
+    payload = scope.summary(settings, domain)
+    return ActiveScopeSummary(
+        mode=str(payload.get("mode") or "allowlist"),
+        authorized=bool(payload.get("authorized", False)),
+        target=str(payload.get("target") or ""),
+        allowlist=list(payload.get("allowlist") or []),
+        note=scope.note(settings, domain),
+    )
+
+
+def _report(settings: Any, domain: str = "") -> EnrichmentReport:
+    report = EnrichmentReport(enabled=True, route=_route_mode(settings))
+    if domain:
+        report.active_scope = _active_scope(domain, settings)
+    return report
 
 
 def _extend(report: EnrichmentReport, phase: _Phase) -> None:
@@ -281,7 +306,7 @@ async def augment_passive(
             truncated=truncated,
             memory=memory_summary,
         )
-        report = _report(settings)
+        report = _report(settings, domain)
         _extend(report, phase)
 
         note_bits = []
@@ -291,6 +316,22 @@ async def augment_passive(
             )
         if recalled_count:
             note_bits.append(f"{recalled_count} host(s) recalled from local DNS memory")
+        # 骨干挂但冗余源还在出货:这是 1.1.1 加冗余之后最常见的"半残"现场。
+        # 必须同时说两句话 ——(a) 有别的源看到了东西,(b) 覆盖仍然不完整。
+        # 只说 (a) 会让人误以为没事,只说 (b) 又解释不了为什么清单不是空的。
+        if degraded:
+            secondary = [
+                src
+                for src in (sources or [])
+                if src.ok and src.name not in _LEGACY_SOURCE_NAMES
+            ]
+            if secondary:
+                found = sum(int(getattr(src, "count", 0) or 0) for src in secondary)
+                note_bits.append(
+                    f"certificate-transparency sources failed, but "
+                    f"{len(secondary)} secondary source(s) still reported "
+                    f"{found} host(s); coverage is likely incomplete"
+                )
         report.note = "; ".join(note_bits)
 
         # ---- degraded:适配器接住了内置源的缺口,就不该再报 degraded ----
@@ -379,10 +420,17 @@ async def augment_active(
             tech_hosts=tech_hosts,
             truncated=truncated,
         )
-        target_report = report if report is not None else _report(settings)
+        target_report = report if report is not None else _report(settings, domain)
         if report is None:
             target_report.enabled = True
         _extend(target_report, phase)
+
+        # 授权状态:即使这次一个主动工具都没装,也要告诉用户"这个域允不允许被
+        # 主动扫"。skipped 的适配器已经在 sources 里各给了一条 reason,这里再给一句
+        # 能直接照做的总结 —— 否则用户看到"主动 0 条"只会以为工具没装好。
+        scope_note = scope.note(settings, domain)
+        if scope_note:
+            target_report.note = _append_note(target_report.note, scope_note)
 
         bits = []
         if phase.tech_hosts:
@@ -453,7 +501,7 @@ async def augment_takeover(
         )
 
         phase = _Phase(results=results, subdomains_added=added)
-        target_report = report if report is not None else _report(settings)
+        target_report = report if report is not None else _report(settings, domain)
         _extend(target_report, phase)
 
         if accumulator.takeover_hints:

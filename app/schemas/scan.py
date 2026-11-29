@@ -230,6 +230,22 @@ class DnsMemorySummary(BaseModel):
     new_hosts: int = Field(0, description="本轮首次出现的主机数(first_seen = 今天)")
 
 
+class ActiveScopeSummary(BaseModel):
+    """本次扫描真正的主动授权状态。
+
+    为什么它必须出现在报告里而不是只写在配置里:报告会被转发、会被存档、
+    会被三个月后的自己当成"当时的证据"。看到一份标着 `authorized: true` 的报告,
+    就必须能同时看到**凭什么**授权(哪条 allowlist 命中的),否则这个字段
+    等于一句无人能核对的自我声明。
+    """
+
+    mode: str = Field("allowlist", description="allowlist / any / off")
+    authorized: bool = Field(False, description="本次目标是否在授权范围内")
+    target: str = Field("", description="被判定(归一化后)的目标域")
+    allowlist: List[str] = Field(default_factory=list, description="生效中的授权清单")
+    note: str = Field("", description="人读说明;需要提醒时非空(英文)")
+
+
 class EnrichmentReport(BaseModel):
     """一次扫描里外部工具适配层的总账。
 
@@ -241,6 +257,13 @@ class EnrichmentReport(BaseModel):
     route: str = Field("passive", description="本次生效的路线模式:passive / both / active / none")
     sources: List[EnrichmentSource] = Field(
         default_factory=list, description="每个被调用(或本应调用)的工具的健康状态"
+    )
+    active_scope: Optional[ActiveScopeSummary] = Field(
+        None,
+        description=(
+            "主动扫描的授权范围结论。**每次扫描都会记录**,哪怕这次一个主动工具"
+            "都没跑 —— 看报告的人要先知道'允不允许主动打',再去看'打了什么'。"
+        ),
     )
     subdomains_added: int = Field(0, description="外部工具带来的新增子域名数")
     assets_added: int = Field(0, description="外部工具带来的新增 IP 资产数")

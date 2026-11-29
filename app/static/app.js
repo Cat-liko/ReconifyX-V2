@@ -832,6 +832,23 @@ function panelLive(data) {
 // ==================== 渲染:外部工具适配层 ====================
 
 /**
+ * 主动授权状态 → 一句话。
+ *
+ * 三档的后果差别极大，所以措辞必须精确：
+ *   allowlist + 已授权 → 会真的发包给这个域
+ *   allowlist + 未授权 → 一个包都不发（被动结果照旧）
+ *   any                → 不检查目标归属
+ */
+function describeScope(scope) {
+  const modeNames = { allowlist: '仅授权域', off: '已关闭', any: '不检查目标' };
+  const mode = modeNames[scope.mode] || scope.mode || '-';
+  if (scope.mode === 'any') return `${mode} · 不检查目标归属`;
+  if (scope.mode === 'off') return `${mode} · 主动扫描被策略关闭`;
+  if (scope.authorized) return `${mode} · ${scope.target || '-'} 已授权，允许主动扫描`;
+  return `${mode} · ${scope.target || '-'} 未授权，只做被动`;
+}
+
+/**
  * 外部工具总账。
  *
  * 三种状态必须分开显示，否则用户会误判环境：
@@ -847,17 +864,27 @@ function panelEnrichment(enrichment) {
     active: '仅主动',
     none: '已关闭',
   };
-  box.append(
-    kv([
-      ['路线', routeNames[enrichment.route] || enrichment.route || '-'],
-      [
-        '被动 DNS 记忆',
-        enrichment.dns_memory
-          ? `已知 ${fmtInt(enrichment.dns_memory.total_known)} · 补回 ${fmtInt(enrichment.dns_memory.recalled)} · 首次出现 ${fmtInt(enrichment.dns_memory.new_hosts)}`
-          : '未启用',
-      ],
-    ])
-  );
+  const rows = [
+    ['路线', routeNames[enrichment.route] || enrichment.route || '-'],
+    [
+      '被动 DNS 记忆',
+      enrichment.dns_memory
+        ? `已知 ${fmtInt(enrichment.dns_memory.total_known)} · 补回 ${fmtInt(enrichment.dns_memory.recalled)} · 首次出现 ${fmtInt(enrichment.dns_memory.new_hosts)}`
+        : '未启用',
+    ],
+  ];
+  // 主动授权:报告里最该被一眼看到的一行。它决定"这次有没有包打到目标主机上",
+  // 是转发/存档这份报告的人唯一能核对的授权证据。
+  const scope = enrichment.active_scope;
+  if (scope) {
+    rows.splice(1, 0, ['主动授权', describeScope(scope)]);
+  }
+  box.append(kv(rows));
+  if (scope && (scope.mode === 'any' || (scope.mode === 'allowlist' && !scope.authorized))) {
+    box.append(el('div', 'empty', scope.mode === 'any'
+      ? '授权策略为 any：不检查目标归属。仅在你已获得书面授权时使用。'
+      : `目标 ${scope.target || '-'} 不在授权范围内，本次只做了被动测绘（没有任何主动请求打到目标）。`));
+  }
 
   const stats = [
     ['新增子域', enrichment.subdomains_added],
@@ -940,7 +967,25 @@ async function loadAdapterBar() {
     `外部工具：${fmtInt(ready)}/${fmtInt(enabled)} 就绪（共 ${fmtInt(info.count)} 个适配器）`
   );
   bar.append(label);
-  bar.append(el('span', 'muted', ` · 路线 ${info.route}${info.active_enabled ? ' · 主动扫描已开' : ''}`));
+  const scope = info.active_scope || {};
+  const scopeText =
+    scope.mode === 'any'
+      ? '主动授权 any（不检查目标）'
+      : scope.mode === 'off'
+        ? '主动已关'
+        : `主动仅授权域 ${(scope.allowlist || []).length} 个`;
+  bar.append(el('span', 'muted', ` · 路线 ${info.route} · ${scopeText}`));
+
+  const passive = info.passive_sources || null;
+  if (passive && passive.total) {
+    bar.append(
+      el(
+        'span',
+        'muted',
+        ` · 被动源 ${fmtInt(passive.selected)}/${fmtInt(passive.total)} 在用`
+      )
+    );
+  }
 
   const missing = (info.adapters || []).filter((row) => row.enabled && !row.available);
   if (missing.length) {

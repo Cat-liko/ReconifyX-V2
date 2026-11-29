@@ -1,0 +1,289 @@
+"""主动扫描的授权范围(`app/services/adapters/scope.py`)与接在基类上的那道闸。
+
+这一版里最该被测试覆盖的就是这里 —— 它决定"会不会有包打到别人家的服务器上"。
+所以测试重心不是"功能是否丰富",而是:
+
+  1. **该拒的时候一定拒**:未授权域、IP、空清单、写错策略值,任何一条都不许放行;
+  2. **该放的时候真的放**:否则运维会以为工具坏了,然后想办法绕过它;
+  3. **"没配"不等于"全放"**:清单为空时任何人都不许主动打。
+
+零包的工具(naabu 的 `-passive` Shinodan 模式)不该被这道闸拦住 ——
+它一个包都不打目标,拦它只会让用户困惑。
+"""
+
+import pytest
+from adapter_helpers import install_fake_tool, make_settings
+
+from app.core.config import Settings
+from app.services.adapters import scope
+from app.services.adapters.base import AdapterOptions, BaseAdapter, Capability, Route
+
+
+class _ActiveAdapter(BaseAdapter):
+    """最小的主动适配器:只用来测闸门,`_parse` 返回空。"""
+
+    name = "scope-active"
+    capability = Capability.HTTP
+    route = Route.ACTIVE
+    binary = "scope-active"
+
+    def _build_argv(self, target, options, binary, workdir):
+        return [binary, target]
+
+    def _parse(self, output, target, options):
+        return []
+
+
+# ===========================================================================
+# 1) 清单解析:宁可丢一条看不懂的,也不能意外放行
+# ===========================================================================
+
+
+class TestParseAllowlist:
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("example.com,test.org", ["example.com", "test.org"]),
+            ("a.com; b.com,c.com", ["a.com", "b.com", "c.com"]),
+            ("  Example.COM.  ", ["example.com"]),
+            ("https://a.example.com:8443/path", ["a.example.com"]),
+            ("*.wild.example.com", ["wild.example.com"]),
+            ("example.com,example.com", ["example.com"]),  # 去重
+            (["x.com", "Y.com"], ["x.com", "y.com"]),
+        ],
+    )
+    def test_parses_and_normalizes(self, raw, expected):
+        assert scope.parse_allowlist(raw) == expected
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            "*",              # 有人会想写"全放行" —— 必须被吃掉
+            "*.*",
+            ".",
+            "https://",
+            "localhost",      # 单标签:不是我们要管的资产
+            "not a host",
+            "",
+            None,
+            "   ",
+        ],
+    )
+    def test_drops_garbage(self, raw):
+        assert scope.parse_allowlist(raw) == []
+
+    def test_ip_entries_are_kept(self):
+        assert scope.parse_allowlist("10.0.0.5, 192.0.2.1") == ["10.0.0.5", "192.0.2.1"]
+
+
+class TestNormalizeTarget:
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            ("Example.COM.", "example.com"),
+            ("https://a.example.com/x", "a.example.com"),
+            ("a.example.com:8443", "a.example.com"),
+            ("", ""),
+        ],
+    )
+    def test_normalizes(self, raw, expected):
+        assert scope.normalize_target(raw) == expected
+
+
+# ===========================================================================
+# 2) 授权判定
+# ===========================================================================
+
+
+class TestAuthorization:
+    def test_default_scope_is_allowlist_with_test_targets(self):
+        settings = Settings()
+        assert scope.scope_mode(settings) == scope.SCOPE_ALLOWLIST
+        allowed = scope.allowlist(settings)
+        for host in scope.DEFAULT_TEST_TARGETS:
+            assert host in allowed
+
+    @pytest.mark.parametrize(
+        "target",
+        ["example.com", "www.example.com", "scanme.nmap.org", "scanme.sh", "foo.test"],
+    )
+    def test_authorized_targets(self, target):
+        assert scope.is_authorized(target, Settings()) is True
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "badexample.com",          # 少写一个点 = 别人的域名
+            "example.com.evil.net",    # 被我方后缀套娃
+            "realcompany.com",         # 出厂配置里没有它
+            "192.0.2.1",
+            "",
+        ],
+    )
+    def test_unauthorized_targets(self, target):
+        assert scope.is_authorized(target, Settings()) is False
+
+    def test_empty_allowlist_means_nobody(self):
+        # `ADAPTER_ACTIVE_ALLOWLIST=` 必须被理解成"谁也不许",而不是"全放行"。
+        settings = Settings()
+        settings.ADAPTER_ACTIVE_ALLOWLIST = ""
+        assert scope.is_authorized("example.com", settings) is False
+        # 但 RFC 保留域仍然放行 —— 它们不属于任何人,扫它们无害。
+        assert scope.is_authorized("anything.test", settings) is True
+
+    def test_off_scope_refuses_everything(self):
+        settings = Settings()
+        settings.ADAPTER_ACTIVE_SCOPE = "off"
+        assert scope.is_authorized("example.com", settings) is False
+        assert scope.is_authorized("anything.test", settings) is False
+
+    def test_any_scope_allows_everything(self):
+        settings = Settings()
+        settings.ADAPTER_ACTIVE_SCOPE = "any"
+        assert scope.is_authorized("realcompany.com", settings) is True
+
+    def test_unknown_scope_value_falls_back_to_allowlist(self):
+        # 配置写错(如 allow-list)时退化成最安全的那一档,而不是"放行"
+        settings = Settings()
+        settings.ADAPTER_ACTIVE_SCOPE = "allow-list"
+        assert scope.scope_mode(settings) == scope.SCOPE_ALLOWLIST
+        assert scope.is_authorized("realcompany.com", settings) is False
+
+    def test_ip_requires_exact_match(self):
+        settings = Settings()
+        settings.ADAPTER_ACTIVE_ALLOWLIST = "10.0.0.5"
+        assert scope.is_authorized("10.0.0.5", settings) is True
+        # 后缀匹配对 IP 毫无意义:`10.0.0.6` 不能因为共享前缀被放行
+        assert scope.is_authorized("10.0.0.6", settings) is False
+
+    def test_subdomain_of_authorized_domain_is_allowed(self):
+        settings = Settings()
+        settings.ADAPTER_ACTIVE_ALLOWLIST = "corp.example.net"
+        assert scope.is_authorized("a.b.corp.example.net", settings) is True
+        assert scope.is_authorized("corp.example.net.evil.com", settings) is False
+
+
+class TestReason:
+    def test_authorized_has_no_reason(self):
+        assert scope.active_scope_reason(Settings(), "example.com") is None
+
+    def test_unauthorized_reason_is_actionable(self):
+        reason = scope.active_scope_reason(Settings(), "realcompany.com")
+        assert "not in the active-scan scope" in reason
+        # 必须告诉人怎么改,而且要说清被动结果不受影响(否则会被误读成"扫不了")
+        assert "ADAPTER_ACTIVE_ALLOWLIST" in reason
+        assert "passive results are unaffected" in reason
+
+    def test_off_reason_mentions_policy(self):
+        settings = Settings()
+        settings.ADAPTER_ACTIVE_SCOPE = "off"
+        assert "ADAPTER_ACTIVE_SCOPE=off" in scope.active_scope_reason(
+            settings, "example.com"
+        )
+
+    def test_summary_shape(self):
+        payload = scope.summary(Settings(), "realcompany.com")
+        assert payload["mode"] == "allowlist"
+        assert payload["authorized"] is False
+        assert payload["target"] == "realcompany.com"
+        assert isinstance(payload["allowlist"], list)
+        assert payload["reason"]
+
+
+# ===========================================================================
+# 3) 闸门:真的会在 run() 里拦住
+# ===========================================================================
+
+
+class TestActiveGate:
+    async def test_unauthorized_target_is_skipped_before_locating(self, monkeypatch):
+        async def fake_resolve(*args, **kwargs):
+            raise AssertionError("未授权的目标连工具定位都不该做")
+
+        monkeypatch.setattr(locate_module(), "resolve", fake_resolve)
+        settings = Settings()
+        settings.ADAPTER_ACTIVE_ALLOWLIST = "only-this.example.net"
+        result = await _ActiveAdapter(settings).run(
+            "realcompany.com", AdapterOptions(domain="realcompany.com")
+        )
+        assert result.skipped is True
+        assert result.degraded is False  # "没跑"不是"跑坏了"
+        assert result.ok is False
+        assert "not in the active-scan scope" in result.degraded_reason
+
+    async def test_authorized_target_proceeds(self, monkeypatch):
+        install_fake_tool(monkeypatch, "")
+        result = await _ActiveAdapter(make_settings(ADAPTER_ACTIVE_ALLOWLIST="example.com")).run(
+            "example.com", AdapterOptions(domain="example.com")
+        )
+        assert result.skipped is False
+        assert result.degraded is False
+
+    async def test_scope_any_skips_the_check(self, monkeypatch):
+        install_fake_tool(monkeypatch, "")
+        result = await _ActiveAdapter(make_settings(ADAPTER_ACTIVE_SCOPE="any")).run(
+            "realcompany.com", AdapterOptions(domain="realcompany.com")
+        )
+        assert result.skipped is False
+
+    async def test_engine_off_blocks_even_when_authorized(self, monkeypatch):
+        async def fake_resolve(*args, **kwargs):
+            raise AssertionError("策略为 off 时不该定位工具")
+
+        monkeypatch.setattr(locate_module(), "resolve", fake_resolve)
+        result = await _ActiveAdapter(
+            make_settings(ADAPTER_ACTIVE_ENABLED=False)
+        ).run("example.com", AdapterOptions(domain="example.com"))
+        assert result.skipped is True
+        assert "active route disabled" in result.degraded_reason
+
+
+class TestZeroPacketToolsAreNotGated:
+    """naabu 的 `-passive`(Shodan InternetDB)一个包都不打目标,不该被授权闸拦住。"""
+
+    def test_naabu_passive_mode_flips_route(self):
+        from app.services.adapters.naabu_adapter import NaabuAdapter
+
+        settings = Settings()
+        settings.NAABU_PASSIVE_ONLY = True
+        assert NaabuAdapter(settings).route is Route.PASSIVE
+
+        settings.NAABU_PASSIVE_ONLY = False
+        assert NaabuAdapter(settings).route is Route.ACTIVE
+
+
+# ===========================================================================
+# 4) 报告:授权结论必须进报告
+# ===========================================================================
+
+
+class TestReport:
+    def test_report_carries_scope_for_unauthorized_target(self):
+        from app.services.adapters import pipeline
+
+        report = pipeline._report(Settings(), "realcompany.com")
+        assert report.active_scope is not None
+        assert report.active_scope.mode == "allowlist"
+        assert report.active_scope.authorized is False
+        assert report.active_scope.target == "realcompany.com"
+        assert report.active_scope.note  # 有一句人读提示
+
+    def test_report_carries_scope_for_authorized_target(self):
+        from app.services.adapters import pipeline
+
+        report = pipeline._report(Settings(), "example.com")
+        assert report.active_scope.authorized is True
+        assert report.active_scope.note == ""
+
+
+def locate_module():
+    """延迟 import:`locate` 在 import 期会读配置,提前拿会污染其它用例的缓存。"""
+    from app.services.adapters import locate
+
+    return locate
+
+
+def test_scope_summary_has_no_target_when_not_scanned():
+    payload = scope.summary(Settings())
+    assert "target" not in payload
+    assert payload["defaults"] == list(scope.DEFAULT_TEST_TARGETS)
