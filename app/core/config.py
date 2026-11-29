@@ -139,7 +139,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.6"
+    VERSION: str = "1.1.7"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -466,26 +466,36 @@ class Settings(BaseSettings):
     ADAPTER_PROBE_TTL_SECONDS: int = 300
 
     # ---- 主动扫描总闸与速率 ----
-    # 默认开(1.1.1 起)。但"开"不等于"随便打":真正的闸是下面那个授权范围
-    # (`ADAPTER_ACTIVE_SCOPE` / `ADAPTER_ACTIVE_ALLOWLIST`)。
-    # 两层为什么都要:前者是"这台机器上的运营者想不想主动扫描",后者是
-    # "这个域名归不归他管"。前者是偏好,后者是法律边界,不能合成一个开关。
+    # 默认开。但"开"不等于"随便打":真正的闸是下面那个授权范围(ADAPTER_ACTIVE_SCOPE)。
+    # 1.1.7 起这里只剩一层含义明确的开关:**这台机器上允不允许发主动包**。
+    # "这个域归不归他管"不再由清单回答,改由每一次扫描的显式勾选回答(见下)。
     #
     # 1.1.3 起它管的是**全部主动发包**,不只是外部工具:置 false 之后,Pro/Ultra
     # 的探活(HTTP)、TLS 握手、接管正文抓取也会停 —— 之前它们绕过了这个开关,
     # 导致"主动扫描关了却仍在发 HTTP"。DNS 查询不受它约束(见 scope.py)。
     ADAPTER_ACTIVE_ENABLED: bool = True
-    # 主动扫描的目标范围。三档:
-    #   allowlist = 只打 ADAPTER_ACTIVE_ALLOWLIST 里的域(默认,出厂值只含
-    #               官方公开测试靶和 RFC 2606 保留域,所以默认状态下打不到任何真实业务)
+    # 主动扫描的目标范围。四档:
+    #   consent   = **逐次确认**(1.1.7 起的默认):不校验域名清单,是否允许向目标发包
+    #               完全由这一次扫描的 `modes.active` 决定 —— 网页上就是那个
+    #               「主动探测」勾选框,命令行是 `--mode active|both`。
+    #               为什么换掉 allowlist:那份清单是"授权"的代理指标,而真正的授权
+    #               本来就发生在**人对某一次扫描点头**的那一刻。把代理指标做成配置项,
+    #               代价是每加一个自家域名都要改配置、重启、再祈祷没写错后缀 ——
+    #               于是所有人最后都把它改成 `any`,授权判断形同虚设。
+    #               换成逐次确认之后,"要不要打这个域"这个问题每一次都会被真的问一遍。
+    #   allowlist = 只打 ADAPTER_ACTIVE_ALLOWLIST 里的域(1.1.6 及之前的默认)
     #   off       = 一律不发 HTTP/TCP(即使 ADAPTER_ACTIVE_ENABLED=true)。DNS 查询照旧
-    #   any       = 不检查目标。**只有在你已获得书面授权时才用**
-    ADAPTER_ACTIVE_SCOPE: str = "allowlist"
+    #   any       = 同上但不校验目标 —— 与 consent 的区别是它连"每次确认"都不要,
+    #               适合无人值守的批量任务。**只有在你已获得书面授权时才用**
+    ADAPTER_ACTIVE_SCOPE: str = "consent"
+    # **只在 ADAPTER_ACTIVE_SCOPE=allowlist 时生效**(1.1.7 起默认走 consent,不再查它)。
     # 授权的目标域(逗号分隔)。匹配规则是"按标签的后缀匹配":
     # 写了 example.com 就同时覆盖 a.example.com,但绝不覆盖 badexample.com。
     # 另外 *_TEST_TLDS 里的保留域(.test / .example / .invalid / .localhost)
     # 永远放行 —— 它们按 RFC 2606/6761 保留,不属于任何人,扫它们无害。
-    # 换成你们自己的域名就把它加进来(或用 CLI:scan <域名> --authorize <域名>)。
+    # 想让"授权"回到静态清单(例如给无人值守的批量任务固定边界),把它写成
+    # ADAPTER_ACTIVE_SCOPE=allowlist 再把域名加进来,或用 CLI:
+    #   reconifyx scan <域名> --authorize <域名>   (--authorize 会自动切到 allowlist)
     ADAPTER_ACTIVE_ALLOWLIST: str = (
         "scanme.nmap.org,scanme.sh,example.com,example.net,example.org"
     )

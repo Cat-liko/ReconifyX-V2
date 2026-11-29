@@ -9,6 +9,12 @@
 
 零包的工具(naabu 的 `-passive` Shinodan 模式)不该被这道闸拦住 ——
 它一个包都不打目标,拦它只会让用户困惑。
+
+1.1.7 的出厂策略是 `consent`(逐次确认,不校验域名清单)。本模块多数用例验证的
+是 **allowlist 策略**的实现细节(后缀匹配、有效期、网段、空清单),所以整个模块
+固定在 `allowlist` 下跑 —— 否则那些断言会被 consent 的"一律放行"掩盖掉。
+consent 自己的行为由 `TestConsentMode` 单独覆盖,两套语义都有测试,谁也不会
+悄悄吞掉另一套。
 """
 
 from datetime import date
@@ -19,6 +25,12 @@ from adapter_helpers import install_fake_tool, make_settings
 from app.core.config import Settings
 from app.services.adapters import scope
 from app.services.adapters.base import AdapterOptions, BaseAdapter, Capability, Route
+
+
+@pytest.fixture(autouse=True)
+def _pin_allowlist_mode(monkeypatch):
+    """把本模块的默认策略固定成 allowlist(见模块 docstring 最后一段)。"""
+    monkeypatch.setenv("ADAPTER_ACTIVE_SCOPE", "allowlist")
 
 
 class _ActiveAdapter(BaseAdapter):
@@ -98,12 +110,23 @@ class TestNormalizeTarget:
 
 
 class TestAuthorization:
-    def test_default_scope_is_allowlist_with_test_targets(self):
+    def test_allowlist_default_has_test_targets(self):
         settings = Settings()
         assert scope.scope_mode(settings) == scope.SCOPE_ALLOWLIST
         allowed = scope.allowlist(settings)
         for host in scope.DEFAULT_TEST_TARGETS:
             assert host in allowed
+
+    def test_config_default_is_consent(self, monkeypatch):
+        """出厂默认策略是 consent(1.1.7):不校验域名清单,靠逐次确认。
+
+        这条与上一条一起构成"两个默认值"的事实:配置里没写就是 consent,
+        写了 allowlist 才是清单模式。
+        """
+        monkeypatch.delenv("ADAPTER_ACTIVE_SCOPE", raising=False)
+        from app.core.config import Settings as FreshSettings
+
+        assert scope.scope_mode(FreshSettings()) == scope.SCOPE_CONSENT
 
     @pytest.mark.parametrize(
         "target",
@@ -190,6 +213,74 @@ class TestReason:
         assert payload["target"] == "realcompany.com"
         assert isinstance(payload["allowlist"], list)
         assert payload["reason"]
+
+
+# ===========================================================================
+# 2b) consent 策略(1.1.7 的出厂默认):不校验清单,靠逐次确认
+# ===========================================================================
+
+
+class TestConsentMode:
+    def _settings(self, **kw):
+        return Settings(ADAPTER_ACTIVE_SCOPE="consent", **kw)
+
+    @pytest.mark.parametrize(
+        "target",
+        ["realcompany.com", "badexample.com", "10.0.0.5", "corp.internal.example"],
+    )
+    def test_no_domain_restriction(self, target):
+        """目标层面不再有"没授权"这回事 —— 这就是"去掉域名限制"。"""
+        settings = self._settings(ADAPTER_ACTIVE_ALLOWLIST="")
+        assert scope.scope_mode(settings) == scope.SCOPE_CONSENT
+        assert scope.is_authorized(target, settings) is True
+        assert scope.active_scope_reason(settings, target) is not None  # 但本次没确认
+
+    def test_without_consent_nothing_is_allowed(self):
+        """没进 consent_scope 的调用一律被拒 —— 直接调 adapter.run() 也绕不过去。"""
+        settings = self._settings()
+        allowed, reason = scope.active_verdict(settings, "corp.io")
+        assert allowed is False
+        assert "consent" in reason and "主动探测" in reason
+
+    def test_inside_consent_scope_everything_is_allowed(self):
+        settings = self._settings()
+        with scope.consent_scope(True):
+            assert scope.active_verdict(settings, "corp.io") == (True, "")
+            assert scope.active_scope_reason(settings, "corp.io") is None
+
+    def test_consent_does_not_leak_out_of_the_block(self):
+        settings = self._settings()
+        with scope.consent_scope(True):
+            assert scope.consent_granted() is True
+        assert scope.consent_granted() is False
+        assert scope.active_verdict(settings, "corp.io")[0] is False
+
+    def test_consent_false_closes_the_gate(self):
+        """只选了被动探测时,阶段入口传进来的就是 False。"""
+        settings = self._settings()
+        with scope.consent_scope(False):
+            assert scope.active_verdict(settings, "corp.io")[0] is False
+
+    def test_operator_switch_still_wins(self):
+        """ADAPTER_ACTIVE_ENABLED=false 是运营者偏好,consent 不能覆盖它。"""
+        settings = self._settings(ADAPTER_ACTIVE_ENABLED=False)
+        with scope.consent_scope(True):
+            allowed, reason = scope.active_verdict(settings, "corp.io")
+        assert allowed is False
+        assert "ADAPTER_ACTIVE_ENABLED=false" in reason
+
+    def test_summary_reports_consent_without_contradiction(self):
+        payload = scope.summary(self._settings(), "corp.io")
+        assert payload["mode"] == "consent"
+        assert payload["authorized"] is True
+        # authorized=true 与 reason="没确认"同时出现会让读者以为工具坏了,
+        # 所以 consent 模式下 reason 必须为空。
+        assert payload["reason"] is None
+
+    def test_note_explains_where_consent_happens(self):
+        note = scope.note(self._settings(), "corp.io")
+        assert "consent" in note
+        assert "主动探测" in note
 
 
 # ===========================================================================

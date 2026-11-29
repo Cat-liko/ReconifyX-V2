@@ -192,6 +192,22 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     lines.append(f"# ReconifyX 扫描报告 — `{domain}`")
     lines.append("")
     lines.append(f"- **计划**: {plan}")
+    # 探测方式(1.1.7):报告第一屏就要能回答"这一轮到底碰没碰目标"。
+    # 缺了它,一份"存活主机 0"的 md 可以被读成"目标没有活服务器",
+    # 而真相是"这一轮只勾了被动,一个 HTTP 包都没发"。
+    modes = payload.get("modes") or {}
+    if modes:
+        if modes.get("passive") and modes.get("active"):
+            mode_text = "被动 + 主动"
+        elif modes.get("passive"):
+            mode_text = "仅被动(未向目标发 HTTP/TCP)"
+        else:
+            mode_text = "仅主动(未做被动发现)"
+        line = f"- **探测方式**: {mode_text}"
+        requested = payload.get("plan_requested")
+        if requested:
+            line += f"(计划由 {requested} 升为 {plan})"
+        lines.append(line)
     lines.append(f"- **任务**: `{payload.get('job_id', '-')}`")
     lines.append(f"- **创建时间**: {payload.get('created_at', '-')}")
     lines.append(f"- **完成时间**: {payload.get('finished_at', '-')}")
@@ -418,6 +434,11 @@ def suggested_filename(payload: Dict[str, Any], fmt: str) -> str:
     """``example.com_Ultra_20260101_120000.json`` 这种稳定、可排序的名字。"""
     domain = str(payload.get("domain") or "result")
     plan = str(payload.get("plan") or "")
+    # 探测方式进文件名(1.1.7):同一个域名同一天各导出一次"仅被动"和"全量",
+    # 名字只差时间戳的话,两次导出的文件放进同一个归档目录就分不清哪份是哪份了。
+    modes = payload.get("modes") or {}
+    if modes and not (modes.get("passive") and modes.get("active")):
+        plan += "-passive" if modes.get("passive") else "-active"
     stamp: Optional[str] = None
     finished = payload.get("finished_at") or payload.get("created_at")
     if isinstance(finished, str) and len(finished) >= 19:

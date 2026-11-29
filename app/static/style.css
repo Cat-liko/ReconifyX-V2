@@ -330,3 +330,54 @@ pre.raw {
 .tech-cell { max-width: 260px; white-space: normal; word-break: break-word; font-size: 12px; }
 
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+
+/* ---------- 探测方式选择弹窗(1.1.7) ---------- */
+
+/* 覆盖层用 fixed + inset:0,不用 <dialog>:<dialog> 的 ::backdrop 在暗色主题下
+   要额外的样式覆盖,而这里只需要一层半透明遮罩 + 一张卡片。 */
+.modal {
+  position: fixed; inset: 0; z-index: 50;
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+  background: rgba(4, 9, 18, .62);
+  backdrop-filter: blur(2px);
+}
+.modal[hidden] { display: none; }
+.modal-card {
+  width: min(560px, 100%);
+  background: var(--card); border: 1px solid var(--border-strong);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 20px 22px 18px;
+}
+.modal-card h3 { margin: 0 0 4px; font-size: 16px; }
+.modal-sub { margin: 0 0 14px; color: var(--muted); font-size: 12.5px; }
+
+.opt {
+  display: flex; gap: 11px; align-items: flex-start;
+  padding: 11px 13px; margin-bottom: 9px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-soft); cursor: pointer; transition: .13s;
+}
+.opt:hover { border-color: var(--border-strong); }
+.opt:has(input:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--bg-soft));
+}
+.opt input { margin-top: 3px; width: auto; flex: none; }
+.opt-body { display: flex; flex-direction: column; gap: 3px; }
+.opt-name { font-weight: 700; font-size: 13.5px; }
+.opt-desc { color: var(--muted); font-size: 12px; line-height: 1.55; }
+.opt-desc b { color: var(--text); font-weight: 600; }
+
+.modal-warn {
+  margin: 2px 0 8px; padding: 8px 11px; font-size: 12.5px; line-height: 1.5;
+  color: var(--warn); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  border-radius: 8px;
+}
+.modal-warn[hidden] { display: none; }
+.modal-hint { margin: 6px 0 0; min-height: 18px; color: var(--muted); font-size: 12px; }
+.modal-actions {
+  display: flex; gap: 9px; justify-content: flex-end;
+  margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--border);
+}

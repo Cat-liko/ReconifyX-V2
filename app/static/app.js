@@ -26,10 +26,15 @@ const POLL_INTERVAL_MS = 1200;
 const MAX_POLLS = 1500;
 const THEME_KEY = 'reconifyx.theme';
 const KEY_STORE = 'reconifyx.apiKey';
+// 上一次勾的探测方式。记住它是为了"同一个域第二次扫还是同样两种" ——
+// 每次都从默认值开始,等于每次都要多点一遍。
+const MODE_STORE = 'reconifyx.modes';
 
 const state = {
   meta: null,
   plan: 'Basic',
+  // 本次扫描勾的探测方式(1.1.7)。null = 还没选过,请求里不传 = 跟随计划。
+  modes: null,
   job: null,
   diff: undefined,
   history: undefined,
@@ -354,6 +359,135 @@ function parseDomains(raw) {
     .filter(Boolean);
 }
 
+// ---- 探测方式选择(1.1.7)----
+//
+// 为什么要在点"开始扫描"之后才弹:计划卡片回答的是"扫多深",这里回答的是
+// "允不允许出网"。两个问题分开问,才能表达"我用 Ultra 的深度,但这次一个包都
+// 别发"这种组合 —— 而它是真实需求:被动阶段会把域名送到十几个第三方 API。
+// 为什么不直接做成页面上的两个常驻开关:那样它们会一直显示在那里,点"开始扫描"
+// 时人已经忘了自己上次把主动关掉了,于是拿到一份没有存活主机的报告。
+
+function loadModePref() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(MODE_STORE) || 'null');
+    if (raw && typeof raw === 'object') {
+      const passive = !!raw.passive;
+      const active = !!raw.active;
+      // 存坏了(两个都 false)时回到默认:两个都选。绝不把"记忆里的空选择"
+      // 当成用户这一次的意图 —— 那等于替他关掉了两种探测。
+      if (passive || active) return { passive, active };
+    }
+  } catch (_) {
+    /* localStorage 被禁用时静默用默认值 */
+  }
+  return { passive: true, active: true };
+}
+
+function saveModePref(modes) {
+  try {
+    localStorage.setItem(MODE_STORE, JSON.stringify(modes));
+  } catch (_) {
+    /* 存不了就算了,不影响这次扫描 */
+  }
+}
+
+function currentPlanCapability() {
+  const plans = (state.meta && state.meta.plans) || [];
+  return plans.find((p) => p.name === state.plan) || null;
+}
+
+function planHasActive(planName) {
+  const cap = currentPlanCapability();
+  if (!cap) return true;
+  // 老后端没有这个字段时按"有"处理,弹窗才不会凭一个缺失字段报错。
+  return cap.has_active !== false;
+}
+
+let modeResolver = null;
+
+function syncModeDialog() {
+  const passive = $('optPassive').checked;
+  const active = $('optActive').checked;
+  $('modeGo').disabled = !(passive || active);
+
+  const hint = [];
+  if (!passive && active) {
+    hint.push('只主动:不做子域发现,探测目标只有你输入的这个域名本身。');
+  } else if (passive && !active) {
+    hint.push('只被动:一个 HTTP 包都不发;探活、TLS、接管正文会跳过。');
+  }
+  if (!passive && !active) {
+    hint.push('至少选一个 —— 两个都不选就没东西可扫。');
+  }
+  $('modeHint').textContent = hint.join(' ');
+
+  // Basic 没有主动阶段:勾了就一定会被升到 Pro(后端同样这么判)。
+  // 必须在**提交之前**说出来,而不是等报告里出现"计划:Pro"再让人惊讶。
+  const warn = $('modeWarn');
+  if (active && !planHasActive(state.plan)) {
+    warn.hidden = false;
+    warn.textContent =
+      `${state.plan} 计划不含主动探测,本次将按 Pro 执行` +
+      `(报告里会写明"计划由 ${state.plan} 升为 Pro")。` +
+      '想要完全按 Basic 跑,取消勾选「主动探测」。';
+  } else {
+    warn.hidden = true;
+    warn.textContent = '';
+  }
+}
+
+function closeModeDialog(value) {
+  $('modeModal').hidden = true;
+  const resolve = modeResolver;
+  modeResolver = null;
+  if (resolve) resolve(value);
+}
+
+function openModeDialog(targets) {
+  if (modeResolver) return Promise.resolve(null); // 已经开着,忽略重复点击
+  const pref = loadModePref();
+  $('optPassive').checked = pref.passive;
+  $('optActive').checked = pref.active;
+
+  const label =
+    targets.length > 1
+      ? `${targets.length} 个域名 · ${state.plan} 计划`
+      : `${targets[0]} · ${state.plan} 计划`;
+  $('modeTarget').textContent = label;
+
+  syncModeDialog();
+  $('modeModal').hidden = false;
+  $('modeGo').focus();
+
+  return new Promise((resolve) => {
+    modeResolver = resolve;
+  });
+}
+
+function bindModeDialog() {
+  $('optPassive').addEventListener('change', syncModeDialog);
+  $('optActive').addEventListener('change', syncModeDialog);
+  $('modeCancel').addEventListener('click', () => closeModeDialog(null));
+  $('modeGo').addEventListener('click', () => {
+    const passive = $('optPassive').checked;
+    const active = $('optActive').checked;
+    if (!passive && !active) return;
+    const modes = { passive, active };
+    saveModePref(modes);
+    closeModeDialog(modes);
+  });
+  // 点遮罩关闭 = 取消;点卡片本身不关(否则拖动选择文字就会误关)
+  $('modeModal').addEventListener('click', (ev) => {
+    if (ev.target === $('modeModal')) closeModeDialog(null);
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && modeResolver) {
+      ev.preventDefault();
+      closeModeDialog(null);
+    }
+  });
+}
+
 async function startScan() {
   if (state.busy) return;
   const batch = $('batchMode').checked;
@@ -363,6 +497,15 @@ async function startScan() {
     statusLine(batch ? '请至少输入一个域名' : '请输入要扫描的主域名', 'error');
     return;
   }
+
+  // 先问"哪两种探测",再发请求。取消 = 什么都没发生(不去动结果区,
+  // 免得把上一次的报告清空之后又没扫)。
+  const modes = await openModeDialog(domains);
+  if (!modes) {
+    statusLine('已取消', '');
+    return;
+  }
+  state.modes = modes;
 
   resetResults();
   state.busy = true;
@@ -394,7 +537,7 @@ async function startScan() {
 
 async function runSingle(domain) {
   const accepted = await api('/scan', {
-    body: { domain, plan: state.plan },
+    body: { domain, plan: state.plan, modes: state.modes },
     signal: state.abort.signal,
   });
   if (!accepted || !accepted.job_id) throw new Error('服务端未返回 job_id');
@@ -411,7 +554,7 @@ async function runSingle(domain) {
 
 async function runBatch(domains) {
   const accepted = await api('/scan/batch', {
-    body: { domains, plan: state.plan },
+    body: { domains, plan: state.plan, modes: state.modes },
     signal: state.abort.signal,
   });
   const jobs = (accepted && accepted.jobs) || [];
@@ -421,7 +564,9 @@ async function runBatch(domains) {
   state.batchRun = true;
   const tableHost = $('batchBody');
   tableHost.replaceChildren();
-  $('batchHint').textContent = `${jobs.length} 个域名 · ${accepted.plan} 计划`;
+  const modeText = modeLabel(state.modes);
+  $('batchHint').textContent =
+    `${jobs.length} 个域名 · ${accepted.plan} 计划` + (modeText ? ` · ${modeText}` : '');
 
   const rowState = jobs.map((job) => ({ job, status: 'queued', result: null }));
   const { root, rowEls } = makeTable(
@@ -521,6 +666,14 @@ async function pollJob(jobId) {
 
 // ==================== 渲染:头部 ====================
 
+// 探测方式的人读标签。数据可能来自老版本后端(没有 modes 字段)—— 那时返回空串,
+// 而不是硬写一个"被动 + 主动":猜错方向比不显示更糟(会让人以为没发过包)。
+function modeLabel(modes) {
+  if (!modes || (modes.passive === undefined && modes.active === undefined)) return '';
+  if (modes.passive && modes.active) return '被动 + 主动';
+  return modes.passive ? '仅被动' : '仅主动';
+}
+
 function renderJob(job) {
   state.job = job;
   state.diff = undefined;
@@ -531,7 +684,10 @@ function renderJob(job) {
   // 批量模式下保留批量结果表(结果卡在它上面,两者并存才有对照价值);
   // 单域名扫描时必须把空白的批量卡藏起来 —— 否则页面底部会挂一个空容器。
   $('batchCard').hidden = !state.batchRun;
-  $('headline').textContent = `${job.domain} · ${job.plan} · ${job.status}`;
+  const label = modeLabel(job.modes);
+  const upgraded = job.plan_requested ? `（由 ${job.plan_requested} 升级）` : '';
+  $('headline').textContent =
+    `${job.domain} · ${job.plan}${upgraded}` + (label ? ` · ${label}` : '') + ` · ${job.status}`;
 
   renderMetrics(job, data);
   renderBadges(job, data);
@@ -559,7 +715,20 @@ function renderMetrics(job, data) {
   add('IP 资产', fmtInt(data.total_assets), '测绘元数据');
 
   if (data.total_live !== undefined) {
-    add('存活主机', fmtInt(data.total_live), data.probe_complete === false ? '已截断' : 'HTTP 探活', 'good');
+    // 三种"0 个存活"原因完全不同,不能让同一个数字背三个意思(1.1.7):
+    //   根本没探(只勾了被动 / 被策略挡住)→ "未探活"
+    //   探了但被 cap 截断              → "已截断"
+    //   全探完了,确实没有活的          → "HTTP 探活"
+    const skipped = /active probing skipped/i.test(String(data.probe_note || ''));
+    let sub = 'HTTP 探活';
+    let kind = 'good';
+    if (skipped) {
+      sub = '未探活';
+      kind = '';
+    } else if (data.probe_complete === false) {
+      sub = '已截断';
+    }
+    add('存活主机', fmtInt(data.total_live), sub, kind);
   }
 
   if (data.takeover) {
@@ -758,6 +927,8 @@ function panelOverview(job, data) {
       ['任务 ID', job.job_id],
       ['域名', job.domain],
       ['计划', job.plan],
+      ['请求的计划', job.plan_requested || job.plan],
+      ['探测方式', modeLabel(job.modes) || '被动 + 主动(旧版结果)'],
       ['创建时间', job.created_at],
       ['完成时间', job.finished_at || '-'],
       ['耗时', job.elapsed_ms === null || job.elapsed_ms === undefined ? '-' : `${job.elapsed_ms} ms`],
@@ -843,16 +1014,27 @@ function panelLive(data) {
 /**
  * 主动授权状态 → 一句话。
  *
- * 三档的后果差别极大，所以措辞必须精确：
+ * 四档的后果差别极大，所以措辞必须精确：
+ *   consent            → 没有清单；这一次发不发包由勾选决定（1.1.7 的默认）
  *   allowlist + 已授权 → 会真的发包给这个域
  *   allowlist + 未授权 → 一个包都不发（被动结果照旧）
  *   any                → 不检查目标归属
  */
 function describeScope(scope) {
-  const modeNames = { allowlist: '仅授权域', off: '已关闭', any: '不检查目标' };
+  const modeNames = {
+    consent: '逐次确认',
+    allowlist: '仅授权域',
+    off: '已关闭',
+    any: '不检查目标',
+  };
   const mode = modeNames[scope.mode] || scope.mode || '-';
   if (scope.mode === 'any') return `${mode} · 不检查目标归属`;
   if (scope.mode === 'off') return `${mode} · 主动扫描被策略关闭`;
+  if (scope.mode === 'consent') {
+    // 不能说"已授权/未授权":consent 模式下目标层面没有这两个状态,
+    // 这一轮到底打没打包要看"探活覆盖"那一行。
+    return `${mode} · 不校验域名清单，由本次勾选决定`;
+  }
   if (scope.authorized) return `${mode} · ${scope.target || '-'} 已授权，允许主动扫描`;
   return `${mode} · ${scope.target || '-'} 未授权，只做被动`;
 }
@@ -999,12 +1181,16 @@ async function loadAdapterBar() {
   );
   bar.append(label);
   const scope = info.active_scope || {};
+  // consent(1.1.7 默认)没有"授权域 N 个"这回事 —— 写成 0 个会让人以为什么都扫不了,
+  // 而实际上"扫的时候勾一下"就够。三种模式各说各的话。
   const scopeText =
-    scope.mode === 'any'
-      ? '主动授权 any（不检查目标）'
-      : scope.mode === 'off'
-        ? '主动已关'
-        : `主动仅授权域 ${(scope.allowlist || []).length} 个`;
+    scope.mode === 'consent'
+      ? '主动：每次扫描自己选（不校验域名清单）'
+      : scope.mode === 'any'
+        ? '主动授权 any（不检查目标）'
+        : scope.mode === 'off'
+          ? '主动已关'
+          : `主动仅授权域 ${(scope.allowlist || []).length} 个`;
   bar.append(el('span', 'muted', ` · 路线 ${info.route} · ${scopeText}`));
 
   const passive = info.passive_sources || null;
@@ -1434,6 +1620,9 @@ function resetResults() {
 
 function bindEvents() {
   $('goBtn').addEventListener('click', startScan);
+  // 探测方式弹窗的交互。与扫描流程分开绑定:它只需要 DOM,不依赖 /api/meta ——
+  // 元信息加载失败时(比如要 API Key)仍然点得开、选得动。
+  bindModeDialog();
   $('cancelBtn').addEventListener('click', () => {
     if (state.abort) state.abort.abort();
   });

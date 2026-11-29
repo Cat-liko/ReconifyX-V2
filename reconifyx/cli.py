@@ -152,9 +152,28 @@ def _print_summary(
     result: Dict[str, Any] = payload.get("result") or {}
     domain = payload.get("domain", "?")
     plan = payload.get("plan", "?")
+    modes = payload.get("modes") or {}
+    # 探测方式必须出现在标题行:一份"存活 0"的报告,读者第一件事就是要确认
+    # "这一轮到底发没发 HTTP"。计划升级也写在这里,否则用户会以为自己点的是 Basic。
+    mode_label = ""
+    if modes:
+        if modes.get("passive") and modes.get("active"):
+            mode_label = "被动 + 主动"
+        elif modes.get("passive"):
+            mode_label = "仅被动(未发 HTTP/TCP)"
+        else:
+            mode_label = "仅主动(未做被动发现)"
+    requested = payload.get("plan_requested")
+    heading_extra = f"  ·  {mode_label}" if mode_label else ""
+    if requested:
+        heading_extra += f"  ·  计划由 {requested} 升为 {plan}"
 
     print()
-    print(p(f"{_project_name()} v{_version()}", "bold") + p(f"  ·  {plan}  ·  {domain}", "dim"))
+    print(
+        p(f"{_project_name()} v{_version()}", "bold")
+        + p(f"  ·  {plan}  ·  {domain}", "dim")
+        + p(heading_extra, "dim")
+    )
 
     _section("概览", p)
     _kv("子域名", result.get("total_found", 0), p)
@@ -375,14 +394,16 @@ def _print_diff(diff: Any, p: _Painter, history_enabled: bool = True) -> None:
 def _print_active_scope(scope_info: Any, p: _Painter) -> None:
     """打印主动扫描的授权结论 —— "这一下会不会打到别人家的服务器"。
 
-    三档要说清楚,因为它们的后果差别极大:
-      allowlist + 授权 = 会真的发包给这个域;
-      allowlist + 未授权 = 一个包都不发(被动结果照旧);
-      any = 不检查目标(必须让用户看到,不能默默发生)。
+    四档要说清楚,因为它们的后果差别极大:
+      consent + 本次勾了主动 = 会真的发包给这个域(1.1.7 的默认策略);
+      consent + 本次没勾     = 一个包都不发(被动结果照旧);
+      allowlist + 授权       = 会真的发包给这个域;
+      allowlist + 未授权     = 一个包都不发;
+      any                    = 不检查目标(必须让用户看到,不能默默发生)。
     """
     if not scope_info:
         return
-    mode = str(scope_info.get("mode") or "allowlist")
+    mode = str(scope_info.get("mode") or "consent")
     target = str(scope_info.get("target") or "")
     allow = scope_info.get("allowlist") or []
     authorized = bool(scope_info.get("authorized"))
@@ -392,6 +413,13 @@ def _print_active_scope(scope_info: Any, p: _Painter) -> None:
         print("  " + p("any —— 不检查目标归属(仅在已获书面授权时使用)", "red"))
     elif mode == "off":
         print("  " + p("off —— 主动扫描已被策略关闭", "yellow"))
+    elif mode == "consent":
+        # consent 模式没有"未授权"这回事:目标层面不设限,是否发包由本次的
+        # --mode 决定。所以这里只能说策略,不能替用户宣称"打了/没打"。
+        print(
+            f"  consent —— {p(target, 'bold')} 不校验域名清单;"
+            + p("是否发包由本次 --mode 决定", "dim")
+        )
     elif authorized:
         print(f"  allowlist —— {p(target, 'bold')} 在授权范围内,允许主动扫描")
     else:
@@ -399,7 +427,7 @@ def _print_active_scope(scope_info: Any, p: _Painter) -> None:
             f"  allowlist —— {p(target, 'bold')} "
             + p("不在授权范围内,本次只做被动测绘", "yellow")
         )
-    if allow:
+    if allow and mode == "allowlist":
         shown = ", ".join(allow[:6]) + (" …" if len(allow) > 6 else "")
         print("  " + p(f"授权清单 {len(allow)} 条:{shown}", "dim"))
     note = scope_info.get("note") or ""
@@ -575,6 +603,12 @@ def _apply_adapter_overrides(args: argparse.Namespace) -> None:
             pairs.append(("ADAPTER_ACTIVE_ENABLED", "true"))
             if not getattr(args, "route", None):
                 pairs.append(("ADAPTER_ROUTE", "both"))
+            # --authorize 的含义就是"按清单放行" —— 但 1.1.7 的默认策略是 consent
+            # (不查清单)。给了 --authorize 却仍走 consent,这个参数就完全不起作用,
+            # 而用户会以为"我授权了所以只会打这个域"。所以它必须把策略切回 allowlist;
+            # 显式给了 --scope 时以 --scope 为准(下面的 scope_choice 会覆盖)。
+            if not scope_choice:
+                pairs.append(("ADAPTER_ACTIVE_SCOPE", "allowlist"))
     if scope_choice:
         pairs.append(("ADAPTER_ACTIVE_SCOPE", scope_choice))
 
@@ -687,6 +721,23 @@ def _do_tools(args: argparse.Namespace) -> int:
         print("  " + p("主动授权 any —— 不检查目标归属,仅在已获书面授权时使用", "red"))
     elif mode == "off":
         print("  " + p("主动授权 off —— 主动扫描已被策略关闭", "yellow"))
+    elif mode == "consent":
+        # 1.1.7 的默认策略。必须说清"没有清单可看"不是配置漏了。
+        print(
+            "  "
+            + p(
+                "主动授权 consent —— 不校验域名清单;每次扫描自己决定"
+                "(网页上勾「主动探测」,命令行 --mode active|both)",
+                "green",
+            )
+        )
+        print(
+            "  "
+            + p(
+                "想要静态清单(例如无人值守的批量任务):--scope allowlist --authorize <域>",
+                "dim",
+            )
+        )
     else:
         # 显示"带有效期"的那一版:光说"这几个域被放行"不够,
         # 还要说"放到什么时候" —— 临时授权忘了删是这个功能最可能的失败方式。
@@ -819,9 +870,17 @@ def _do_scan(args: argparse.Namespace) -> int:
     _apply_adapter_overrides(args)
 
     from app.main import build_payload, settings
+    from app.schemas.scan import modes_from_choice
     from app.services import export_service, monitor_service
 
     p = _Painter(_use_color(args))
+
+    # --mode 先解析:未知取值必须在开扫之前报错,而不是扫完才发现参数没生效。
+    try:
+        modes = modes_from_choice(getattr(args, "mode", "plan"))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
 
     # 导出目标先看:有任何一个落到 stdout 时,人类可读的摘要必须让路,
     # 否则 `reconifyx scan x --json - | jq` 拿到的是"报告 + JSON",不是 JSON。
@@ -838,7 +897,7 @@ def _do_scan(args: argparse.Namespace) -> int:
 
     try:
         outcome = asyncio.run(
-            monitor_service.scan_with_baseline(args.domain, args.plan)
+            monitor_service.scan_with_baseline(args.domain, args.plan, modes=modes)
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -865,6 +924,9 @@ def _do_scan(args: argparse.Namespace) -> int:
         created_at=outcome["started_at"],
         finished_at=finished,
         elapsed_ms=int((finished - outcome["started_at"]) * 1000),
+        modes=modes,
+        plan_key=outcome.get("plan_key"),
+        plan_requested=outcome.get("plan_requested"),
     )
     # 差异一并塞进落盘结果:三个月后翻这份 JSON 的人,最想知道的不是
     # "当时有多少子域",而是"当时比上一次多了什么"。快照里有集合,但没有结论。
@@ -987,6 +1049,7 @@ def _do_diff(args: argparse.Namespace) -> int:
     要新数据就跑 `scan`(它顺便把历史写了)。
     """
     from app.core.domain import normalize_domain
+    from app.schemas.scan import modes_from_choice
     from app.services import monitor_service
 
     p = _Painter(_use_color(args))
@@ -997,8 +1060,14 @@ def _do_diff(args: argparse.Namespace) -> int:
         return EXIT_USAGE
 
     try:
+        modes = modes_from_choice(getattr(args, "mode", "plan"))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    try:
         outcome = asyncio.run(
-            monitor_service.diff_latest(domain_key, args.plan)
+            monitor_service.diff_latest(domain_key, args.plan, modes=modes)
         )
     except Exception as exc:  # noqa: BLE001 - CLI 边界
         print(f"error: cannot read history: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1026,12 +1095,20 @@ def _do_diff(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return EXIT_USAGE if getattr(args, "fail_on_new", False) else EXIT_OK
+        # 1.1.7:基线是按 (计划, 探测方式) 分开存的。提示里必须带上 --mode,
+        # 否则用户照着提示再跑一次 `-p pro`(不带 --mode)写进的是另一条基线,
+        # 「再跑一次」这句话就永远不兑现。
+        mode_arg = getattr(args, "mode", "plan")
+        where = f"{args.plan}" if mode_arg == "plan" else f"{args.plan} · {mode_arg}"
+        rerun = f"reconifyx scan {domain_key} -p {args.plan}"
+        if mode_arg != "plan":
+            rerun += f" --mode {mode_arg}"
         if outcome.usable == 0:
-            print(f"{domain_key}({args.plan})还没有扫描记录。", file=sys.stderr)
-            print(f"先跑一次让它有基线:reconifyx scan {domain_key} -p {args.plan}", file=sys.stderr)
+            print(f"{domain_key}({where})还没有扫描记录。", file=sys.stderr)
+            print(f"先跑一次让它有基线:{rerun}", file=sys.stderr)
         else:
-            print(f"{domain_key}({args.plan})只有 1 次可用记录,还没有可对比的基线。", file=sys.stderr)
-            print(f"再跑一次就可以对比:reconifyx scan {domain_key} -p {args.plan}", file=sys.stderr)
+            print(f"{domain_key}({where})只有 1 次可用记录,还没有可对比的基线。", file=sys.stderr)
+            print(f"再跑一次就可以对比:{rerun}", file=sys.stderr)
         if outcome.degraded_skipped:
             # 有记录、但都是降级跑 —— 这和"只跑过一次"是两件事,不能混成一句。
             # 用户看到"只有 1 次可用记录"会以为自己只跑过一次,其实跑了三次。
@@ -1297,6 +1374,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="扫描深度(默认 basic)",
     )
     scan.add_argument("-o", "--outdir", help="默认 json 落盘目录(默认 res/)")
+    scan.add_argument(
+        "--mode",
+        default="plan",
+        choices=("plan", "passive", "active", "both"),
+        help=(
+            "探测方式(默认 plan = 跟随计划):"
+            "plan=Basic 只被动 / Pro、Ultra 两个都跑;"
+            "passive=只跑第三方源与 DNS,一个 HTTP 包都不发;"
+            "active=只向目标发 HTTP/TCP(不查第三方源,目标就是这一个域名);"
+            "both=两个都跑(注意:与 -p basic 一起用会自动按 pro 执行)"
+        ),
+    )
     scan.add_argument("--json", metavar="PATH", help="导出 JSON(PATH 为 - 时写到 stdout)")
     scan.add_argument("--csv", metavar="PATH", help="导出 CSV(一行一个主机)")
     scan.add_argument("--md", metavar="PATH", help="导出 Markdown 报告")
@@ -1322,7 +1411,10 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--active",
         action="store_true",
-        help="打开主动扫描(端口 / 探活 / 爬取 / 接管探测)。默认已开,但仍受 --authorize 授权范围约束。",
+        help=(
+            "打开主动扫描(端口 / 探活 / 爬取 / 接管探测)。默认已开;"
+            "1.1.7 起是否真的发包由 --mode 决定(默认 plan = 跟随计划)"
+        ),
     )
     scan.add_argument(
         "--route",
@@ -1336,8 +1428,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "声明本次扫描已获授权的目标(逗号分隔,可重复)。"
             "支持限时 <域>:2026-12-31 与网段 10.0.0.0/24。"
-            "只有落在授权范围内的目标才会被主动扫描;出厂值只含官方公开测试靶。"
+            "给了它就等于切换成 allowlist 策略:只有落在授权范围内的目标才会被主动扫描。"
             "⚠ 只影响本次运行,不会写进 .env。"
+            "1.1.7 起默认策略是 consent(每次扫描勾选即可),通常不再需要这个参数。"
         ),
     )
     scan.add_argument(
@@ -1351,10 +1444,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scan.add_argument(
         "--scope",
-        choices=("allowlist", "any", "off"),
+        choices=("consent", "allowlist", "any", "off"),
         help=(
-            "主动扫描的授权策略:allowlist(默认,只打授权域)/ off(一律不主动)/ "
-            "any(不检查目标 —— 只有你已获书面授权时才用)"
+            "主动扫描的授权策略:consent(默认 —— 不校验域名清单,是否发包由本次"
+            " --mode 决定)/ allowlist(只打 --authorize 或 ADAPTER_ACTIVE_ALLOWLIST "
+            "里的域)/ off(一律不主动)/ any(不检查也不确认 —— 只有你已获书面授权"
+            "且是无人值守的批量任务时才用)"
         ),
     )
     scan.add_argument(
@@ -1398,6 +1493,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="basic",
         choices=_PLAN_CHOICES,
         help="看哪个计划的历史(默认 basic;历史是按 域+计划 分开存的)",
+    )
+    diff.add_argument(
+        "--mode",
+        default="plan",
+        choices=("plan", "passive", "active", "both"),
+        help="看哪一组探测方式的历史(默认 plan = 与当初扫描时的默认行为一致)",
     )
     diff.add_argument(
         "--json", metavar="PATH", help="把差异写成 JSON(PATH 为 - 时写到 stdout)"

@@ -58,26 +58,42 @@ async def open_store(settings: Any):
 
 
 async def scan_with_baseline(
-    domain: str, plan: str = "Basic", *, settings: Any = None, store: Any = None
+    domain: str,
+    plan: str = "Basic",
+    *,
+    modes: Any = None,
+    settings: Any = None,
+    store: Any = None,
 ) -> Dict[str, Any]:
     """扫描一次、写快照、并返回本次相对上次的差异。
 
     返回 dict(而不是元组):调用方要用到的东西已经有六七个,位置参数会让
     "第 4 个是什么"变成每次都要翻签名的问题。
+
+    ``modes``(1.1.7)是这次扫描勾选的探测方式。它同时决定两件事:
+      - 实际跑哪几段管线(见 main._run_pro_discovery);
+      - 历史基线分到哪条线 —— 只被动与两段全跑的结果不可比,混着比会让
+        变化监控天天报"几百个存活主机消失了"。
     """
-    from app.main import scan_domain
+    from app.main import _plan_key, scan_domain
     from app.main import settings as api_settings
 
     settings = settings or api_settings
+    raw_plan = (plan or "basic").strip().lower()
     started = time.time()
-    domain_key, plan_norm, data, degraded, sources = await scan_domain(domain, plan)
+    # modes 原样传下去(None = 跟随计划)。不要在这里归一成 ScanModes():
+    # 那会让 CLI 默认的 `-p basic` 被当成"勾了主动"而升到 pro。
+    domain_key, plan_norm, data, degraded, sources = await scan_domain(domain, plan, modes)
+    plan_key = _plan_key(plan_norm, modes)
+    # scan_domain 已经做过计划升级,这里只回填"用户原本点的那个计划"(没升级则 None)。
+    plan_requested = raw_plan if plan_norm != raw_plan else None
     finished = time.time()
 
     job_id = _new_job_id()
     risk = getattr(data, "risk", None)
     snapshot = diff_service.build_snapshot(
         domain=domain_key,
-        plan=plan_norm,
+        plan=plan_key,
         job_id=job_id,
         finished_at=finished,
         result=data,
@@ -94,13 +110,13 @@ async def scan_with_baseline(
     try:
         # 先在写之前取基线。虽然 `previous()` 会按 job_id 排除本次,
         # 但"读旧、写新"这个顺序没有歧义,以后改查询也不用担心。
-        latest = await store.previous(domain_key, plan_norm, job_id, before=finished)
+        latest = await store.previous(domain_key, plan_key, job_id, before=finished)
         if latest is not None and latest.get("degraded"):
             # 上一次是**降级**跑:它不能当基线(见下面那段长注释),往前找最近一次
             # 健康的。找不到就当作"还没有基线",而不是拿残缺数据硬比。
             baseline_skipped_degraded = True
             previous = await store.previous(
-                domain_key, plan_norm, job_id, before=finished, healthy_only=True
+                domain_key, plan_key, job_id, before=finished, healthy_only=True
             )
         else:
             previous = latest
@@ -118,6 +134,9 @@ async def scan_with_baseline(
     return {
         "domain": domain_key,
         "plan": plan_norm,
+        "plan_key": plan_key,
+        "plan_requested": plan_requested,
+        "modes": modes,
         "job_id": job_id,
         "data": data,
         "degraded": bool(degraded),
@@ -181,7 +200,7 @@ class DiffOutcome(NamedTuple):
 
 
 async def diff_latest(
-    domain: str, plan: str = "basic", *, settings: Any = None
+    domain: str, plan: str = "basic", *, modes: Any = None, settings: Any = None
 ) -> DiffOutcome:
     """不算扫描:直接拿库里最近两次快照做差异(供 `reconifyx diff`)。
 
@@ -195,18 +214,24 @@ async def diff_latest(
     写的是展示名 `Basic`。走默认参数调用就一条也查不到,`diff` 永远说
     "还没有扫描记录",而库里明明有两条。CLI 之所以没暴露,是因为 argparse 的
     choices 是小写并显式传参 —— 任何库调用方都会踩。
+
+    ``modes``(1.1.7)必须与当初扫描时一致,否则查到的是另一条基线。
     """
+    from app.main import _plan_key
     from app.main import settings as api_settings
+    from app.schemas.scan import ScanModes
 
     settings = settings or api_settings
+    modes = modes or ScanModes()
     plan_norm = (plan or "basic").strip().lower()
+    plan_key = _plan_key(plan_norm, modes)
     store = await open_store(settings)
     try:
         enabled = bool(getattr(store, "enabled", False))
         ready = bool(getattr(store, "ready", False))
-        rows = await store.snapshots(domain, plan_norm, limit=2, healthy_only=True)
+        rows = await store.snapshots(domain, plan_key, limit=2, healthy_only=True)
         # 再取一次不限健康度的:只为告诉用户"我跳过了几条",不是拿来比较的
-        recent = await store.snapshots(domain, plan_norm, limit=2)
+        recent = await store.snapshots(domain, plan_key, limit=2)
     finally:
         await store.close()
 

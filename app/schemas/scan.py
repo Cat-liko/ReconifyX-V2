@@ -13,7 +13,7 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.domain import normalize_domain
 
@@ -32,6 +32,90 @@ PLAN_ORDER = (PLAN_BASIC_NAME, PLAN_PRO_NAME, PLAN_ULTRA_NAME)
 
 #: 风险等级与 finding 严重度的固定排序(报告/评分都用它排序)
 SEVERITY_ORDER = {"Critical": 0, "Warning": 1, "Info": 2}
+
+
+# ==================== 探测方式(1.1.7) ====================
+
+
+class ScanModes(BaseModel):
+    """这一次扫描允许用哪些探测方式。
+
+    为什么它必须和"计划"分开
+    ------------------------
+    计划(plan)回答的是**多深**,这里回答的是**允不允许出网**,两个维度互相独立:
+
+      - 被动(passive):只向第三方数据源与 DNS 要数据,crt.sh / CertSpotter / FOFA /
+        被动档外部工具都算。**不向目标主机发 HTTP/TCP**;
+      - 主动(active):直接向目标主机发 HTTP/TCP —— 探活、TLS 握手、接管正文抓取、
+        主动档外部工具(httpx / naabu / nuclei…)。
+
+    1.1.6 及之前这两件事被绑死在计划里(Basic 只有被动、Pro/Ultra 一定带主动),
+    于是"我只想要被动那一份,别碰目标"和"我只想探一下这一个域名,别去第三方翻家底"
+    这两种真实需求都表达不出来 —— 后者尤其重要:被动阶段会把域名送到十几个第三方
+    API,而"我完全不想让第三方知道我在查这个域名"是一种合理的诉求。
+
+    默认两个都为 true,与 1.1.6 的行为完全一致(老客户端不传 modes 时不受影响)。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    passive: bool = Field(True, description="被动探测:第三方数据源 + DNS,不向目标发包")
+    active: bool = Field(True, description="主动探测:HTTP/TCP 直连目标,需要目标归属授权")
+
+    @model_validator(mode="after")
+    def _at_least_one_mode(self) -> "ScanModes":
+        """两个都不选 = 无事可做。
+
+        必须报错而不是"那就当两个都选":后者是**替用户扩大了出网范围**,
+        而这一步恰恰是他明确要收窄的地方。
+        """
+        if not (self.passive or self.active):
+            raise ValueError("至少选择一种探测方式(被动 / 主动),不能两个都不选")
+        return self
+
+    def tag(self) -> str:
+        """缓存键 / 历史快照 / 任务去重用的模式后缀。两个都选时为空串。
+
+        空串是刻意的:1.1.6 之前的缓存键与历史记录里没有这一维,
+        让"两个都选"(默认)继续沿用旧键,升级后既不会丢缓存,也不会把
+        历史基线判成"换了计划"。
+        """
+        if self.passive and self.active:
+            return ""
+        return "passive" if self.passive else "active"
+
+    def describe(self) -> str:
+        """人读一句话,给报告与前端用。"""
+        if self.passive and self.active:
+            return "被动 + 主动"
+        return "仅被动" if self.passive else "仅主动"
+
+
+#: "跟随计划" = 不传 modes。CLI 的 `--mode` 与 /debug/scan 的 `mode` 都想表达它,
+#: 所以给一个共用的小解析器,而不是两处各写一遍 if/elif(迟早会漂)。
+MODE_PLAN = "plan"
+MODE_CHOICES = (MODE_PLAN, "passive", "active", "both")
+
+
+def modes_from_choice(value: Any) -> Optional[ScanModes]:
+    """`plan` / `passive` / `active` / `both` → ScanModes;``plan`` → None。
+
+    为什么 None 不等于 "both":None 的意思是"别改我的默认行为"(Basic 只被动,
+    Pro/Ultra 两个都跑)。写成 both 会让 `reconifyx scan x` 这个最常用的命令
+    开始往目标发 HTTP —— 升级不该改变默认出网行为。
+    """
+    raw = str(value or MODE_PLAN).strip().lower()
+    if raw in ("", MODE_PLAN, "auto", "default"):
+        return None
+    if raw in ("passive", "p"):
+        return ScanModes(passive=True, active=False)
+    if raw in ("active", "a"):
+        return ScanModes(passive=False, active=True)
+    if raw in ("both", "all", "b"):
+        return ScanModes(passive=True, active=True)
+    raise ValueError(
+        f"unknown scan mode {value!r}; use one of {', '.join(MODE_CHOICES)}"
+    )
 
 
 # ==================== 基础资产模型 ====================
@@ -513,7 +597,14 @@ class ProScanData(ScanData):
             "而那恰恰是最需要说清「这一轮有没有被允许向目标发包」的场合。"
         ),
     )
-    email_audit: EmailSecurityReport = Field(..., description="全域邮件伪造风险审计报告")
+    email_audit: Optional[EmailSecurityReport] = Field(
+        None,
+        description=(
+            "全域邮件伪造风险审计报告。**可能为 None**(1.1.7):邮件审计走 DNS TXT,"
+            "属于被动探测 —— 只勾了主动探测的那一轮不会跑它。None 与「跑了但没问题」"
+            "是两件完全不同的事,所以这里宁可空着,也不塞一份 is_spoofable=False 的假报告"
+        ),
+    )
 
 
 class ProScanResponse(BaseModel):
@@ -594,7 +685,14 @@ class TakeoverReport(BaseModel):
 class UltraScanData(ProScanData):
     """Ultra 计划完整产出:Pro 全量能力 + 子域名接管检测报告。"""
 
-    takeover: TakeoverReport = Field(..., description="全子域接管风险检测报告")
+    takeover: Optional[TakeoverReport] = Field(
+        None,
+        description=(
+            "全子域接管风险检测报告。**可能为 None**(1.1.7):接管判定需要 CNAME 链"
+            "(被动),只勾了主动探测时没有目标清单可判 —— 与其给一份「0 个可接管」的空"
+            "报告(读起来像「查过了,没问题」),不如明确说这一轮没查"
+        ),
+    )
 
 
 class UltraScanResponse(BaseModel):
@@ -699,6 +797,13 @@ class ScanJobCreate(BaseModel):
 
     domain: str = Field(..., min_length=3, description="待测绘的主域名,如 example.com")
     plan: str = Field("Basic", description="订阅计划:Basic / Pro / Ultra")
+    modes: Optional[ScanModes] = Field(
+        None,
+        description=(
+            "探测方式:被动 / 主动,可只选一个。**不传 = 跟随计划**"
+            "(Basic 只被动,Pro/Ultra 两个都跑),也就是 1.1.6 的默认行为"
+        ),
+    )
 
     @field_validator("domain")
     @classmethod
@@ -716,6 +821,10 @@ class BatchScanCreate(BaseModel):
 
     domains: List[str] = Field(..., min_length=1, description="待测绘域名列表")
     plan: str = Field("Basic", description="订阅计划:Basic / Pro / Ultra")
+    modes: Optional[ScanModes] = Field(
+        None,
+        description="整批统一的探测方式(同一个计划 + 同一组开关);不传 = 跟随计划",
+    )
 
     @field_validator("domains")
     @classmethod
@@ -750,6 +859,12 @@ class ScanJobAccepted(BaseModel):
     status: str          # queued / completed
     domain: str = ""
     plan: str = ""
+    modes: Optional[ScanModes] = Field(
+        None, description="本次实际执行的探测方式(勾了主动但计划没有主动档时会升级计划)"
+    )
+    plan_requested: Optional[str] = Field(
+        None, description="请求里写的计划;与 plan 不同时说明被自动升级过(见 Pro)"
+    )
 
 
 class ScanJobStatus(BaseModel):
@@ -762,6 +877,12 @@ class ScanJobStatus(BaseModel):
     domain: str
     plan: str
     status: str          # queued / running / completed / failed
+    modes: Optional[ScanModes] = Field(
+        None, description="本次实际执行的探测方式;前端的「仅主动 / 仅被动」角标读它"
+    )
+    plan_requested: Optional[str] = Field(
+        None, description="请求的计划;与 plan 不同时说明被自动升级过"
+    )
     created_at: str
     finished_at: Optional[str] = None
     from_cache: bool = Field(False, description="结果是否来自缓存 FRESH 命中(非本次新算)")
@@ -783,6 +904,13 @@ class PlanCapability(BaseModel):
     title: str
     description: str
     features: List[str] = Field(default_factory=list)
+    has_active: bool = Field(
+        True,
+        description=(
+            "该计划是否含主动探测阶段(1.1.7)。前端据此在勾了主动却选了 Basic 时"
+            "就地提示「将按 Pro 执行」,而不是等结果出来才发现计划被换了"
+        ),
+    )
 
 
 class ApiMeta(BaseModel):

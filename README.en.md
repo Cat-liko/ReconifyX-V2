@@ -125,7 +125,14 @@ D:\Rx\
 Design highlights (see `docs/ADAPTERS.md`):
 
 - **zero cost by default** - installed tools run, missing tools are a no-op (not an error);
-- **active scanning is on, but scope-gated** (`ADAPTER_ACTIVE_SCOPE=allowlist`, factory allowlist holds only the official public test targets and RFC-reserved domains, so out of the box no active request can reach a real business system);
+- **active scanning is on, but decided per scan** - since 1.1.7 the default policy is
+  `ADAPTER_ACTIVE_SCOPE=consent`: no domain allowlist is checked, and the authorisation
+  happens at the moment you tick the active-probing box (WebUI scan dialog), pass
+  `--mode active|both` on the CLI, or send `modes.active=true` to the API. There is nothing
+  to configure to scan your own servers, and nothing is sent unless the scan itself asks
+  for it. Write `ADAPTER_ACTIVE_SCOPE=allowlist` to go back to a static list (the factory
+  list holds only official public test targets and RFC-reserved domains); `--authorize`
+  switches to that tier automatically;
 - **three-state degradation** - "not installed" (`skipped`) never pollutes the `degraded`
   signal that means "results may be seriously incomplete";
 - **same name, different program** - the `httpx` on `PATH` may be the Python package; the
@@ -331,6 +338,7 @@ The common ones:
 | `PROBE_TLS_ENABLED` / `PROBE_TLS_MAX_TARGETS` | `true` / `200` | Certificate intel switch and cost cap |
 | `HISTORY_ENABLED` / `HISTORY_DB_PATH` | `true` / `data/reconifyx.db` | Scan history (SQLite), used for diffs |
 | `RESULT_DIR` | `res` | Directory for result JSON files |
+| `ADAPTER_ACTIVE_SCOPE` | `consent` | Active-scan authorisation: `consent` (decided per scan, no list checked) / `allowlist` (static `ADAPTER_ACTIVE_ALLOWLIST`, used for authorisation by that tier only) / `off` (no HTTP/TCP to the target) / `any` (nothing checked, unattended jobs only) |
 
 The full list is in [`app/core/config.py`](app/core/config.py) — every entry carries a
 comment explaining why it exists (in Chinese).

@@ -9,14 +9,34 @@
 
 所以本模块只回答一个问题:**这个目标,允许主动打吗?**
 
-三层闸,各自回答不同的问题(缺一层都会出事):
+两层闸,各自回答不同的问题(缺一层都会出事):
 
     ADAPTER_ACTIVE_ENABLED   这台机器上的运营者想不想主动扫描?(偏好)
-    ADAPTER_ACTIVE_SCOPE     用什么策略判定目标归属?(策略)
-    ADAPTER_ACTIVE_ALLOWLIST 具体哪些域是授权的?(事实)
+    ADAPTER_ACTIVE_SCOPE     用什么策略判定"这一次能不能打"?(策略)
 
 把它们合成一个开关就一定会错:偏好不该能覆盖法律边界,而"我记得我配过"
-也不该替代一份可核对的清单。
+也不该替代一次明确的确认。
+
+1.1.7:策略从"域名清单"换成"逐次确认"
+--------------------------------------
+1.1.6 及之前的默认策略是 allowlist —— 一份 `ADAPTER_ACTIVE_ALLOWLIST` 静态清单,
+不在里面的域一律不主动打。它的初衷是好的,但它把**授权**这个动作固化成了
+**配置**:每加一个自家域名,就要改 .env、重启、再祈祷后缀没写错。真实结局是所有人
+最后都写成 `any`,授权判断形同虚设 —— 一份没人维护的清单比没有清单更危险,
+因为它让人以为自己有控制。
+
+所以 1.1.7 的默认策略是 `consent`:**不校验域名清单,是否允许向目标发包由这一次
+扫描自己声明**(网页上是那个「主动探测」勾选框,命令行是 `--mode active|both`)。
+授权仍然被真的问了一遍 —— 只是从"写在配置文件里的旧决定"变成"这一次我要打谁"。
+
+`consent` 模式下**目标层面没有限制**:`is_authorized()` 一律返回 True(它回答的是
+"策略上这个目标是否被排除",而不是"这一次有没有人点头")。真正的判定在
+`active_scope_reason()`:它读一个 contextvar(`consent_scope()` 由扫描阶段入口
+进入),所以"直接调 `adapter.run()`"这种绕过管线的路径**依然会被拒** —— 第二层闸
+没有变成摆设。
+
+想要静态清单(例如给无人值守的批量任务固定边界)仍然可以:把
+`ADAPTER_ACTIVE_SCOPE` 写成 `allowlist`,`--authorize` 也会自动切过去。
 
 这道闸管什么、不管什么(1.1.3 写清楚)
 --------------------------------------
@@ -34,17 +54,18 @@
 行为却是"只对装了的外部工具有效"。所以判定必须提到**阶段入口**
 (见 `active_verdict()`),一条判断同时管住自研管线与外部工具。
 
-出厂值刻意只放行"官方公开测试靶"与 RFC 保留域
--------------------------------------------
+出厂值刻意只放行"官方公开测试靶"与 RFC 保留域(仅 allowlist 模式)
+------------------------------------------------------------------
     scanme.nmap.org        Nmap 官方测试机,其页面明确写明"欢迎扫描"
     scanme.sh              ProjectDiscovery 官方提供的公开测试目标
     example.com/.net/.org  RFC 2606 保留给文档使用,没有真实业务承载
     *.test / *.example / *.invalid / *.localhost
                            RFC 2606 / 6761 保留,不属于任何人
 
-也就是说:**什么都不配的情况下,主动扫描打不到任何一个真实业务系统**。
+也就是说:**allowlist 模式下什么都不配,主动扫描打不到任何一个真实业务系统**。
 要扫自己的服务器,必须显式把域名加进 `ADAPTER_ACTIVE_ALLOWLIST`
 (或 CLI `--authorize <域名>`)—— 这一步就是"我知道我在打谁"的签字。
+(1.1.7 起默认不走这条路:默认的 `consent` 模式用每一次扫描的勾选框代替清单。)
 
 匹配规则是"按标签的后缀匹配",由 `merge.is_within` 实现:
 写 `example.com` 覆盖 `a.example.com`,但**绝不**覆盖 `badexample.com`。
@@ -78,16 +99,50 @@
 
 import ipaddress
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from app.services.adapters import merge
 
 SCOPE_OFF = "off"
 SCOPE_ALLOWLIST = "allowlist"
 SCOPE_ANY = "any"
-VALID_SCOPES = (SCOPE_ALLOWLIST, SCOPE_OFF, SCOPE_ANY)
+#: 逐次确认(1.1.7 起的默认)。见模块 docstring 末尾那一节。
+SCOPE_CONSENT = "consent"
+VALID_SCOPES = (SCOPE_CONSENT, SCOPE_ALLOWLIST, SCOPE_OFF, SCOPE_ANY)
+
+#: 本次调用是否处在一个**用户勾过「主动探测」**的扫描阶段里。
+#:
+#: 为什么用 contextvar 而不是参数一路传下去:`_gate_reason` 在 19 个适配器基类里
+#: 被调用,给它加参数等于改 19 处签名与所有测试;而它需要知道的只有"我这一次
+#: 调用是不是被允许的"。contextvar 随 `asyncio.create_task` / `asyncio.to_thread`
+#: 自动复制到子任务,所以适配器进程拿到的就是阶段入口设定的那个值。
+#: 默认 False:任何**没经过阶段入口**的调用(测试、脚本、直接 `adapter.run()`)都按
+#: "没有确认过"处理 —— 免得这道闸在绕过管线的路径上变成摆设。
+_CONSENT: ContextVar[bool] = ContextVar("reconifyx_active_consent", default=False)
+
+
+@contextmanager
+def consent_scope(enabled: bool) -> Iterator[None]:
+    """标记"接下来这一段是被允许的主动探测"(仅 consent 模式读它)。
+
+    进入时设定、退出时还原(token 复位),所以嵌套调用(Ultra 里再调一个主动阶段)
+    不会把外层的状态漏出去。
+    """
+    token = _CONSENT.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _CONSENT.reset(token)
+
+
+def consent_granted() -> bool:
+    """当前调用是否处在一个已确认的主动探测阶段里。"""
+    return bool(_CONSENT.get())
+
 
 #: RFC 2606 / 6761 保留域:没有真实所有者,扫它们不会伤到任何人,
 #: 所以无论 allowlist 怎么配都放行(用来做冒烟测试最安全)。
@@ -299,12 +354,19 @@ def describe_allowlist(entries: Optional[List[AllowEntry]] = None) -> List[str]:
 
 
 def scope_mode(settings: Any) -> str:
-    """当前策略。写错值(如 `allow-list`)时退化成最安全的 `allowlist`。"""
-    raw = str(getattr(settings, "ADAPTER_ACTIVE_SCOPE", SCOPE_ALLOWLIST) or "").strip().lower()
+    """当前策略。写错值(如 `allow-list`)时退化成最安全的 `allowlist`。
+
+    注意"最安全"仍然是 allowlist 而不是 consent:allowlist 会把不在清单里的域
+    **挡掉**,而 consent 放行任何域(只要那一次扫描勾了主动)。写错一个值时,
+    让工具变成"什么都不打"比"什么都能打"要好。
+    """
+    raw = str(getattr(settings, "ADAPTER_ACTIVE_SCOPE", SCOPE_CONSENT) or "").strip().lower()
     if raw in ("off", "none", "false", "0"):
         return SCOPE_OFF
     if raw in ("any", "all", "*"):
         return SCOPE_ANY
+    if raw in ("consent", "confirm", "per-scan", "per_scan"):
+        return SCOPE_CONSENT
     return SCOPE_ALLOWLIST
 
 
@@ -335,9 +397,17 @@ def is_reserved(host: str) -> bool:
 
 
 def is_authorized(target: str, settings: Any, today: Optional[date] = None) -> bool:
-    """这个目标是否允许主动扫描。"""
+    """这个目标是否允许主动扫描。
+
+    1.1.7 注意:`consent` 模式下它**不看目标**,一律 True —— 那套策略里"这个目标
+    有没有被排除"这个问题本身不存在,限制发生在每一次扫描的勾选上。真正决定
+    "这一次能不能打"的是 `active_scope_reason()`(它读 contextvar)。
+    """
     mode = scope_mode(settings)
     if mode == SCOPE_ANY:
+        return True
+    if mode == SCOPE_CONSENT:
+        # 目标层面无限制:授权由每一次扫描的 modes.active 提供(见 consent_scope)。
         return True
     if mode == SCOPE_OFF:
         return False
@@ -378,6 +448,16 @@ def active_scope_reason(
     mode = scope_mode(settings)
     if mode == SCOPE_OFF:
         return "active scanning disabled by policy (ADAPTER_ACTIVE_SCOPE=off)"
+    if mode == SCOPE_CONSENT:
+        if consent_granted():
+            return None
+        # 这条文案会出现在 enrichment.sources[].reason 与 probe_note 里。
+        # 必须点明"不是没授权,是这一次没勾" —— 否则用户会去翻 allowlist。
+        return (
+            "active scanning is per-scan consent in this deployment "
+            "(ADAPTER_ACTIVE_SCOPE=consent) and this call did not ask for it; "
+            "select 主动探测 (or pass --mode active|both) to allow HTTP/TCP to the target"
+        )
     if is_authorized(target, settings, today=today):
         return None
 
@@ -465,7 +545,14 @@ def summary(settings: Any, target: str = "", today: Optional[date] = None) -> Di
         host = normalize_target(target)
         payload["target"] = host
         payload["authorized"] = is_authorized(host, settings, today=when)
-        payload["reason"] = active_scope_reason(settings, host, today=when)
+        # consent 模式下 reason 恒为 None:目标层面没有"被拒"这回事。若这里再去
+        # 调 active_scope_reason(),报告会同时出现 authorized=true + "did not ask
+        # for it" —— 读者只能理解为工具坏了。这一次到底有没有发包,由
+        # probe_note / modes 如实回答,那是另一个问题。
+        payload["reason"] = (
+            None if mode == SCOPE_CONSENT
+            else active_scope_reason(settings, host, today=when)
+        )
     return payload
 
 
@@ -476,6 +563,12 @@ def note(settings: Any, target: str, today: Optional[date] = None) -> str:
         return (
             "active scope = any: target authorization is NOT checked "
             "(ADAPTER_ACTIVE_SCOPE=any)"
+        )
+    if mode == SCOPE_CONSENT:
+        return (
+            "active scope = per-scan consent: no domain allowlist is consulted; "
+            "HTTP/TCP is sent only when the scan itself selects 主动探测 "
+            "(ADAPTER_ACTIVE_SCOPE=consent)"
         )
     if mode == SCOPE_OFF:
         return "active scanning disabled by policy (ADAPTER_ACTIVE_SCOPE=off)"

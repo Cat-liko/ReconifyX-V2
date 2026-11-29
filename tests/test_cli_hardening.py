@@ -55,7 +55,7 @@ def scan_env(monkeypatch, tmp_path):
     queue = [([], False)]
     calls = {"n": 0}
 
-    async def fake_scan(domain, plan):
+    async def fake_scan(domain, plan, modes=None):
         index = min(calls["n"], len(queue) - 1)
         calls["n"] += 1
         subdomains, degraded = queue[index]

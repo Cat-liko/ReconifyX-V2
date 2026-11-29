@@ -60,6 +60,33 @@ ReconifyX 用三条逐层加深的管线回答这四个问题，并把"数据可
 所有计划都会额外产出**风险总账**（0-100 加权分 + A-F 等级 + 按严重度排序的聚合项），
 Ultra 与 Pro 的结果还能和该域名的上一次扫描做**差异对比**。
 
+## 探测方式：被动 / 主动（1.1.7）
+
+计划回答"扫多深"，探测方式回答**允不允许出网**。点"开始扫描"会先让你勾选，
+两个都能选，也可以只选一个：
+
+| 选择 | 意思 |
+|---|---|
+| **被动探测** | 只向第三方数据源与 DNS 要数据（证书透明度、被动源、A/MX/TXT、邮件审计、CNAME 扇出）。**不向目标主机发 HTTP/TCP** |
+| **主动探测** | 直接向目标主机发 HTTP/TCP：探活、TLS、端口指纹、接管正文抓取，以及主动档外部工具 |
+
+什么时候只选被动：被动阶段会把域名送进十几个第三方 API。**"我不想让任何第三方
+知道我在查这个域名"是一种合理诉求**，而 1.1.6 及之前表达不出来 —— 那两种开关被
+绑死在计划里（Basic 只有被动、Pro/Ultra 一定带主动）。
+
+只选主动时不做被动发现，探测目标就是**你输入的那一个域名**；这时报告里
+`email_audit` / `takeover` 为 `null` —— 这表示"这一轮没查"，不是"查了没事"。
+计划是 Basic 却勾了主动，会自动按 Pro 执行并在报告里写明"计划由 Basic 升为 Pro"。
+
+```bash
+reconifyx scan corp.example.com -p pro --mode passive   # 只被动:一个 HTTP 包都不发
+reconifyx scan corp.example.com -p pro --mode active    # 只主动:目标只有这一个域名
+reconifyx scan corp.example.com -p pro                  # 默认 = 跟随计划
+```
+
+"只被动"和"两个都跑"各有一条历史线（`plan_key` 里带 `-passive` / `-active` 后缀），
+所以拿被动那一轮去和全量的上一轮比，不会报出"几百个存活主机消失了"。
+
 ## 外部工具适配层（1.1.0）
 
 自建的发现层有三个短板：证书透明度看不到没签过证书的名字、技术指纹只有 FOFA 一家、
@@ -121,9 +148,11 @@ D:\Rx\
 设计要点（详见 [`docs/ADAPTERS.md`](docs/ADAPTERS.md)）：
 
 - **默认零成本**：装了就跑，没装什么都不做（不报错、不降级）；
-- **主动扫描默认开，但只打授权域**：`ADAPTER_ACTIVE_SCOPE=allowlist`，出厂清单只含
-  官方公开测试靶（`scanme.nmap.org` / `scanme.sh`）与 RFC 保留域，
-  所以默认状态下**一个主动请求都打不到真实业务系统**；要扫自己的服务器必须显式授权；
+- **主动扫描默认开，但每次扫描自己决定打不打**：1.1.7 起默认策略是
+  `ADAPTER_ACTIVE_SCOPE=consent` —— 不校验域名清单，授权发生在**你勾选"主动探测"**
+  的那一刻（网页弹窗 / `--mode active` / API `modes.active=true`）。要扫自己的服务器
+  不用改任何配置；不勾就一个 HTTP 包都不发。想回到"只打清单里的域"就写
+  `ADAPTER_ACTIVE_SCOPE=allowlist`（`--authorize` 会自动切过去）；
 - **这道闸管的是"向目标发出的 HTTP/TCP"**，不只是外部工具：1.1.3 起 Pro/Ultra 的
   自研探活、TLS 握手、接管正文抓取一起受它约束。DNS 查询（CT、`dnsx`、SPF/DMARC）
   不在闸内 —— 它与"在浏览器里访问一下这个域名"同级，拦不住也不该由本工具拦；
@@ -321,7 +350,8 @@ Windows 用户也可以直接双击 `start.bat`（首次运行会自动装依赖
 
 ### WebUI
 
-浏览器打开 `http://127.0.0.1:8000`。选计划 → 输入域名 → 结果按标签页分组
+浏览器打开 `http://127.0.0.1:8000`。选计划 → 输入域名 → **点"开始扫描"先选探测方式**
+（被动 / 主动，可只选一个）→ 结果按标签页分组
 （概览 / 子域名 / 存活资产 / DNS / 邮件审计 / 接管 / 证书与响应头 / 数据源 / 对比 / 原始 JSON），
 每个表格都带过滤框，右上角可以导出 JSON / CSV / Markdown。
 
@@ -333,14 +363,14 @@ Windows 用户也可以直接双击 `start.bat`（首次运行会自动装依赖
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/scan` | 提交扫描 `{"domain":"example.com","plan":"Ultra"}` → 立即返回 `job_id` |
+| `POST` | `/scan` | 提交扫描 `{"domain":"example.com","plan":"Ultra"}` → 立即返回 `job_id`；可加 `"modes":{"passive":true,"active":false}` 只跑一种探测 |
 | `POST` | `/scan/batch` | 批量提交 `{"domains":[...],"plan":"Basic"}`（≤ `BATCH_MAX_DOMAINS`） |
 | `GET` | `/scan/{job_id}` | 轮询状态（queued/running/completed/failed）与结果 |
 | `GET` | `/scan/{job_id}/export?format=json\|csv\|md` | 导出（带 `Content-Disposition`） |
 | `GET` | `/scan/{job_id}/diff` | 与同域名上一次扫描的差异 |
 | `GET` | `/history?domain=` | 历史扫描列表（风险分随时间变化） |
 | `GET` | `/dns?domain=` | 只查 DNS 情报 |
-| `GET` | `/debug/scan?domain=&plan=` | 同步扫描（阻塞至完成），调试用 |
+| `GET` | `/debug/scan?domain=&plan=&mode=` | 同步扫描（阻塞至完成），调试用；`mode=plan\|passive\|active\|both` |
 | `GET` | `/api/meta` | 能力、限额、是否启用鉴权 |
 | `GET` | `/healthz` `/readyz` `/metrics` | 存活 / 就绪 / Prometheus 指标 |
 
@@ -384,8 +414,8 @@ print(data.total_found, data.total_live, data.risk.risk_score)
 | `ADAPTERS_ENABLED` | `true` | 外部工具适配层总开关。关掉时输出与 1.0 完全一致 |
 | `ADAPTER_ROUTE` | `both` | `both` / `passive` / `active` / `none` |
 | `ADAPTER_ACTIVE_ENABLED` | `true` | 主动扫描总闸（端口/爬取/接管探测），只表示"运营者愿意" |
-| `ADAPTER_ACTIVE_SCOPE` | `allowlist` | 目标授权策略：`allowlist` / `off` / `any` |
-| `ADAPTER_ACTIVE_ALLOWLIST` | 官方测试靶 + RFC 保留域 | 允许主动扫描的域（按标签后缀匹配）；支持 `host:2026-12-31` 限时与 `10.0.0.0/24` 网段 |
+| `ADAPTER_ACTIVE_SCOPE` | `consent` | 目标授权策略：`consent`（逐次勾选，不查清单）/ `allowlist` / `off` / `any` |
+| `ADAPTER_ACTIVE_ALLOWLIST` | 官方测试靶 + RFC 保留域 | **仅 `allowlist` 档生效**。允许主动扫描的域（按标签后缀匹配）；支持 `host:2026-12-31` 限时与 `10.0.0.0/24` 网段 |
 | `PASSIVE_COOLDOWN_ENABLED` / `_SECONDS` / `_MAX_SECONDS` | `true` / `900` / `21600` | 被 429 限流的源进入冷却期，期间不发请求 |
 | `PASSIVE_STATE_PATH` | 空（跟随 `HISTORY_DB_PATH` 同目录） | 冷却状态文件；是缓存不是资产，可随时删 |
 | `ADAPTER_REPLACE_BUILTIN_SUBDOMAINS` | `false` | 用就绪的子域名工具**替换**内置 crt.sh/CertSpotter/FOFA |

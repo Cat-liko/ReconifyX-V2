@@ -177,9 +177,10 @@ async def test_adapters_endpoint_reports_scope_and_sources():
     assert resp.status_code == 200
     body = resp.json()
     scope = body["active_scope"]
-    assert scope["mode"] in {"allowlist", "any", "off"}
+    # 1.1.7:出厂默认是 consent(逐次确认),不再是 allowlist。
+    assert scope["mode"] in {"consent", "allowlist", "any", "off"}
     assert isinstance(scope["allowlist"], list)
-    # 出厂清单只含公开测试靶 / 保留域,这是"默认不会打到真实业务"的证据
+    # 出厂清单仍然存在(切到 allowlist 模式时用它),这是"清单模式默认不会打到真实业务"的证据
     assert "scanme.nmap.org" in scope["defaults"]
     passive = body["passive_sources"]
     assert passive["total"] >= 12

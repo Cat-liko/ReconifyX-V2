@@ -312,11 +312,13 @@ class BaseAdapter:
 ADAPTER_ROUTE=both              # 默认（1.1.1 起）：被动 + DNS + 主动
 ADAPTER_ROUTE=passive           # 零暴露：只被动 + DNS，一个 TCP 包都不打目标
 ADAPTER_ACTIVE_ENABLED=true     # 默认（1.1.1 起）：运营者愿不愿意做主动扫描
-ADAPTER_ACTIVE_SCOPE=allowlist  # 默认：只打授权清单里的域（判定逻辑见 §18）
+ADAPTER_ACTIVE_SCOPE=consent    # 默认（1.1.7 起）：逐次确认，不校验域名清单（见 §18.0）
 ```
 
-`both` + `true` 不等于"随便打"：主动路线能不能真的发包，由 §18 的授权范围决定。
-出厂清单只含官方公开测试靶与 RFC 保留域，所以默认配置下仍然打不到任何真实业务系统。
+`both` + `true` 不等于"随便打"：主动路线能不能真的发包，由 §18 的授权策略决定。
+1.1.7 起默认策略是 `consent` —— 是否真的向目标发 HTTP/TCP，由**这一次扫描自己声明**
+（网页勾"主动探测" / CLI `--mode active|both` / API `modes.active=true`），不声明就不发；
+想回到"只打清单里的域"仍然可以切 `allowlist`（见 18.2），`--authorize` 会自动切过去。
 
 `dns` 档归到"主动路线"里，但**默认随 passive 一起跑**——因为它的噪声是"一次 DNS 查询"，
 而收益是"证书 SAN 反推出的隐藏子域"，性价比极高。想彻底静默就设
@@ -488,7 +490,7 @@ CREATE TABLE hosts (
 | 机制 | 默认 | 说明 |
 |---|---|---|
 | `ADAPTER_ACTIVE_ENABLED` | `true` | 主动扫描总闸。1.1.1 起默认开；但"开"只表示运营者愿意，真正能否发包由下一行的授权范围决定 |
-| `ADAPTER_ACTIVE_SCOPE` | `allowlist` | 目标授权判定。出厂只放行官方测试靶与 RFC 保留域 —— 默认配置打不到任何真实业务系统。详见 §18 |
+| `ADAPTER_ACTIVE_SCOPE` | `consent` | 目标授权策略。1.1.7 起默认 `consent`：不校验域名清单，出不出网由本次扫描自己声明（见 18.0）。`allowlist` 档仍然保留静态清单（出厂只放行官方测试靶与 RFC 保留域） |
 | `ADAPTER_ACTIVE_RATE_LIMIT` | `50` | 传给 naabu/httpx/katana 的每秒请求数（`-rate-limit` / `-rl`） |
 | `ADAPTER_MAX_TARGETS` | `2000` | 喂给外部工具的目标数上限。超出按"有证书的主机优先"排序后截断 |
 | `ADAPTER_MAX_CONCURRENCY` | `4` | 同时跑几个适配器。开太多会把本机 CPU/句柄打满，也让整批请求更像扫描 |
@@ -542,8 +544,8 @@ ADAPTER_ROUTE=both                   # passive | active | both | none（1.1.1 �
 ADAPTER_PASSIVE_TOOLS=auto           # auto | 逗号白名单
 ADAPTER_DNS_TOOLS=auto
 ADAPTER_ACTIVE_ENABLED=true          # 主动扫描总闸（1.1.1 起默认开；1.1.3 起也管自研探活）
-ADAPTER_ACTIVE_SCOPE=allowlist       # allowlist | off | any（见 §18；off = 不发 HTTP/TCP）
-ADAPTER_ACTIVE_ALLOWLIST=scanme.nmap.org,scanme.sh,example.com,example.net,example.org
+ADAPTER_ACTIVE_SCOPE=consent         # consent | allowlist | off | any（1.1.7 起默认 consent：逐次确认，不查清单，见 §18.0）
+ADAPTER_ACTIVE_ALLOWLIST=scanme.nmap.org,scanme.sh,example.com,example.net,example.org   # 只在 scope=allowlist 时生效
 ADAPTER_ACTIVE_TOOLS=auto
 
 # 成本与安全
@@ -651,19 +653,60 @@ Windows 上装的是 `.cmd` 垫片（实测 `CreateProcess` 能直接执行 `.cm
 
 ---
 
-## 18. 主动扫描的授权范围（1.1.1）
+## 18. 主动扫描的授权范围（1.1.1，1.1.7 修订默认策略）
 
 §12 讲的是"怎么把噪声花在最有信息量的地方"。这一节讲更前面的一件事：**这一下到底允不允许打出去。**
+1.1.7 起，这个问题改成每次扫描都被真的问一遍（18.0），而不再由一份静态清单预先回答。
 
-### 18.1 三层闸，回答三个不同的问题
+### 18.0 1.1.7 起默认策略是 consent
+
+`ADAPTER_ACTIVE_SCOPE` 的出厂值在 1.1.7 从 `allowlist` 换成了 `consent`。四档现在是：
+
+| 档 | 要不要域名清单 | 谁决定这一次能不能发包 | 用在哪 |
+|---|---|---|---|
+| `consent`（默认） | 不要 | **这一次扫描自己声明**：网页勾"主动探测" / CLI `--mode active\|both` / API `modes.active=true` | 日常手动扫描 —— 你能当场回答"这个域我有授权" |
+| `allowlist` | 要 | 静态清单 `ADAPTER_ACTIVE_ALLOWLIST`（1.1.6 及之前的默认档，匹配规则见 18.2） | 给无人值守的批量任务固定边界；`--authorize` 会自动切到这一档 |
+| `off` | 不要 | 谁都不许：一律不发 HTTP/TCP（DNS 查询照旧，见 18.7） | 想把主动扫描长期封死 |
+| `any` | 不要 | 什么都不检查，连"声明"也不要（风险见 18.4） | 只给已有书面授权、无人值守的批量任务 |
+
+`consent` 的判定分两层，缺一层都会出事：
+
+- **目标层面没有限制**：`is_authorized()` 一律返回 True —— 它回答的是"策略上这个目标
+  是否被排除"，而不是"这一次有没有人点头"。把这两个问题合成一个布尔值，正是 18.1
+  那套论证要拆开的。
+- **发包层面看本次声明**：阶段入口用 `contextvars` 打一个标记（`scope.consent_scope(active)`），
+  `active_scope_reason()` 读这个标记。所以**绕过扫描管线直接调 `adapter.run()` 依然会被拒**
+  —— 第二层闸没有变成摆设。
+
+`ADAPTER_ACTIVE_ENABLED=false` 仍然凌驾于它之上：运营者偏好 ≥ 本次确认，一个"这台机器
+不做主动扫描"的部署不该被一次勾选打开。
+
+**为什么换**：那份静态清单把"授权"这个动作固化成了**配置**。每加一个自家域名就要改
+`.env`、重启、再祈祷后缀没写错，真实结局是所有人最后都写成 `any` —— 一份没人维护的清单
+比没有清单更危险，因为它让人以为自己有控制。改成逐次确认之后，"要不要打这个域"这个
+问题每一次都会被真的问一遍。清单模式并没有删掉：给无人值守任务固定边界是合理需求，
+只是它现在是**一个选项**，而不是出厂姿态 —— 一行就切回去：
+
+```bash
+ADAPTER_ACTIVE_SCOPE=allowlist   # 想要静态清单时；--authorize 也会自动切过来
+```
+
+报告里这一项因此也变了：`active_scope.mode` 是 `consent`、`authorized=true`，而 `reason`
+恒为 `null` —— 否则 `authorized=true` 与"did not ask for it"同时出现，会让人以为工具坏了。
+这一轮实际发了什么包，由 `probe_note` 与 `modes` 字段回答（见 18.8）。
+
+### 18.1 两层闸，回答两个不同的问题
 
 | 旋钮 | 回答的问题 | 性质 | 出厂值 |
 |---|---|---|---|
 | `ADAPTER_ACTIVE_ENABLED` | 这台机器上的运营者想不想做主动扫描？ | 偏好 | `true` |
-| `ADAPTER_ACTIVE_SCOPE` | 用什么策略判定目标归属？ | 策略 | `allowlist` |
-| `ADAPTER_ACTIVE_ALLOWLIST` | 具体哪些域是授权的？ | 事实 | 官方测试靶 + RFC 保留域 |
+| `ADAPTER_ACTIVE_SCOPE` | 这一次凭什么判定"可以打"？ | 策略 | `consent` |
 
-把它们合成一个布尔值，最常见的失败形态是这样：为了在 CI 里跑通 httpx，临时
+`ADAPTER_ACTIVE_ALLOWLIST` 不在上面这两行里：1.1.7 起它只是 `allowlist` 档的**输入**
+（具体哪些域被授权，属于"事实"这一维），默认的 `consent` 档根本不用它做判定
+（只把它原样记进报告）。
+
+把偏好和策略合成一个布尔值，最常见的失败形态是这样：为了在 CI 里跑通 httpx，临时
 `export ADAPTER_ACTIVE_ENABLED=true`；这份环境变量被复制进另一个项目；那个项目扫的
 是客户给的第三方域名。"我打开了主动扫描"于是被自动解释成"任何域名都可以打" —— 而
 没有任何人能回答"谁批准了打这个域"。
@@ -672,12 +715,18 @@ Windows 上装的是 `.cmd` 垫片（实测 `CreateProcess` 能直接执行 `.cm
 进去的条目会永久留在清单里，半年后没人敢删，也没人说得清它当初是干什么的。
 
 **偏好是当下的、会变的、可以随手打开的；边界是长期的、要留痕的、不能被顺手打开的。**
-它们必须能在不同时间、由不同的人、以不同的力气改动，所以是三个旋钮，不是一个。
+它们必须能在不同时间、由不同的人、以不同的力气改动，所以偏好与策略是两个旋钮，不是一个。
+1.1.7 换了"边界"的来源：它不再是一份静态清单，而是**这一次扫描的显式声明**（18.0）；
+清单因此退回成 `allowlist` 档的一个选项，不再是独立的第三层。
 
 实现只有一处：`app/services/adapters/scope.py` 负责判定，`base.py::_gate_reason` 的
-主动分支负责调用。所有主动工具的闸门都从这里过，测试才可能覆盖全。
+主动分支负责调用。所有主动工具的闸门都从这里过，测试才可能覆盖全。1.1.7 起阶段入口
+先算一次 `active_verdict()`，`_gate_reason` 是第二层防绕过（见 18.7）。
 
 ### 18.2 allowlist 的匹配规则
+
+下面这些规则只在 `ADAPTER_ACTIVE_SCOPE=allowlist` 时决定"放不放行"；默认的 `consent`
+档不用它做判定，那份清单在报告里只剩"当时配了什么"的信息量，不再拦任何东西。
 
 - **按标签后缀匹配，不是子串**（`merge.is_within`）：写 `example.com` 覆盖
   `a.example.com` 与 `example.com` 本身，但**绝不**覆盖 `badexample.com`，也绝不覆盖
@@ -720,7 +769,10 @@ Windows 上装的是 `.cmd` 垫片（实测 `CreateProcess` 能直接执行 `.cm
   target example.org is not in the active-scan scope; add it to ADAPTER_ACTIVE_ALLOWLIST (currently: …). passive results are unaffected
   ```
 
-### 18.3 出厂值为什么只放行官方测试靶与保留域
+### 18.3 `allowlist` 档的清单为什么只放行官方测试靶与保留域
+
+这一节讲的只是 `allowlist` 档的出厂清单。1.1.7 起默认档是 `consent`，它不用这份清单做判定 ——
+下面那句"什么都不配就打不到真实业务"只在把策略切到 `allowlist` 之后成立。
 
 出厂清单是 `scanme.nmap.org, scanme.sh, example.com, example.net, example.org`：
 
@@ -728,16 +780,21 @@ Windows 上装的是 `.cmd` 垫片（实测 `CreateProcess` 能直接执行 `.cm
 - `scanme.sh` 是 ProjectDiscovery 提供的公开测试目标；
 - `example.com / .net / .org` 按 RFC 2606 保留给文档使用，没有真实业务承载。
 
-也就是说：**什么都不配的情况下，主动扫描打不到任何一个真实业务系统。** 这不是
-"默认值保守一点比较好"，而是这一层唯一负责任的出厂姿态：使用者必须做一次"我知道我在
-打谁"的动作，主动测绘才会真的发生。要扫自己的服务器，就把域名写进
-`ADAPTER_ACTIVE_ALLOWLIST`，或用 CLI 的 `--authorize`（见 18.6）。
+也就是说：**在这一档里什么都不配的情况下，主动扫描打不到任何一个真实业务系统。** 这不是
+"默认值保守一点比较好"，而是"静态清单被当成边界"时唯一负责任的姿态。1.1.7 把同一个动作
+搬到了每一次扫描上：`consent` 档里的"我知道我在打谁"由勾选 / `--mode` 完成，清单只在
+你想给无人值守任务固定边界时才需要（18.0）。要扫自己的服务器，就把域名写进
+`ADAPTER_ACTIVE_ALLOWLIST`，或用 CLI 的 `--authorize`（见 18.6，它会自动切到这一档）。
 
 ### 18.4 `any` 的风险
 
 `ADAPTER_ACTIVE_SCOPE=any` 关掉的是"目标归属"这个维度：任何域都会真的收到包。
 它的正确用法只有一种：**你手上有对这批目标的书面授权，且是单次任务**。不适合写进
 `.env` 长期驻留，更不适合写进 CI 的默认模板 —— 因为那时它已经没人盯着了。
+
+`any` 与默认的 `consent` 都不校验清单，区别只有一处：`consent` 要求**这一次扫描自己
+声明**（不勾主动就一个包都不发），`any` 连这一步都不要。所以事后审查时，`any` 连一份
+"当时有人确认过"的痕迹都留不下来 —— 这不是细节，这是这两档唯一的区别。
 
 两个必须知道的后果：
 
@@ -757,8 +814,9 @@ Windows 上装的是 `.cmd` 垫片（实测 `CreateProcess` 能直接执行 `.cm
 - `degraded` 在本项目里是"结果可能严重缺失"的信号（§4.3、DESIGN.md §5）。一旦它也被
   用来表示"配置不满足"，用户会开始忽略它 —— 这和 1.1.0 把"外部工具没装"从 degraded
   里摘出去是同一条判断。
-- 未授权恰恰是配置**正常**的状态：出厂配置就没授权任何真实域名。如果这算 degraded，
-  默认配置每天都会产出成片的 degraded，这个字段立刻失去信息量。
+- 未授权恰恰是配置**正常**的状态：1.1.7 起默认 `consent`，一次只被动的扫描本来就没有
+  声明主动 —— 那不是配置错误，是这次不打算打。如果这算 degraded，每一次只被动的巡检
+  都会产出成片的 degraded，这个字段立刻失去信息量。
 - `skipped` 会带着 `reason` 出现在 `enrichment.sources[]` 里，用户能直接照做；
   `degraded` 会把 `enrichment.degraded` 一起弄脏，进而让"完整性"这类信号失真。
 
@@ -771,7 +829,8 @@ Windows 上装的是 `.cmd` 垫片（实测 `CreateProcess` 能直接执行 `.cm
 ### 18.6 `--authorize` / `--revoke` 的用法
 
 ```bash
-# 单次授权。会顺手把主动扫描打开，并把 route 切到 both（除非你显式给了 --route）
+# 单次授权。会顺手打开主动扫描、把 route 切到 both（除非显式给了 --route），
+# 并把 scope 切到 allowlist（1.1.7 起；否则默认的 consent 不用清单判定，授权等于没做）
 reconifyx scan corp.example.com --authorize corp.example.com
 
 # 多个域：可重复，也可逗号分隔
@@ -792,9 +851,14 @@ reconifyx scan example.com --scope off
 ```
 
 `--authorize` 往 `ADAPTER_ACTIVE_ALLOWLIST` **追加**（不是替换），同时把
-`ADAPTER_ACTIVE_ENABLED` 置 true —— 授权了却不打开主动，等于白授权。它**不**持久化到
-`.env`：下次不带这个参数就没有这条授权。要长期授权，写进配置文件，并且在代码评审里
-能看见那一行。
+`ADAPTER_ACTIVE_ENABLED` 置 true —— 授权了却不打开主动，等于白授权。1.1.7 起它还会把
+`ADAPTER_ACTIVE_SCOPE` 切到 `allowlist`（显式给了 `--scope` 时以 `--scope` 为准）：
+默认档 `consent` 不用清单做判定，不切这一下，`--authorize` 就等于什么都没做，而用户会以为
+"我授权了，所以只会打这个域"。它**不**持久化到 `.env`：下次不带这个参数就没有这条授权。
+要长期授权，写进配置文件，并且在代码评审里能看见那一行。
+
+顺带把两件事分清楚：`--authorize` 回答"允不允许打这个域"，`--mode` 回答"这一次跑不跑
+主动"（18.8）。默认的 `consent` 档里，真正让包发出去的是 `--mode active|both`。
 
 `--revoke` 与它对称：只在本次运行生效，且会连**带有效期的同一条**一起撤掉
 （`--revoke test.corp.com` 会吃掉 `test.corp.com:2026-12-31`）—— "撤销了却还在打"
@@ -848,21 +912,95 @@ API key 闸（闸门顺序见 18.7）。
    **"不发 HTTP/TCP"**。
 3. **`tlsx` 已从 `DNS` 档改为 `ACTIVE` 档**。它虽然是"只吐元数据"，但拿数据的方式是
    对目标的 443 做一次完整 TCP + TLS 握手。归在 DNS 档的后果是
-   `ADAPTER_ACTIVE_ENABLED` 与 allowlist 两道闸全跳过 —— 也就是"三保险全开仍能
-   对任意目标发 TCP"。代价是它现在需要 `ADAPTER_ROUTE=active/both` + 授权清单命中。
+   `ADAPTER_ACTIVE_ENABLED` 与授权策略两道闸全跳过 —— 也就是"该拦的都开着仍能
+   对任意目标发 TCP"。代价是它现在需要 `ADAPTER_ROUTE=active/both` + 本次声明了主动
+   （`allowlist` 档下则是清单命中）。
 4. **naabu 默认仍不经这道闸**：`NAABU_PASSIVE_ONLY=true`（默认）时它把自己的 route
    改写成 `passive`（查 Shodan InternetDB，零包直达目标）；只有 `=false` 的真端口扫描
    才进闸。
 5. **闸在定位之前**：未授权时连"装没装"都不探测（不 exec 任何二进制）。所以
    "装了 httpx 但没授权"的表现是 `skipped` + 一句授权原因，而不是"没装 httpx"。
-6. **闸门顺序是有意的**：适配器自身开关 → 主动总闸 → 授权范围 → root → API key。
+6. **闸门顺序是有意的**：适配器自身开关 → 主动总闸 → 授权策略 → root → API key。
    最便宜、最该先回答的问题排在最前面；把授权放在 root 之后会让用户收到
    "缺少权限"的错误提示，而真实原因是"这个域不归你"。
 7. **`ADAPTER_ACTIVE_ENABLED=false` 现在也停自研探活**。它叫"主动扫描总闸"，
    而探活就是本工具自己发的主动包；以前它只管外部工具，名不副实。
-8. **解析后按 IP 复核没有做**（刻意的）：边界是"名字属我"，不是"字节只落在我的 IP 上"。
+8. **解析后按 IP 复核没有做**（刻意的）：边界是"这一次声明要打这个域"（`allowlist`
+   档下是"名字属我"），不是"字节只落在我的 IP 上"。
    自家子域大量挂在 CDN / 托管上，逐 IP 拦会误伤；接管检测的全部价值恰恰在于
    探悬空 CNAME 指向的第三方端点。要可见性，看报告里的 IP 资产清单，不要靠闸。
+
+### 18.8 探测方式（仅被动 / 仅主动 / 两个都跑）
+
+前面几节讲的都是"允不允许打出去"。1.1.7 把这个问题又往下拆了一层：一次扫描现在有两个
+**正交**的维度，因为它们回答的不是同一个问题：
+
+- **计划（plan）**回答"多深"：Basic / Pro / Ultra；
+- **探测方式（modes）**回答"允不允许出网"，是两个布尔值 `{passive, active}`，可以只选一个。
+
+两个值各自管什么：
+
+- **被动（passive）** = 只向第三方数据源与 DNS 要数据：crt.sh / CertSpotter / FOFA、
+  12 个被动冗余源、A/AAAA/NS/MX/TXT/CAA/SOA、邮件审计（DNS TXT）、CNAME 扇出（DNS）。
+  **不向目标主机发 HTTP/TCP**。
+- **主动（active）** = 直接向目标主机发 HTTP/TCP：自研探活（HTTP）、TLS 握手、接管正文
+  抓取、主动档外部工具（httpx / naabu / nuclei / tlsx / whatweb / katana / gau …）。
+
+各组合的语义：
+
+| 选择 | Basic | Pro | Ultra |
+|---|---|---|---|
+| 仅被动 | 发现层（与旧 Basic 完全相同） | 发现 + 邮件审计，探活跳过 | 发现 + 邮件审计 + CNAME 扇出；接管判定只有 DNS 信号（Low 置信度），没有正文指纹确认 |
+| 仅主动 | **自动升到 Pro**（Basic 没有主动阶段） | 不做被动发现，目标 = 你输入的那一个域名；探活 + 主动档工具；邮件审计不跑 | 同 Pro，但探活用带正文的版本；接管报告为 `null`（没有 CNAME 链就判不了，不给"0 个可接管"的假报告） |
+| 两个都选 | 自动升到 Pro | 与 1.1.6 的 Pro 完全相同 | 与 1.1.6 的 Ultra 完全相同 |
+
+**`null` 不等于没问题。** 只主动时 `email_audit` 是 `null`，只主动的 Ultra 里 `takeover`
+也是 `null`。它们表示"这一轮没查"，不是"查了没事"。一个读起来像"邮件配置没问题"或
+"没有可接管的子域"的空结果，比明说"没查"危险得多 —— 所以宁愿给 `null`。
+
+**没跑的东西要有人说出来。** 只主动时 `sources` 里会多一条
+`name=passive-discovery, skipped=true`，写明被动层被跳过、目标退化成单个域名；只被动时
+`probe_note` 会写 `Active probing skipped: this scan selected passive probing only …`。
+两个字段回答的是同一件事：这一轮到底跑了哪几段。
+
+**`plan_key` 为什么必须分开。** 它是这一轮的**身份键**：`basic` / `pro` / `ultra`，
+只选一种探测方式时变成 `pro-passive` / `ultra-active` 这样。缓存键、历史快照、任务去重、
+落盘文件名都用它。理由不是洁癖：「只被动」和「两个都跑」各是一条历史线 —— 被动那一轮的
+子域清单可能与全量那一轮一样长，但存活主机差几百个；混在一起，下一次日常巡检的 diff 会
+报出"几百个主机消失了"，一个纯粹由你自己的操作方式造成的假警报，掉进最不该有噪声的
+地方。"两个都选"继续沿用 1.1.6 的键：升级既不会丢缓存，也不会把旧历史基线判成"换了计划"。
+
+**计划升级会被如实记录。** 勾了主动而计划是 Basic 时按 Pro 执行：API 响应与落盘 JSON 里
+`plan_requested` 是原来点的那个、`plan` 是生效的那个，前端与 CLI 都会显示"计划由 Basic
+升为 Pro"。不静默忽略（用户看着勾选了主动，结果一个包都没发），也不报错退回（他得回去
+重选计划）—— 升级，并且说出来。
+
+**三个入口怎么传。**
+
+```bash
+# CLI：scan 与 diff 都有 --mode，默认 plan（跟随计划 = 1.1.6 的出网行为）
+reconifyx scan example.com -p pro --mode passive        # 只被动：不发一个 HTTP 包
+reconifyx scan example.com --mode active --no-adapters  # 只主动，且只走自研探活
+reconifyx diff example.com -p pro --mode passive        # 用同一条历史线看变化
+
+# API：POST /scan 传 modes；/debug/scan 用同名的 mode 参数，默认 plan
+curl -X POST http://127.0.0.1:8000/scan -H 'Content-Type: application/json' \
+  -d '{"domain":"example.com","plan":"Pro","modes":{"passive":true,"active":false}}'
+```
+
+WebUI 里点"开始扫描"会先弹「选择探测方式」（两个勾选框）：取消 = 什么都不发生；两个都不勾
+时确认按钮禁用；勾了主动而计划还是 Basic 时，弹窗内部当场提示"将按 Pro 执行"。
+
+不传 modes = **跟随计划**（Basic 只被动，Pro / Ultra 两个都跑），也就是 1.1.6 的行为。
+这点是刻意的：老客户端与 `reconifyx scan x` 的默认出网行为，不该因为一次升级而改变。
+
+**什么时候该只被动。** 不是为了省时间。被动阶段要把域名送进十几个第三方 API
+（crt.sh / CertSpotter / FOFA 与 12 个冗余源）—— "我不想让任何第三方知道我在查这个
+域名"是一个完全合理的诉求；只被动跑一轮，拿到的是 CT 与情报库能看到的那部分，代价是
+漏掉没进过任何数据库的主机。只主动则相反：第三方源一个都不问（`passive-discovery` 那条
+`skipped` 就是证据），目标清单退化成你输入的那一个域名 —— 代价是没有旁路来的子域清单，
+只能看这一个域名的响应。两种都只是**选择**，不是"更安全"或"更彻底"；把选择写进报告，
+才轮得到人判断。
 
 ---
 

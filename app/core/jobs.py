@@ -51,6 +51,9 @@ class Job:
     plan: str            # 归一化小写:basic / pro / ultra
     status: str          # queued / running / completed / failed
     created_at: float
+    plan_requested: Optional[str] = None  # 请求里写的计划;与 plan 不同=被自动升级过(1.1.7)
+    plan_key: str = ""   # 计划 + 探测方式(如 `ultra-passive`),去重/历史/落盘都用它
+    modes: Any = None    # ScanModes(1.1.7);None = 两个都选,与旧版行为一致
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     from_cache: bool = False          # True=缓存 FRESH 命中秒回,数据非本次新算
@@ -168,7 +171,10 @@ class JobStore:
 
     def _release_active_of(self, job: Job) -> None:
         """内部:淘汰 job 时同步清其去重索引(需在锁内调用)。"""
-        key = (job.domain_key, job.plan)
+        # 1.1.7:去重键用的是 plan_key(计划 + 探测方式),不是裸计划名 ——
+        # 否则"Ultra 只被动"跑完会把"Ultra 全量"刚登记的索引删掉,两条不同
+        # 内容的扫描互相顶掉对方的占位。旧 Job 没有 plan_key 时退回计划名。
+        key = (job.domain_key, job.plan_key or job.plan)
         if self._active.get(key) == job.job_id:
             del self._active[key]
 

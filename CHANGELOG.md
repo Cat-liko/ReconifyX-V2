@@ -3,6 +3,59 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.7] - 2026-11-29
+
+**加两个开关，去掉一道限制：**点"开始扫描"先问"主动 / 被动"，两个都能选也能只选一个；
+主动扫描不再需要把域名加进清单。
+
+1. **探测方式与计划解耦**。计划回答"扫多深"，探测方式回答"允不允许出网"：
+
+   | 选择 | Basic | Pro | Ultra |
+   |---|---|---|---|
+   | 仅被动 | 发现层（与旧 Basic 相同） | 发现 + 邮件审计，探活跳过 | + CNAME 扇出；接管只有 DNS 信号（Low） |
+   | 仅主动 | **升到 Pro** | 不做被动发现，目标 = 输入的那个域名 | + 带正文的探活；接管为 `null` |
+   | 两个都选 | 升到 Pro | 与 1.1.6 相同 | 与 1.1.6 相同 |
+
+   为什么值得单独做一维：被动阶段会把域名送进十几个第三方 API，
+   **"我不想让任何第三方知道我在查这个域名"** 是合理诉求，而旧结构表达不出来 ——
+   两个开关被绑死在计划里（Basic 只有被动、Pro/Ultra 一定带主动）。
+
+2. **主动扫描的域名限制去掉了**。`ADAPTER_ACTIVE_SCOPE` 默认从 `allowlist` 改成
+   `consent`：不校验域名清单，授权发生在**你勾选"主动探测"的那一刻**。
+   清单模式仍然保留（给无人值守任务固定边界用），`--authorize` 会自动切回去。
+
+   换掉它的理由：那份清单把"授权"这个动作固化成了**配置** —— 每加一个自家域名就要
+   改 .env、重启、再祈祷后缀没写错。真实结局是所有人最后都写成 `any`，
+   而一份没人维护的清单比没有清单更危险，因为它让人以为自己有控制。
+
+   安全边界没有因此变薄：`ADAPTER_ACTIVE_ENABLED=false` 仍然凌驾于一切之上；
+   第二层闸（适配器基类的 `_gate_reason`）照旧生效 —— 绕过扫描管线直接调
+   `adapter.run()` 依然被拒，因为"本次已确认"是 contextvar 标记，不是一句 `return True`。
+
+### Added
+
+- WebUI：点"开始扫描"弹出探测方式选择（两个勾选框，记忆上次选择）；取消 = 什么都不
+  发生；两个都不勾时确认按钮禁用；勾了主动而计划是 Basic 时，弹窗内当场提示
+  "将按 Pro 执行"。
+- CLI/API：`--mode plan|passive|active|both`（`scan` 与 `diff`，默认 `plan` = 跟随计划）、
+  `POST /scan` 与 `/scan/batch` 的 `modes` 字段、`/debug/scan?mode=`。
+- 结果自述：落盘 JSON 与 API 响应里新增 `modes`、`plan_key`、`plan_requested`；
+  `ProScanData.email_audit` / `UltraScanData.takeover` 允许为 `null`——
+  **null = 这一轮没查，不是"查了没事"**。
+- `/api/meta` 每个计划带 `has_active`；`limits.active_scope_mode` 暴露当前授权策略。
+- `tests/test_scan_modes.py`（43 条）+ `test_adapter_scope.py::TestConsentMode`。
+
+### Changed
+
+- 缓存键 / 历史快照 / 任务去重 / 落盘文件名改为按 `(计划, 探测方式)` 分线：
+  `pro` ↔ `pro-passive` ↔ `pro-active`。否则拿"只被动"和"两个都跑"互相比，
+  每次巡检都会报出几百个"消失的存活主机"——一个纯粹由自己的操作方式造成的假警报。
+- 不传 `modes` 时行为与 1.1.6 **完全一致**（Basic 只被动、Pro/Ultra 两个都跑）：
+  一个升级包不该悄悄改变默认出网行为。
+- 只选主动时 `sources` 里会多一条 `passive-discovery, skipped=true`，说明被动层被跳过、
+  目标退化成单个域名（否则"共 1 个主机"会被读成"这个域名只有一个子域"）。
+- `--authorize` 现在会顺带把策略切到 `allowlist`，否则在 consent 默认下它等于没作用。
+
 ## [1.1.6] - 2026-11-29
 
 **修 1.1.5 的两个反馈：启动有点慢；SpiderFoot 接不上。**
