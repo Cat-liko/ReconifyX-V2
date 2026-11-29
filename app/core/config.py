@@ -32,6 +32,32 @@ def base_dir() -> Path:
 
 BASE_DIR = base_dir()
 
+
+def default_tool_dir() -> Path:
+    """便携包里的工具根目录:`<基准目录>/tools`。
+
+    约定的目录布局(装工具的那套东西按它来放,程序按它来找)::
+
+        D:\\Rx\\
+          ReconifyX-1.1.5.exe
+          tools\\bin\\subfinder.exe          ← 单文件工具,一个 exe 一个
+          tools\\nmap\\nmap.exe              ← 自带数据文件的工具,整个目录留着
+          tools\\spiderfoot\\sf.py
+          tools\\py310\\Scripts\\python.exe
+          data\\
+
+    约定本身不是目的:**零配置**才是。把整个 ``D:\\Rx`` 拷到另一台机器上,启动
+    预检照样能找齐工具;而把这些绝对路径写进 ``.env`` 的写法则一挪就全坏 ——
+    "换台机器就认不出工具了,可它明明就在旁边"是最难自己排的一类问题。
+    """
+    return BASE_DIR / "tools"
+
+
+def default_bin_dir() -> str:
+    """单文件工具都放这里(自动作为 ``ADAPTER_BIN_DIR`` 的默认值)。"""
+    return str(default_tool_dir() / "bin")
+
+
 #: 必须 >= 1 的整数项。为什么要有这张表(1.1.4):
 #:
 #: 这些值一旦是 0,代码不会报错,而是走进一个**看起来在正常工作**的分支 —— 这是最坏的
@@ -113,7 +139,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.4"
+    VERSION: str = "1.1.5"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -478,9 +504,30 @@ class Settings(BaseSettings):
     # 所以只在就绪探测通过时才跳过,且跳过会把 degraded 置回 true(绝不假装扫完)。
     ADAPTER_REPLACE_BUILTIN_SUBDOMAINS: bool = False
 
+    # ---- 启动预检(1.1.5)----
+    # 每次进主系统之前先探测一遍外部工具(能不能跑、什么版本、缺什么),
+    # 结果打印在启动横幅上方。默认开:一个"装了但跑不起来"的工具不会自己报错,
+    # 它只是永远不产出,报告里看起来和目标本身就没有这些东西一模一样。
+    # 关掉它只是为了极端省时的场合(批量任务在同一秒里反复起进程);关掉之后
+    # 扫描仍然能用,只是"能不能用"要等到第一次真正调用才暴露。
+    PREFLIGHT_ENABLED: bool = True
+    # 单工具的版本探测超时(秒)。探测失败一律当"没装",绝不拖住启动。
+    PREFLIGHT_PROBE_TIMEOUT_SECONDS: float = 10.0
+
     # ---- 工具路径 ----
     # 额外工具目录,会被**前置**到子进程的 PATH(便携版工具解到某目录时用)。
+    # 留空时自动使用 `<基准目录>/tools/bin` —— 便携包里工具就装在 exe 旁边,
+    # 用户什么都不用配(见 `default_bin_dir()`)。
     ADAPTER_BIN_DIR: str = ""
+    # Python 解释器,给"入口是 .py 而不是 .exe"的工具用(目前只有 SpiderFoot 的 sf.py)。
+    #
+    # 为什么必须能配:打包成单文件 exe 之后 `sys.executable` 是 **exe 自己**,
+    # 拿它去跑 `sf.py` 等于 `ReconifyX.exe C:\...\sf.py`,必然失败。1.1.4 之前
+    # spiderfoot 适配器就是这么写的,所以它在打包版里**从来没有真正跑起来过**
+    # ——诊断信息只会说"工具没有产出"。留空时按下面的顺序自动找:
+    # `<基准目录>/tools/py310/Scripts/python.exe` → 源码运行时的 sys.executable
+    # → PATH 上的 python。
+    PYTHON_BIN: str = ""
     # 单项二进制覆盖,专治同名冲突。`httpx` 是最典型的:Python 的 httpx 包也会在
     # PATH 上装一个 httpx.exe,而 ProjectDiscovery 的 httpx 才是我们要的。
     SUBFINDER_BIN: str = ""

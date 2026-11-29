@@ -3,6 +3,67 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.5] - 2026-11-29
+
+**先把工具装上，再让程序自己说清楚装上了没有**。1.1.0 起适配层就写着"19 个工具"，但
+在交付机上 `reconifyx tools` 一直显示 **0/17 就绪** —— 没人装过它们。这一版把 17 个
+工具装进 `D:\Rx`，并把"到底能不能用"变成每次启动都会出现在你眼前的一段话。
+
+顺手挖出三个"装了也永远不工作"的缺陷，共同点还是**失败不出声**：
+
+1. **SpiderFoot 在打包版里从来没有跑起来过**。它的入口是 `sf.py`，适配器用
+   `sys.executable` 去执行 —— 源码运行时那正好是 python，一切正常；打包成单文件
+   exe 之后它是 **ReconifyX.exe 自己**，于是命令行变成
+   `ReconifyX.exe sf.py -s ...`，exe 立刻退出，适配器只看到"没有输出"。本地测试
+   全过、交付版里这个工具一次都没成功过。现在按 `PYTHON_BIN` → 便携包 venv →
+   非打包时的解释器 的顺序解析，并在没有解释器时明确跳过而不是空跑。
+2. **`subjack` 没有版本旗标**（`-version` 被 Go 的 flag 包直接拒绝，`-h` 的 usage
+   里也没有版本号）。要求"必须抠出版本号"会让一个装好的 subjack 永远显示缺失，
+   而原因写作 "could not read a version from it" —— 用户会以为装的不是它。
+3. **`.bat` 转发壳的回显行会被当成版本号**。`cmd` 执行 `.bat` 时把自己的命令行连同
+   **当前目录**一起回显，于是目录名 `ReconifyX-V2-1.0.0` 里的 `1.0.0` 成了
+   wafw00f / whatweb / theHarvester 的"版本"。方向才要命：**壳自己失败时，回显行里
+   的数字仍然能让一个跑不起来的工具显示"就绪"**。
+
+### Added
+
+- **启动预检**（`app/services/adapters/preflight.py`）：双击 exe、`reconifyx serve`、
+  `reconifyx preflight` 都会先打印一张 17 行的表 —— 每个工具的就绪状态、版本、本次
+  探测耗时、以及缺的那个该跑什么命令。**缺工具不挡启动**（内置数据源不依赖它们），
+  要挡的人用 `reconifyx preflight --strict`（缺一个就退出码 1）。
+- **零配置工具目录**：`ADAPTER_BIN_DIR` 留空时自动使用 `<exe 目录>\tools\bin`，并额外
+  识别 `<exe 目录>\tools\<工具名>\` 这种"整个目录一起用"的布局（nmap 的数据文件、
+  SpiderFoot 的 `sf.py`、WhatWeb 的 ruby 脚本）。整个目录拷到别的机器上照样能用。
+- **深度检查**：能执行 ≠ 能干活。nuclei 的模板库为空（或不存在）时会被单独指出来 ——
+  它带着 `-tags takeover` 和"禁用自动更新"运行，模板库空时**不报错、返回 0 条**，
+  报告里看起来就是"没有发现接管风险"。nmap 只拷了 exe 没拷
+  `nmap-services` / `nmap-service-probes` 时同样点名（`-sV` 会静默失效）。
+- **`GET /api/preflight`**：同一份结论的 JSON 形式。
+- `PREFLIGHT_ENABLED` / `PREFLIGHT_PROBE_TIMEOUT_SECONDS` / `PYTHON_BIN` 三个配置项。
+
+### Changed
+
+- **"预热"是真的预热**：预检本身要执行每个工具一次，Go 工具的进程启动、Python 入口的
+  `.pyc` 编译都发生在这里，而不是发生在你真正在等的那次扫描里。报告会带上每个工具的
+  耗时（实测 spiderfoot 首次 2.7s，其余多在 100~500ms）。
+- `runner.python_ok()` 与 `spiderfoot` 适配器改用同一套解释器解析；打包模式下不再
+  可能返回 exe 自己。
+- 17 这个数字不写死：注册表 19 个减去 `gowitness`（要另外下 Chrome）与 `sn1per`
+  （仅 Linux + root），以后新增适配器会自动进入清单。
+
+### Fixed
+
+- `locate.resolve` 增加 `timeout` 参数（预检用配置里的超时，其余路径仍用 10 秒）。
+- 版本提取前先剥掉 `cmd` 回显行（`locate._strip_shell_echo`），并配了回归测试：
+  一个"目录名里带版本号"的路径不能再影响任何工具的版本判定。
+
+### 未做
+
+- **不自动安装、不自动修复**。缺工具就报缺，附一条能直接照做的命令。自动下载
+  pentest 二进制是一件需要人点头的事。
+- **不把工具路径写进 `.env`**。写绝对路径的部署一挪目录就坏，而症状是"工具明明在
+  旁边，程序说没装"。约定优于配置，只有装在别处时才用覆盖项。
+
 ## [1.1.4] - 2026-11-29
 
 **把"看起来在工作"和"真的在工作"分开**。这一版没有新功能，是对四条链路做了一次

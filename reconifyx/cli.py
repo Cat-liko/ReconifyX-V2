@@ -584,6 +584,50 @@ def _apply_adapter_overrides(args: argparse.Namespace) -> None:
         get_settings.cache_clear()
 
 
+def _do_preflight(args: argparse.Namespace) -> int:
+    """启动预检:那批默认工具到底能不能跑。
+
+    和 `tools` 的分工 —— 两个命令都在回答"装没装好",但问的不是同一件事:
+
+    - `tools`:完整能力矩阵 + 被动源 + 主动授权范围,给人坐下来逐项排查;
+    - `preflight`:只有一件事 —— 这次启动该有的工具,有几个真的**能执行**,
+      剩下的要跑哪条命令才能装上。
+
+    后者才是每次开机该看的那一眼。它同时也是"预热":探测本身就是一次真实
+    调用,Go 工具的进程启动、Python 入口的 `.pyc` 编译都发生在这里,而不是
+    发生在那次你真正在等的扫描里。
+    """
+    from app.core import config
+    from app.services.adapters import preflight as adapter_preflight
+
+    settings = config.get_settings()
+    report = asyncio.run(adapter_preflight.run(settings, force=not args.cached))
+
+    if args.json:
+        print(json.dumps(adapter_preflight.to_dict(report), ensure_ascii=False, indent=2))
+    elif args.quiet:
+        # 只留一行:给脚本/监控用(退出码才是真正的结论)
+        print(adapter_preflight.summary_line(report))
+    else:
+        p = _Painter(_use_color(args))
+        adapter_preflight.render(
+            report, paint=lambda text, level: p(text, level)
+        )
+        print(
+            p(
+                "  提示:被动源、主动授权范围等完整矩阵见 `reconifyx tools`。",
+                "dim",
+            )
+        )
+
+    if args.strict:
+        problem = adapter_preflight.strict_failure(report)
+        if problem:
+            print(f"error: {problem}", file=sys.stderr)
+            return EXIT_ERROR
+    return EXIT_OK
+
+
 def _do_tools(args: argparse.Namespace) -> int:
     """列出外部工具适配层的能力矩阵与实际可用性。
 
@@ -1128,6 +1172,16 @@ def _do_serve(args: argparse.Namespace) -> int:
     settings = get_settings()
     host = args.host or settings.HOST
 
+    # 和桌面模式(双击 exe)走同一段预检代码:两条启动路径给出两种行为,是这个
+    # 项目里最容易反复踩的一类坑。放在 bind 之前 —— 先让人看到"工具齐不齐",
+    # 再看到"服务在哪个地址"。
+    from app.services.adapters import preflight as adapter_preflight
+
+    paint = _Painter(_use_color(args))
+    adapter_preflight.run_for_startup(
+        settings, paint=lambda text, level: paint(text, level)
+    )
+
     if host not in ("127.0.0.1", "localhost", "::1") and not settings.API_KEY:
         print(
             "warning: binding to a non-loopback address without API_KEY. "
@@ -1364,6 +1418,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tools.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
     tools.set_defaults(func=_do_tools)
+
+    # ---- preflight ----
+    pre = sub.add_parser(
+        "preflight",
+        help="启动预检:外部工具真的能跑吗(缺什么、什么版本、怎么装)",
+    )
+    pre.add_argument("--json", action="store_true", help="输出 JSON")
+    pre.add_argument("--quiet", action="store_true", help="只打一行摘要")
+    pre.add_argument(
+        "--cached",
+        action="store_true",
+        help="复用 5 分钟内的探测结果(默认每次都重测,顺便预热)",
+    )
+    pre.add_argument(
+        "--strict",
+        action="store_true",
+        help="有工具缺失时以退出码 1 结束(CI / 装机验收用)",
+    )
+    pre.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
+    pre.set_defaults(func=_do_preflight)
 
     # ---- dns ----
     dns = sub.add_parser("dns", help="只查 DNS 记录(不跑子域名发现)")

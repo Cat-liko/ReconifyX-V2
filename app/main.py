@@ -84,6 +84,7 @@ from app.services import (
 # 设计见 docs/ADAPTERS.md,pipeline 里的每个 augment_* 都保证不抛异常。
 from app.services.adapters import dns_memory as adapter_dns_memory
 from app.services.adapters import pipeline as adapter_pipeline
+from app.services.adapters import preflight as adapter_preflight
 from app.services.adapters import scope as adapter_scope
 
 settings = get_settings()
@@ -1138,6 +1139,24 @@ async def api_adapters(refresh: bool = Query(False, description="强制重新探
         ),
         "adapters": rows,
     }
+
+
+@app.get("/api/preflight", tags=["meta"])
+async def api_preflight(refresh: bool = Query(False, description="强制重新探测工具")):
+    """启动预检的快照:那批默认工具里哪些真的能跑,缺的该怎么装。
+
+    和 `/api/adapters` 的分工:那个是完整能力矩阵(19 个适配器 + 被动源 +
+    主动授权范围),给人逐项排查用;这个是"这次启动到底带上了哪些工具",
+    适合放在页面顶部当一条状态 —— 一张 19 行的表没人会天天看,一行
+    "工具 17/17 就绪"才会被看见。
+
+    `available=false` 的行一律带一句能直接照做的 `reason`:`not installed
+    (no `subfinder` on PATH)`、`found ... but could not read a version`、
+    或者"缺 nmap-services 数据文件"。判据与扫描时用的是同一套(`locate.py`),
+    所以这里说就绪,扫描时就不会突然找不到工具。
+    """
+    report = await adapter_preflight.run(settings, force=bool(refresh))
+    return {"status": "ok", **adapter_preflight.to_dict(report)}
 
 
 # ---------------- 健康检查与指标 ----------------

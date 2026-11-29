@@ -43,12 +43,12 @@ module（`sfp_*`）各自采集一类信息（DNS、证书、泄露库、社媒�
 """
 
 import os
-import sys
 
 from app.services.adapters import parsers
 from app.services.adapters.base import (
     AdapterObservation,
     AdapterOptions,
+    AdapterSkip,
     BaseAdapter,
     Capability,
     Route,
@@ -87,8 +87,27 @@ class SpiderfootAdapter(BaseAdapter):
     #: SpiderFoot 自己等 60s 后处理，默认 120s 太紧
     timeout = 180.0
 
+    def _preflight(self, options: AdapterOptions) -> None:
+        """没有可用的 Python 解释器时明确跳过,而不是让 exe 去吃参数。
+
+        1.1.4 之前这里用的是 `sys.executable`。源码运行时对,打包成单文件 exe
+        之后它就是 ReconifyX.exe 自己 —— 命令行变成
+        `[ReconifyX.exe, sf.py, -s ...]`,exe 立刻退出,适配器只看到空输出。
+        那种"失败"没有任何报错,所以必须在这里说清楚。
+        """
+        from app.services.adapters import runner
+
+        if not runner.python_ok(self._settings):
+            raise AdapterSkip(
+                "SpiderFoot 是 Python 脚本(sf.py),但没有找到可用的解释器;"
+                "请设置 PYTHON_BIN 或安装 Python"
+            )
+
     def _build_argv(self, target, options: AdapterOptions, binary: str, workdir: str):
-        python = sys.executable or "python"
+        from app.services.adapters import runner
+
+        # 绝不退回 sys.executable:打包后那是 exe 本身(见 _preflight)
+        python = runner.python_bin(self._settings) or "python"
         self._sf_data = self._data_dir(target)
         return [
             python,

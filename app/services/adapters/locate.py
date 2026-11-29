@@ -29,10 +29,12 @@ argparse 错误,然后被误判成"工具坏了"。
 各自 exec 一次 `-version` 是纯浪费。二进制文件消失时自动失效。
 """
 
+import os
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from app.services.adapters import runner
 
@@ -56,6 +58,23 @@ _ARG_ERROR_PATTERNS = re.compile(
     r"(?i)(unrecognized arguments|unknown option|invalid option|"
     r"no such option|usage:\s*\S+\s+\[-h\]|could not run because)"
 )
+
+#: `cmd.exe` 执行 `.bat` 时会把自己的命令行连同**当前目录**一起回显,形如::
+#:
+#:     D:\网络扫描\ReconifyX-V2-1.0.0>"C:\...\ruby.exe" "...\whatweb" --version
+#:
+#: 1.1.5 实测到的事故:版本正则在回显行里先匹配到目录名中的 `1.0.0`,于是
+#: wafw00f / whatweb / theHarvester 三个工具全都"版本 1.0.0"。更糟的是方向 ——
+#: 如果转发壳自己失败了,回显行里的数字仍然能让一个跑不起来的工具显示"就绪"。
+#: 所以匹配版本号之前先把这类回显行整行去掉。
+_CMD_ECHO_LINE = re.compile(r"(?m)^[^\n]*[A-Za-z]:\\[^\n>]*>[^\n]*$")
+
+
+def _strip_shell_echo(text: str) -> str:
+    """去掉 `cmd.exe` 回显的命令行(它带着当前目录,会被误当成版本号)。"""
+    if not text or ">" not in text:
+        return text
+    return _CMD_ECHO_LINE.sub("", text)
 
 
 @dataclass
@@ -92,6 +111,61 @@ def _binary_override(name: str, settings: Any) -> str:
     return str(value).strip()
 
 
+def effective_bin_dir(settings: Any) -> str:
+    """实际生效的单文件工具目录。
+
+    显式 ``ADAPTER_BIN_DIR`` 优先;没配时退回便携包的 ``<基准目录>/tools/bin``
+    —— 工具就装在 exe 旁边,用户不该为了让它被认出来再抄一遍绝对路径。
+    """
+    explicit = str(getattr(settings, "ADAPTER_BIN_DIR", "") or "").strip()
+    if explicit:
+        return explicit
+    try:
+        from app.core.config import default_bin_dir
+
+        path = default_bin_dir()
+        return path if Path(path).is_dir() else ""
+    except Exception:  # noqa: BLE001 - 取不到基准目录就当作没配
+        return ""
+
+
+def _layout_candidates(folder: Path, binary: str) -> Iterator[Path]:
+    if binary.lower().endswith(".py"):
+        yield folder / binary
+    for suffix in (".exe", ".cmd", ".bat", ".com"):
+        yield folder / (binary + suffix)
+    if os.name != "nt":
+        yield folder / binary
+
+
+def _layout_binary(name: str, binary: str) -> Optional[str]:
+    """按便携包的目录约定找工具入口(`tools/<适配器名>/`)。
+
+    为什么要区分"文件存在"和"文件能跑"
+    ----------------------------------
+    `tools/` 下会同时躺着两类东西:一类是可以直接 exec 的 `nmap.exe`,另一类是
+    仓库原样克隆下来的脚本 —— 比如 WhatWeb 仓库里那个**没有后缀**的 `whatweb`
+    文件(它必须由 ruby 执行)。把"存在同名文件"一律当成"这个工具就绪",下一次
+    真正调用时就会以 `WinError 193 (不是有效的 Win32 应用程序)` 结束,而那
+    通常出现在扫描中途,读起来像"工具偶发失败"。所以这里只认 `.exe/.cmd/.bat/
+    .com`,加上按约定真的能跑的 `.py`(SpiderFoot 的 `sf.py`)。
+    """
+    try:
+        from app.core.config import default_tool_dir
+
+        base = default_tool_dir()
+    except Exception:  # noqa: BLE001
+        return None
+    for folder in (base / name, base / name / "bin"):
+        for candidate in _layout_candidates(folder, binary):
+            try:
+                if candidate.is_file():
+                    return str(candidate)
+            except OSError:
+                continue
+    return None
+
+
 async def resolve(
     name: str,
     *,
@@ -102,6 +176,7 @@ async def resolve(
     fingerprint: str = "",
     requires_version: bool = True,
     force: bool = False,
+    timeout: float = 0.0,
 ) -> ToolInfo:
     """定位一个工具并校验身份。**永不抛异常**。
 
@@ -121,6 +196,7 @@ async def resolve(
     cache_key = (binary, argvs, fingerprint) if requires_version else (binary, (), "nover")
     now = time.time()
     ttl = float(getattr(settings, "ADAPTER_PROBE_TTL_SECONDS", 300) or 300)
+    probe_timeout = float(timeout) if timeout and timeout > 0 else _PROBE_TIMEOUT_SECONDS
 
     if not force:
         cached = _CACHE.get(cache_key)
@@ -145,8 +221,9 @@ async def resolve(
             _CACHE[cache_key] = (info, now + ttl)
             return info
     else:
-        bin_dir = str(getattr(settings, "ADAPTER_BIN_DIR", "") or "").strip()
-        path = runner.which(binary, extra_dir=bin_dir)
+        path = _layout_binary(name, binary) or runner.which(
+            binary, extra_dir=effective_bin_dir(settings)
+        )
 
     if not path:
         info = ToolInfo(
@@ -178,10 +255,11 @@ async def resolve(
     for argv in argvs:
         probe = await runner.execute(
             [path, *argv],
-            timeout=_PROBE_TIMEOUT_SECONDS,
+            timeout=probe_timeout,
             max_bytes=_PROBE_MAX_BYTES,
         )
-        combined = f"{probe.stdout}\n{probe.stderr}".strip()
+        # 先去掉 cmd 的回显行:那一行带着当前目录,目录名里的数字会被当成版本号
+        combined = _strip_shell_echo(f"{probe.stdout}\n{probe.stderr}".strip())
         if not combined:
             continue
         match = re.search(version_regex, combined)

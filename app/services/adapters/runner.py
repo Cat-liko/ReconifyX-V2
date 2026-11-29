@@ -200,6 +200,7 @@ def _build_env(
     for candidate in (
         (source.get("ADAPTER_BIN_DIR") or "").strip(),
         str(getattr(settings, "ADAPTER_BIN_DIR", "") or "").strip() if settings else "",
+        _default_bin_dir_if_present(),
     ):
         if candidate and candidate not in bin_dirs:
             bin_dirs.append(candidate)
@@ -482,6 +483,65 @@ def which(name: str, extra_dir: str = "") -> Optional[str]:
     return found or None
 
 
-def python_ok() -> bool:
-    """Python 解释器是否可用(theHarvester / SpiderFoot / sn1per 依赖它)。"""
-    return bool(sys.executable) and Path(sys.executable).is_file()
+def python_ok(settings: Any = None) -> bool:
+    """Python 解释器是否可用(SpiderFoot 的 sf.py 依赖它)。"""
+    path = python_bin(settings)
+    return bool(path) and Path(path).is_file()
+
+
+def _default_bin_dir_if_present() -> str:
+    """`<基准目录>/tools/bin` —— 便携包的工具目录,存在才返回。
+
+    只在目录真的存在时前置:一个不存在的目录进了 PATH 不会有害,但会让诊断输出
+    里凭空多出一条"我什么时候配过这个",排查时反而增加噪声。
+    """
+    try:
+        from app.core.config import default_bin_dir
+
+        path = default_bin_dir()
+        return path if Path(path).is_dir() else ""
+    except Exception:  # noqa: BLE001 - 取不到基准目录不是错误,只是没有默认值
+        return ""
+
+
+def _python_layout_candidates() -> tuple:
+    """便携包里可能放着解释器的位置(见 config.default_tool_dir 的目录约定)。"""
+    try:
+        from app.core.config import default_tool_dir
+
+        base = default_tool_dir()
+    except Exception:  # noqa: BLE001
+        return ()
+    return (
+        base / "py310" / "Scripts" / "python.exe",
+        base / "python" / "Scripts" / "python.exe",
+        base / "py310" / "bin" / "python",
+    )
+
+
+def python_bin(settings: Any = None) -> str:
+    """给"入口是 .py 而不是 .exe"的工具挑一个解释器。**绝不返回 exe 自己**。
+
+    为什么单独一个函数
+    ------------------
+    1.1.4 之前 spiderfoot 适配器写的是 ``sys.executable``。源码运行时那正好是
+    python 解释器,一切正常;打包成单文件 exe 之后它是 **ReconifyX.exe** 本身,
+    于是命令行变成 ``[ReconifyX.exe, sf.py, -s ...]`` —— exe 不认识这些参数,
+    立刻退出,而适配器只观察到"没有输出"。结果就是本地测试全过、交付版里
+    这个工具**从来没有真正跑起来过一次**,而报告只会说"这类工具没产出"。
+
+    顺序:显式 ``PYTHON_BIN`` → 便携包里的 venv → 非打包时的 ``sys.executable``
+    → PATH 上的 python。
+    """
+    explicit = str(getattr(settings, "PYTHON_BIN", "") or "").strip()
+    if explicit:
+        return explicit
+    for candidate in _python_layout_candidates():
+        try:
+            if Path(candidate).is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    if not getattr(sys, "frozen", False) and sys.executable:
+        return sys.executable
+    return shutil.which("python") or shutil.which("python3") or ""

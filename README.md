@@ -80,12 +80,42 @@ Ultra 与 Pro 的结果还能和该域名的上一次扫描做**差异对比**�
 > 且目标在授权清单内（Pro/Ultra 的内置 TLS 情报不受影响，那个走同一道闸）。
 
 ```bash
-reconifyx tools                            # 哪些工具就绪、哪些没装、怎么装
+reconifyx preflight                        # 启动预检:17 个工具哪些真的能跑(默认每次开机都跑)
+reconifyx tools                            # 完整能力矩阵:哪些工具就绪、哪些没装、怎么装
 reconifyx scan example.com                 # 默认:被动 + DNS,零暴露
 reconifyx scan example.com --authorize corp.example.com   # 授权后才会主动扫描
 reconifyx scan example.com --tools subfinder,dnsx --route both
 reconifyx scan example.com --no-adapters   # 完全关闭适配层,输出与 1.0 一致
 reconifyx scan example.com --no-sources    # 只跑 1.0 的三个被动源
+```
+
+**每次进主系统之前先体检（1.1.5）**。这 17 个工具是"装好就没人再管"的东西，而它们
+的三种失败——跑不起来、版本对不上、压根没装——**都不会报错**，只会变成"这次扫描没
+找到东西"。所以启动时先探测一遍，把结论打在最前面：
+
+```
+  ── 启动预检 · 外部工具 17/17 就绪
+  工具目录 D:\Rx\tools\bin
+  状态  工具          能力       版本       耗时     说明
+  就绪  subfinder     subdomain  2.17.0     128ms
+  就绪  nuclei        takeover   3.11.1     164ms
+  ...
+```
+
+探测本身就是**预热**：Go 工具的进程启动、Python 入口的 `.pyc` 编译都发生在这里，而不是
+发生在你真正在等的那次扫描里。缺工具**不挡启动**（内置数据源不依赖它们）；要让缺工具
+变成失败，用 `reconifyx preflight --strict`（缺一个即退出码 1）。
+
+工具按约定摆放就**零配置**——整个目录拷到别的机器上照样能用：
+
+```
+D:\Rx\
+  ReconifyX-1.1.5.exe
+  tools\bin\subfinder.exe      ← 单文件工具,一个 exe 一个
+  tools\nmap\nmap.exe          ← 自带数据文件的工具,整个目录留着
+  tools\spiderfoot\sf.py
+  tools\py310\Scripts\python.exe
+  data\                        ← 历史库、缓存、报告
 ```
 
 设计要点（详见 [`docs/ADAPTERS.md`](docs/ADAPTERS.md)）：
@@ -104,7 +134,11 @@ reconifyx scan example.com --no-sources    # 只跑 1.0 的三个被动源
 - **被动 DNS 记忆**：本地 SQLite 记住曾见过的主机名，上游抖动时从记忆里补回，
   避免把"上游挂了"误读成"资产少了 900 个"；
 - **可验证的不变量**：`ADAPTERS_ENABLED=false` + `PASSIVE_EXTRA_SOURCES=none` 时输出
-  与 1.0 完全一致（有测试断言）。
+  与 1.0 完全一致（有测试断言）；
+- **启动预检只盯 17 个**：19 个适配器里，`gowitness`（要额外下几百 MB 的 Chrome，
+  默认关）和 `sn1per`（仅 Linux + root）在默认配置下不会跑。把它们算进"应该有 N 个
+  工具"，会让每次启动都提示两个永远消不掉的"缺失"—— 那样的表很快就会被无视。
+  清单从注册表推导，以后新增适配器会自动进来。
 
 ## 被动数据源冗余（1.1.1）
 

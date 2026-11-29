@@ -85,10 +85,41 @@ Scoring logic and pipeline orchestration are untouched.
 | `active` | Direct TCP/UDP to target hosts | httpx, naabu, nmap, whatweb, wafw00f, katana, nuclei (takeover templates only), subjack, gowitness, Sn1per |
 
 ```bash
+reconifyx preflight                        # startup check: which of the 17 tools actually run (also runs at every boot)
 reconifyx tools                            # what is ready, what is missing, how to install
 reconifyx scan example.com                 # default: passive route, zero exposure
 reconifyx scan example.com --active        # add active scanning
 reconifyx scan example.com --no-adapters   # fully off; output identical to 1.0
+```
+
+**A checkup before the main system starts (1.1.5).** These tools are "install once and forget",
+and all three of their failure modes - won't execute, wrong version, not installed at all -
+are *silent*: they only ever show up as "this scan found nothing". So every startup probes them
+first and prints the verdict above the banner:
+
+```
+  -- startup check - external tools 17/17 ready
+  tool dir  D:\Rx\tools\bin
+  state  tool          capability  version   time    notes
+  ready  subfinder     subdomain   2.17.0    128ms
+  ready  nuclei        takeover    3.11.1    164ms
+```
+
+The probe *is* the warm-up: process start-up for the Go tools and `.pyc` compilation for the
+Python entry points happen here rather than inside the scan you are waiting for. Missing tools
+never block startup - use `reconifyx preflight --strict` (exit code 1) when you want them to.
+
+Tools are found by convention, so there is nothing to configure - copy the whole directory to
+another machine and it still works:
+
+```
+D:\Rx\
+  ReconifyX-1.1.5.exe
+  tools\bin\subfinder.exe      <- one-file tools
+  tools\nmap\nmap.exe          <- tools that need their data files beside them
+  tools\spiderfoot\sf.py
+  tools\py310\Scripts\python.exe
+  data\                        <- history database, cache, reports
 ```
 
 Design highlights (see `docs/ADAPTERS.md`):

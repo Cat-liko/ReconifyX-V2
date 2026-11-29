@@ -44,6 +44,13 @@ class SubjackAdapter(BaseAdapter):
     binary = "subjack"
     priority = 75
     plans = ("ultra",)
+    #: subjack 没有任何版本旗标:`-version` 会被 Go 的 flag 包直接拒绝
+    #: (`flag provided but not defined: -version`),`-h` 打出来的 usage 里也
+    #: 不含版本号。要求"必须抠出版本号"会把一个装好的 subjack 永远判成不可用,
+    #: 而原因写作 "could not read a version from it" —— 用户会以为装的不是它。
+    #: 所以只校验二进制存在(和 assetfinder 同一处理)。
+    requires_version = False
+    version_argvs = ()
     install_hint = "install: go install github.com/haccer/subjack@latest"
 
     def _build_argv(self, target, options: AdapterOptions, binary: str, workdir: str):

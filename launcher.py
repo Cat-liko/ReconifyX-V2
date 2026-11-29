@@ -93,6 +93,18 @@ def _port_order(configured: int, fallback: Sequence[int]) -> List[int]:
     return ordered
 
 
+def run_preflight(settings) -> None:
+    """进主系统之前,先把外部工具体检一遍并打印出来。
+
+    具体实现放在 `app/services/adapters/preflight.py`,为的是让 `reconifyx serve`
+    与桌面模式走同一段代码 —— 两条启动路径给出两种行为,是这个项目里反复出现的
+    那类坑(见 `is_subcommand` 的注释)。
+    """
+    from app.services.adapters import preflight as adapter_preflight
+
+    adapter_preflight.run_for_startup(settings)
+
+
 def serve(open_browser: bool = True, ports: Sequence[int] = PREFERRED_PORTS) -> int:
     """起服务(阻塞直到 Ctrl+C)。返回进程退出码。
 
@@ -107,6 +119,11 @@ def serve(open_browser: bool = True, ports: Sequence[int] = PREFERRED_PORTS) -> 
     from app.main import app
 
     settings = get_settings()
+
+    # 先体检,再进主系统(1.1.5)。顺序是刻意的:引擎还在预热的时候,用户看到的是
+    # "我的工具都装好了没",而不是先跳出一个地址、两秒后再补一段告警。
+    run_preflight(settings)
+
     host = (settings.HOST or HOST).strip() or HOST
     sock = pick_socket(host, _port_order(settings.PORT, ports))
     port = sock.getsockname()[1]

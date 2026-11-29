@@ -7,8 +7,13 @@
     默认只装"被动路线"的工具 —— 它们不打目标，装完就能用，风险最低。
     主动路线（httpx / naabu / nmap / nuclei …）用 -Active 显式请求。
 
-    Go 工具用 `go install` 装到 $env:USERPROFILE\go\bin，然后把那个目录写进
-    ADAPTER_BIN_DIR 的提示里（不改系统 PATH，避免污染）。
+    Go 工具用 `go install` 装到 `<Target>\tools\bin`（GOBIN 是进程级设置，不改系统
+    PATH，也不写任何环境变量）。这个落点是**约定**的一部分：程序按
+    `<exe 目录>\tools\bin` 自己找工具，所以装完不用配任何东西。
+
+.PARAMETER Target
+    便携包根目录（默认：存在 `D:\Rx` 就用它，否则用仓库根）。工具会装到
+    `<Target>\tools\bin`。
 
 .PARAMETER Active
     同时安装主动路线的工具。
@@ -33,10 +38,21 @@
 param(
     [switch]$Active,
     [string]$Only = "",
+    [string]$Target = "",
     [switch]$DryRun
 )
 
 $ErrorActionPreference = "Continue"
+
+# 装到哪里。1.1.5 起工具目录是**约定**的一部分:程序按
+# `<exe 目录>\tools\bin` 自己找工具(见 config.default_tool_dir),什么都不用配。
+# 所以默认就装到便携包根目录 —— 装到 %USERPROFILE%\go\bin 的话,WEB/CLI 都看不见,
+# 症状是"我明明装了,程序说没装",而这句话没有任何地方会解释。
+if (-not $Target) {
+    $Target = if (Test-Path "D:\Rx") { "D:\Rx" } else { (Resolve-Path (Join-Path $PSScriptRoot "..")).Path }
+}
+$ToolRoot = Join-Path $Target "tools"
+$GoBin = Join-Path $ToolRoot "bin"
 
 # 工具清单：名字 → 安装方式
 #   go     go install <pkg>
@@ -119,10 +135,14 @@ if ($wanted) {
 
 Write-Step "环境检查"
 $hasGo = [bool](Get-Command go -ErrorAction SilentlyContinue)
-$goBin = Join-Path $env:USERPROFILE "go\bin"
+Write-Dim "target    : $Target"
 Write-Dim "go        : $(if ($hasGo) { (go version) } else { '未安装（Go 工具会被跳过）' })"
 Write-Dim "python    : $(if (Get-Command python -ErrorAction SilentlyContinue) { (python --version) } else { '未安装（pip 工具会被跳过）' })"
-Write-Dim "go bin    : $goBin"
+Write-Dim "go bin    : $GoBin"
+
+# go install 的落点由 GOBIN 决定。进程级设置,不改系统环境变量。
+$env:GOBIN = $GoBin
+New-Item -ItemType Directory -Force -Path $GoBin | Out-Null
 
 $goTools = @($list.Keys | Where-Object { $list[$_].kind -eq "go" })
 if ($goTools.Count -gt 0 -and -not $hasGo) {
@@ -137,17 +157,14 @@ foreach ($name in $list.Keys) {
 }
 
 Write-Step "下一步"
-if (Test-Path $goBin) {
-    Write-Dim "把 Go 的 bin 目录告诉 ReconifyX（二选一）："
-    Write-Dim "  1) setx ADAPTER_BIN_DIR `"$goBin`"   然后重开终端"
-    Write-Dim "  2) 在 .env 里写 ADAPTER_BIN_DIR=$goBin"
-} else {
-    Write-Dim "Go 工具会装到 $goBin（装完才会出现）"
-}
+Write-Dim "工具落在 $GoBin —— 如果它就在 exe 旁边,不用配任何东西:"
+Write-Dim "  程序按 <exe 目录>\tools\bin 自己找(零配置,整个目录换台机器也能用)。"
+Write-Dim "  只有装到了别处时,才需要在 .env 里写 ADAPTER_BIN_DIR=$GoBin"
 Write-Dim ""
-Write-Dim "验证："
-Write-Dim "  reconifyx tools"
+Write-Dim "验证(也会顺手预热每个工具):"
+Write-Dim "  reconifyx preflight"
+Write-Dim "  reconifyx preflight --strict   # 缺一个就退出码 1,适合装机验收"
 Write-Dim ""
-Write-Dim "然后跑一次被动扫描（不打目标）："
+Write-Dim "然后跑一次被动扫描(不打目标):"
 Write-Dim "  reconifyx scan example.com"
 Write-Host ""
