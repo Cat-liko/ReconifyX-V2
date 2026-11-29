@@ -12,7 +12,7 @@
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import PassiveSource, SourceResult, cap_for, rate_limited, source
 
 #: 官方固定每页 100 条,不随配置变化;用它判断"这一页是不是满页"。
 _PAGE_SIZE = 100
@@ -62,6 +62,9 @@ class SecurityTrailsSource(PassiveSource):
                     timeout=self.timeout(settings),
                 )
                 # 先判状态码:401 就是 key 错,429 是额度用尽,都要如实上报。
+                # 429 单独走统一收尾,这样上游给的 Retry-After 才会被读下来
+                if resp.status_code == 429:
+                    return rate_limited(r, resp)
                 if resp.status_code >= 400:
                     return r.finalize(False, _http_detail(resp.status_code))
                 try:

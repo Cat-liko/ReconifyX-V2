@@ -13,7 +13,7 @@
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import PassiveSource, SourceResult, cap_for, rate_limited, source
 
 
 def _http_detail(status: int) -> str:
@@ -57,6 +57,9 @@ class ChaosSource(PassiveSource):
                 # 不是我们的错,也不是 key 错:该域不在 Chaos 的公开数据集里。
                 return r.finalize(False, "domain not in chaos dataset (404)")
             # 401 / 403 在 Chaos 上就是 key 无效(或未授权该数据集),如实报出来。
+            # 429 单独走统一收尾,这样上游给的 Retry-After 才会被读下来
+            if resp.status_code == 429:
+                return rate_limited(r, resp)
             if resp.status_code >= 400:
                 return r.finalize(False, _http_detail(resp.status_code))
             try:

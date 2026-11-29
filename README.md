@@ -117,6 +117,46 @@ reconifyx scan example.com --no-sources    # 只跑 1.0 的三个被动源
 - **可按源关闭**：`PASSIVE_EXTRA_SOURCES=none` 全关，或 `PASSIVE_EXTRA_SOURCES=otx,urlscan`
   只留点名的（点名却没配 key 的会以 `skipped` 出现在报告里，不会静默消失）。
 
+## 变化监控不再被源抖动骗（1.1.2）
+
+加源解决漏报，却会放大误报：15 个源里必然有几个时好时坏，而"上次没有、这次有"在纯集合差下
+就是"新增资产"。于是同一个主机今天出现、明天消失、后天又出现 —— 报警响三次，资产一天没变。
+
+1.1.2 给每条子域记**有几个源佐证**，并把差异分成两组：
+
+| 字段 | 含义 | 是否算资产变化 |
+|---|---|---|
+| `new_subdomains` / `removed_subdomains` | 有骨干源（CT）或 ≥2 个源佐证的变化 | 是 |
+| `weak_new_subdomains` / `weak_removed_subdomains` | 只有一个源见过（这次 / 上次） | 否，但仍可见 |
+
+WebUI 把它们放在虚线框的「单源证据（不计入资产变化）」里。判据是「没有任何骨干源见过、
+且只有一个源见过」—— **骨干源的结论是主证据，不判弱**（第一版判据没这么做，实测在一轮
+crt.sh 超时里把 84% 的子域判成弱证据，监控会直接变哑）。四个边界详见
+[`docs/ADAPTERS.md`](docs/ADAPTERS.md) §20。
+
+## 授权清单的时间维度与网段（1.1.2）
+
+```bash
+# 限时授权：到期日当天仍有效，次日起自动失效（写错日期按拒绝处理，不会变成永久有效）
+reconifyx scan test.corp.com --authorize test.corp.com:2026-12-31
+
+# 网段授权：有实验室网段时不必把 scope 改成 any
+reconifyx scan 10.0.0.9 --authorize 10.0.0.0/24
+
+# 本次运行内撤销（连带有效期的同一条一起撤）
+reconifyx scan corp.example.com --revoke legacy.corp.com
+```
+
+写错的条目（`*`、`https://`、`10.0.0.0/99`）不再静默丢弃，而是进报告的
+`active_scope.rejected` 并在 CLI 告警 —— 静默丢弃会造成"我以为授权了，其实一次都没跑"。
+
+## 429 冷却：让日更监控活得过一周（1.1.2）
+
+上游回 429 时通常带 `Retry-After`（"X 秒内别来"）。以前只记一行日志，下次扫描照样敲门；
+现在被限流的源进入冷却期，期间**不发请求**，报告里写 `skipped: cooling down for 8m`，
+`tools` 与 `GET /api/adapters` 里每个源带 `cooldown_seconds`。上限默认 6 小时
+（上游可以给任意大的数，而"这个源被锁一天"只会让人关掉整层冗余）。
+
 
 ## 不只是网页
 
@@ -235,7 +275,9 @@ print(data.total_found, data.total_live, data.risk.risk_score)
 | `ADAPTER_ROUTE` | `both` | `both` / `passive` / `active` / `none` |
 | `ADAPTER_ACTIVE_ENABLED` | `true` | 主动扫描总闸（端口/爬取/接管探测），只表示"运营者愿意" |
 | `ADAPTER_ACTIVE_SCOPE` | `allowlist` | 目标授权策略：`allowlist` / `off` / `any` |
-| `ADAPTER_ACTIVE_ALLOWLIST` | 官方测试靶 + RFC 保留域 | 允许主动扫描的域（按标签后缀匹配） |
+| `ADAPTER_ACTIVE_ALLOWLIST` | 官方测试靶 + RFC 保留域 | 允许主动扫描的域（按标签后缀匹配）；支持 `host:2026-12-31` 限时与 `10.0.0.0/24` 网段 |
+| `PASSIVE_COOLDOWN_ENABLED` / `_SECONDS` / `_MAX_SECONDS` | `true` / `900` / `21600` | 被 429 限流的源进入冷却期，期间不发请求 |
+| `PASSIVE_STATE_PATH` | 空（跟随 `HISTORY_DB_PATH` 同目录） | 冷却状态文件；是缓存不是资产，可随时删 |
 | `ADAPTER_REPLACE_BUILTIN_SUBDOMAINS` | `false` | 用就绪的子域名工具**替换**内置 crt.sh/CertSpotter/FOFA |
 | `ADAPTER_BIN_DIR` | 空 | 额外工具目录，前置到子进程 `PATH` |
 | `ADAPTER_TIMEOUT_SECONDS` / `ADAPTER_MAX_OUTPUT_BYTES` / `ADAPTER_MAX_CONCURRENCY` | `120` / `32 MiB` / `4` | 单个外部工具的成本上限 |

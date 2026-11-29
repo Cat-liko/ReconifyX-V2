@@ -243,6 +243,34 @@ class ActiveScopeSummary(BaseModel):
     authorized: bool = Field(False, description="本次目标是否在授权范围内")
     target: str = Field("", description="被判定(归一化后)的目标域")
     allowlist: List[str] = Field(default_factory=list, description="生效中的授权清单")
+    allowlist_detail: List[str] = Field(
+        default_factory=list,
+        description=(
+            "带有效期的授权清单,如 test.corp.com:2026-12-31。"
+            "allowlist 回答「哪些目标被放行」,这里回答「放到什么时候」——"
+            "存证时后者才是能自证的那一半。"
+        ),
+    )
+    expired: List[str] = Field(
+        default_factory=list,
+        description=(
+            "已过期、因此本次不放行的条目。刻意保留在报告里:"
+            "否则用户看到配置里有这一条却被拒,只会得出「工具坏了」。"
+        ),
+    )
+    rejected: List[str] = Field(
+        default_factory=list,
+        description=(
+            "写错而被丢弃的条目(*、https://、10.0.0.0/99 等)。"
+            "静默丢弃会造成「我以为授权了,其实一次都没跑」这种沉默失败。"
+        ),
+    )
+    networks: List[str] = Field(
+        default_factory=list, description="按网段授权的条目(如 10.0.0.0/24)"
+    )
+    checked_on: str = Field(
+        "", description="有效期是按哪一天判定的(本机时钟)。存证时时钟也是证据。"
+    )
     note: str = Field("", description="人读说明;需要提醒时非空(英文)")
 
 
@@ -287,6 +315,16 @@ class ScanData(BaseModel):
 
     total_found: int = Field(..., description="去重后子域名(FQDN)总数")
     subdomains: List[str] = Field(default_factory=list, description="字母升序、严格去重的 FQDN 列表")
+    single_source_subdomains: List[str] = Field(
+        default_factory=list,
+        description=(
+            "只有一个被动源看到、没有第二个源佐证的子域。"
+            "这类子域在变化监控里是弱证据:换个源、或者那个源抖一下,它就会"
+            "“出现”又“消失”,而资产本身没变。"
+            "仅在本次有 ≥2 个源成功返回时才计算 —— 只问了一个人的时候,"
+            "“只有一个源看到”没有信息量。"
+        ),
+    )
     total_assets: int = Field(..., description="测绘到的真实暴露资产数量")
     assets: List[AssetRecord] = Field(default_factory=list, description="IP+端口+指纹的富资产清单")
     dns: Optional[DnsIntel] = Field(None, description="主域 DNS 情报(A/NS/MX/TXT/CAA/SOA)")
@@ -558,8 +596,24 @@ class ScanDiff(BaseModel):
     baseline: bool = Field(True, description="True=无历史基线,new_* 字段不可视为新增")
     compared_to_job_id: Optional[str] = None
     compared_at: Optional[str] = None
-    new_subdomains: List[str] = Field(default_factory=list, description="本次新增的子域名")
-    removed_subdomains: List[str] = Field(default_factory=list, description="本次消失的子域名")
+    new_subdomains: List[str] = Field(
+        default_factory=list, description="本次新增的子域名(已被至少两个源佐证)"
+    )
+    removed_subdomains: List[str] = Field(
+        default_factory=list, description="本次消失的子域名(上次曾被至少两个源佐证)"
+    )
+    weak_new_subdomains: List[str] = Field(
+        default_factory=list,
+        description=(
+            "本次新增、但只有一个源看到的子域。"
+            "它不是“资产变化”,是“某个源今天多报了一条”;"
+            "与 weak_removed_subdomains 成对出现时,基本可以判定是源侧抖动。"
+        ),
+    )
+    weak_removed_subdomains: List[str] = Field(
+        default_factory=list,
+        description="本次消失、但上次也只有一个源看到的子域(弱证据消失,不值得报警)",
+    )
     new_live_urls: List[str] = Field(default_factory=list, description="本次新上线的 URL")
     removed_live_urls: List[str] = Field(default_factory=list, description="本次不再存活的 URL")
     new_takeover_domains: List[str] = Field(

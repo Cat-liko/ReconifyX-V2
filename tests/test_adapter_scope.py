@@ -11,6 +11,8 @@
 它一个包都不打目标,拦它只会让用户困惑。
 """
 
+from datetime import date
+
 import pytest
 from adapter_helpers import install_fake_tool, make_settings
 
@@ -287,3 +289,114 @@ def test_scope_summary_has_no_target_when_not_scanned():
     payload = scope.summary(Settings())
     assert "target" not in payload
     assert payload["defaults"] == list(scope.DEFAULT_TEST_TARGETS)
+
+
+# ===========================================================================
+# 5) 限时授权:临时加的授权不该永远有效
+# ===========================================================================
+
+
+def _settings_with(raw: str):
+    settings = Settings()
+    settings.ADAPTER_ACTIVE_ALLOWLIST = raw
+    return settings
+
+
+class TestExpiry:
+    def test_expiry_suffix_is_stripped_from_the_target(self):
+        assert scope.parse_allowlist("test.corp.com:2026-12-31") == ["test.corp.com"]
+
+    def test_valid_through_the_expiry_day(self):
+        settings = _settings_with("test.corp.com:2026-12-31")
+        assert scope.is_authorized("test.corp.com", settings, today=date(2026, 12, 31)) is True
+
+    def test_gone_the_day_after(self):
+        settings = _settings_with("test.corp.com:2026-12-31")
+        assert scope.is_authorized("test.corp.com", settings, today=date(2027, 1, 1)) is False
+
+    def test_no_suffix_means_no_expiry(self):
+        settings = _settings_with("test.corp.com")
+        assert scope.is_authorized("test.corp.com", settings, today=date(2099, 1, 1)) is True
+
+    def test_port_is_still_a_port_not_an_expiry(self):
+        """`host:8443` 里的 8443 不能被读成"到期年份 8443"而变成永久有效。"""
+        assert scope.parse_allowlist("test.corp.com:8443") == ["test.corp.com"]
+        settings = _settings_with("test.corp.com:8443")
+        assert scope.is_authorized("test.corp.com", settings, today=date(2026, 1, 1)) is True
+
+    def test_impossible_date_is_rejected_not_treated_as_permanent(self):
+        """写错日期时最危险的行为是"干脆当没有有效期" —— 必须是拒绝。"""
+        settings = _settings_with("test.corp.com:2026-13-45")
+        assert scope.is_authorized("test.corp.com", settings, today=date(2026, 1, 1)) is False
+        assert "test.corp.com:2026-13-45" in scope.summary(settings)["rejected"]
+
+    def test_expired_entry_is_reported_not_silently_dropped(self):
+        settings = _settings_with("test.corp.com:2026-12-31")
+        payload = scope.summary(settings, "test.corp.com", today=date(2027, 2, 1))
+        assert payload["allowlist"] == []  # 已过期 = 不生效
+        assert payload["expired"] == ["test.corp.com:2026-12-31"]
+
+    def test_reason_explains_that_it_expired(self):
+        """用户看到"清单里明明有这一条"却仍被拒时,必须能一眼看出是过期。"""
+        settings = _settings_with("test.corp.com:2026-12-31")
+        reason = scope.active_scope_reason(settings, "test.corp.com", today=date(2027, 2, 1))
+        assert "expired" in reason
+        assert "2026-12-31" in reason
+
+    def test_report_carries_expiry_detail(self):
+        from app.services.adapters import pipeline
+
+        settings = _settings_with("scanme.sh:2099-06-30")
+        report = pipeline._report(settings, "scanme.sh")
+        assert "scanme.sh:2099-06-30" in report.active_scope.allowlist_detail
+        assert report.active_scope.checked_on  # 判定依据的是哪一天
+
+
+# ===========================================================================
+# 6) 网段授权:不让"太麻烦"把用户逼到 scope=any
+# ===========================================================================
+
+
+class TestCidr:
+    def test_address_inside_the_network_is_allowed(self):
+        settings = _settings_with("10.0.0.0/24")
+        assert scope.is_authorized("10.0.0.5", settings) is True
+
+    def test_address_outside_is_refused(self):
+        settings = _settings_with("10.0.0.0/24")
+        assert scope.is_authorized("10.0.1.5", settings) is False
+
+    def test_network_entry_never_authorizes_a_domain(self):
+        settings = _settings_with("10.0.0.0/24")
+        assert scope.is_authorized("example.com", settings) is False
+
+    def test_host_bits_are_normalized(self):
+        assert scope.parse_allowlist("10.0.0.5/24") == ["10.0.0.0/24"]
+
+    def test_ipv6_network(self):
+        settings = _settings_with("2001:db8::/32")
+        assert scope.is_authorized("2001:db8::1", settings) is True
+        assert scope.is_authorized("2001:dead::1", settings) is False
+
+    def test_invalid_prefix_is_rejected_and_visible(self):
+        settings = _settings_with("10.0.0.0/99")
+        assert scope.is_authorized("10.0.0.5", settings) is False
+        assert "10.0.0.0/99" in scope.summary(settings)["rejected"]
+
+    def test_networks_are_listed_separately(self):
+        settings = _settings_with("10.0.0.0/24,test.corp.com")
+        payload = scope.summary(settings)
+        assert payload["networks"] == ["10.0.0.0/24"]
+        assert "test.corp.com" in payload["allowlist"]
+
+
+class TestRejectedVisibility:
+    """写错的条目必须看得见:静默丢弃 = "我以为授权了,其实一次都没跑"。"""
+
+    def test_garbage_is_reported(self):
+        settings = _settings_with("*,https://")
+        assert scope.parse_allowlist(settings.ADAPTER_ACTIVE_ALLOWLIST) == []
+        assert set(scope.summary(settings)["rejected"]) == {"*", "https://"}
+
+    def test_clean_list_has_no_rejected_entries(self):
+        assert scope.summary(_settings_with("test.corp.com"))["rejected"] == []

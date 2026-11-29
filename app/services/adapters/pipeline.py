@@ -102,6 +102,11 @@ def _active_scope(domain: str, settings: Any) -> ActiveScopeSummary:
         authorized=bool(payload.get("authorized", False)),
         target=str(payload.get("target") or ""),
         allowlist=list(payload.get("allowlist") or []),
+        allowlist_detail=list(payload.get("allowlist_detail") or []),
+        expired=list(payload.get("expired") or []),
+        rejected=list(payload.get("rejected") or []),
+        networks=list(payload.get("networks") or []),
+        checked_on=scope.today_iso(),
         note=scope.note(settings, domain),
     )
 

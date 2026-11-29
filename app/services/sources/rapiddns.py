@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import PassiveSource, SourceResult, cap_for, rate_limited, source
 
 _ROW_RE = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S | re.I)
 _CELL_RE = re.compile(r"<td[^>]*>(.*?)</td>", re.S | re.I)
@@ -63,7 +63,7 @@ class RapiddnsSource(PassiveSource):
                 follow_redirects=True,
             )
             if resp.status_code == 429:
-                return r.finalize(False, "rate-limited (429)")
+                return rate_limited(r, resp)
             if resp.status_code in (401, 403):
                 return r.finalize(False, f"access denied ({resp.status_code})")
             resp.raise_for_status()

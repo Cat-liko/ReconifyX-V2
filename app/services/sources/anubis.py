@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import PassiveSource, SourceResult, cap_for, rate_limited, source
 
 
 @source
@@ -44,7 +44,7 @@ class AnubisSource(PassiveSource):
                 follow_redirects=True,
             )
             if resp.status_code == 429:
-                return r.finalize(False, "rate-limited (429)")
+                return rate_limited(r, resp)
             if resp.status_code in (401, 403):
                 # 实测就是 Cloudflare 的 "Attention Required!" 页面,一句话即可
                 return r.finalize(False, f"blocked by cloudflare ({resp.status_code})")

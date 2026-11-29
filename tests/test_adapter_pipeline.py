@@ -127,7 +127,7 @@ class TestDisabledIsIdentity:
         """端到端:关掉适配层后,响应里的 enrichment 必须是 null。"""
 
         async def fake_discover(domain, settings, **kwargs):
-            return [domain, f"www.{domain}"], [], False, []
+            return [domain, f"www.{domain}"], [], False, [], []
 
         monkeypatch.setattr("app.services.basic.discover", fake_discover)
         monkeypatch.setattr(main.settings, "ADAPTERS_ENABLED", False)
@@ -460,7 +460,7 @@ class TestBuiltinReplacement:
         settings = make_settings(ADAPTER_REPLACE_BUILTIN_SUBDOMAINS=True)
         from app.services import basic
 
-        subdomains, assets, degraded, sources = await basic.discover(
+        subdomains, assets, degraded, sources, *_ = await basic.discover(
             "example.com", settings, skip_backbone_sources=True
         )
         assert subdomains == [] and assets == []
@@ -533,7 +533,7 @@ class TestEndToEnd:
         monkeypatch.setattr(main, "settings", settings)
 
         async def fake_discover(domain, settings_arg, **kwargs):
-            return [domain, f"www.{domain}"], [], False, []
+            return [domain, f"www.{domain}"], [], False, [], []
 
         _patch_select(
             monkeypatch,

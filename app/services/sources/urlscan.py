@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import PassiveSource, SourceResult, cap_for, rate_limited, source
 
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
@@ -60,7 +60,7 @@ class UrlscanSource(PassiveSource):
                 follow_redirects=True,
             )
             if resp.status_code == 429:
-                return r.finalize(False, "rate-limited (429)")
+                return rate_limited(r, resp)
             if resp.status_code in (401, 403):
                 # 带了 key 还 403 = key 无效/过期,比"没权限"更能让人去查配置
                 detail = "invalid api key" if api_key else f"access denied ({resp.status_code})"

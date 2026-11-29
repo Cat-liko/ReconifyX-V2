@@ -13,7 +13,7 @@
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import PassiveSource, SourceResult, cap_for, rate_limited, source
 
 #: 免费 key 下多翻一页往往换来一次 429,2 页足够覆盖绝大多数域。
 _DEFAULT_MAX_PAGES = 2
@@ -64,6 +64,9 @@ class VirusTotalSource(PassiveSource):
                     timeout=self.timeout(settings),
                 )
                 # 先判状态码:401 是 key 错,429 是限额 —— 两者语义完全不同,不能混报。
+                # 429 单独走统一收尾,这样上游给的 Retry-After 才会被读下来
+                if resp.status_code == 429:
+                    return rate_limited(r, resp)
                 if resp.status_code >= 400:
                     return r.finalize(False, _http_detail(resp.status_code))
                 try:

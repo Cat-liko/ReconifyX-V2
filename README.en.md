@@ -103,6 +103,40 @@ Design highlights (see `docs/ADAPTERS.md`):
   upstream outage is never misread as "900 assets disappeared";
 - **a testable invariant** - with `ADAPTERS_ENABLED=false` the output is byte-identical to 1.0.
 
+## Change monitoring that survives source flapping (1.1.2)
+
+More sources fix false negatives and create false positives: with 15 sources some are
+intermittently flaky, and under a plain set diff "missing last time, present now" reads as a
+new asset. The same host then appears, disappears and reappears - three alerts, zero change.
+
+1.1.2 records **how many sources corroborate each subdomain** and splits the diff:
+
+| Field | Meaning | Counts as an asset change |
+|---|---|---|
+| `new_subdomains` / `removed_subdomains` | corroborated by >= 2 sources | yes |
+| `weak_new_subdomains` / `weak_removed_subdomains` | only one source ever saw it | no, but still visible |
+
+Three deliberate boundaries: a failed/timed-out source does not count as "did not see it";
+nothing is marked when fewer than two sources succeeded (that is "we only asked one source",
+not "weak evidence"); and hosts of unknown provenance (added by adapters or the FOFA fallback)
+are never marked weak. See `docs/ADAPTERS.md` §20.
+
+The authorization allowlist also gained a time dimension and CIDR support (1.1.2):
+
+```bash
+reconifyx scan test.corp.com --authorize test.corp.com:2026-12-31   # expires; bad dates are rejected
+reconifyx scan 10.0.0.9 --authorize 10.0.0.0/24                     # network (never matches a domain)
+reconifyx scan corp.example.com --revoke legacy.corp.com            # revoke for this run
+```
+
+Unparseable entries (`*`, `https://`, `10.0.0.0/99`) are no longer dropped silently - they show
+up in `active_scope.rejected`, because a security control that silently does nothing is worse
+than one that errors.
+
+A `429` from a source now honours `Retry-After` and puts that source into a persisted cooldown
+(`PASSIVE_COOLDOWN_*`), so a daily monitor stops knocking on a door that already said "come back
+later": the source is skipped and the report says `skipped: cooling down for 8m`.
+
 ## Not just a web page
 
 ```bash

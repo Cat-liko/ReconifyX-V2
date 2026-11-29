@@ -33,9 +33,30 @@
 匹配规则是"按标签的后缀匹配",由 `merge.is_within` 实现:
 写 `example.com` 覆盖 `a.example.com`,但**绝不**覆盖 `badexample.com`。
 少写那个点就是把别人的域名当成自己的资产 —— 这类 bug 在安全工具里不可接受。
+
+两种刻意支持的写法(都是为了让人**不必**去写 `scope=any`)
+------------------------------------------------------
+1. **有效期** `host:YYYY-MM-DD`
+   为一次演练/一次测试加的授权,不该永远有效。授权清单是这个工具里法务属性最强的
+   配置,"临时加一条然后忘了"是它最可能的失败方式 —— 到期日把"记得删"变成机器的事。
+   日期当天仍然有效(含当天),次日起失效。
+
+2. **网段** `10.0.0.0/24`
+   有实验室网段的人如果只能一条条列 IP,他最终一定会把策略改成 `any`。
+   **一个严格到没法用的控制等于没有控制**,而且它是被"太麻烦"逼开的 ——
+   这种放开在事后评审里根本看不出来。所以宁可支持网段。
+
+被丢弃的条目会进 ``summary()["rejected"]``
+----------------------------------------
+写错的条目(如 `*`、`https://`、`10.0.0.0/99`)以前是静默丢掉的。静默丢掉的后果是
+"我以为我授权了,结果一次都没跑" —— 这种"安全控制看起来生效了、其实没有"的沉默失败,
+比明确报错危险得多。现在它们会出现在 API 与 CLI 的授权状态里。
 """
 
+import ipaddress
 import re
+from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 from app.services.adapters import merge
@@ -61,6 +82,40 @@ DEFAULT_TEST_TARGETS = (
 
 _ENTRY_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
 
+#: 条目末尾的 ``:YYYY-MM-DD``(有效期)。刻意要求完整日期:
+#: ``example.com:8443`` 里的 8443 是端口,不能被误读成"到期年份 8443"。
+_EXPIRY_RE = re.compile(r"^(?P<host>.+):(?P<date>\d{4}-\d{2}-\d{2})$")
+
+
+def _today() -> date:
+    return datetime.now().date()
+
+
+@dataclass(frozen=True)
+class AllowEntry:
+    """清单里的一条授权。
+
+    ``network`` 非空表示这是网段条目(``10.0.0.0/24``),此时 ``target`` 只按 IP 归属判定;
+    否则按域名后缀判定。``expires`` 为空表示长期有效。
+    """
+
+    target: str
+    expires: Optional[date] = None
+    network: Optional[Any] = None
+
+    @property
+    def is_network(self) -> bool:
+        return self.network is not None
+
+    def active_on(self, today: date) -> bool:
+        # 含到期当天:写 2026-12-31 表示"这一天还能用",不是"这一天已经不能用了"。
+        return self.expires is None or today <= self.expires
+
+    def describe(self) -> str:
+        if self.expires is None:
+            return self.target
+        return f"{self.target}:{self.expires.isoformat()}"
+
 
 def normalize_target(value: str) -> str:
     """把用户/CLI/URL 里拿到的主机名归一成小写裸主机名。
@@ -82,31 +137,115 @@ def normalize_target(value: str) -> str:
     return text.strip().rstrip(".").lstrip("*.")
 
 
-def parse_allowlist(raw: Any) -> List[str]:
-    """解析逗号/空白分隔的授权清单,去掉不合法的条目。
+def _as_ip(value: str):
+    """能解析成 IP 就返回 ip_address,否则 None。
+
+    用标准库而不是 `merge.is_ip`:后者服务的是"输出里这一串像不像 IP"的粗判,
+    而这里是安全判定,可解析性必须是唯一标准(IPv6 尤甚)。
+    """
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _as_network(value: str):
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+
+
+def _split_expiry(item: str) -> tuple:
+    """把 ``host:YYYY-MM-DD`` 拆成 (host, date, 是否写坏了日期)。
+
+    第三种返回值为 True 时表示"看起来像有效期,但日期不存在"。这种情况必须走拒绝,
+    绝不能退回"当端口处理 = 永久有效" —— 一个写错的到期日变成"永不到期",
+    正好是这个功能最坏的一种失效方式。
+    """
+    match = _EXPIRY_RE.match(item.strip())
+    if not match:
+        return item, None, False
+    try:
+        return match.group("host"), date.fromisoformat(match.group("date")), False
+    except ValueError:
+        return match.group("host"), None, True
+
+
+def _parse(raw: Any) -> tuple:
+    """解析清单,返回 (有效条目, 被丢弃的原文)。
 
     宁可丢掉一条看不懂的条目,也不要让它变成"意外放行了整个互联网":
-    曾被写进配置的 `*` / `.` / `https://` 都会被这里剔掉。
+    曾被写进配置的 `*` / `.` / `https://` 都会被这里剔掉。但**剔掉不等于装作没发生**:
+    原文会进第二个返回值,由 ``summary()`` 暴露给人和 API。
     """
     if raw is None:
-        return []
+        return [], []
     if isinstance(raw, (list, tuple, set)):
         items = [str(item) for item in raw]
     else:
         items = re.split(r"[,;\s]+", str(raw))
-    out: List[str] = []
+
+    entries: List[AllowEntry] = []
+    rejected: List[str] = []
     seen = set()
-    for item in items:
-        host = normalize_target(item)
-        if not host or host in seen:
+    for original in items:
+        text = (original or "").strip()
+        if not text:
             continue
-        # 允许裸 IP;域名必须有至少一个点,且只含 host 合法字符
-        if not merge.is_ip(host):
+        host_part, expires, bad_date = _split_expiry(text)
+        if bad_date:
+            rejected.append(text)
+            continue
+
+        # 网段必须在 normalize_target 之前判:`normalize_target` 会把 "/" 之后当路径切掉
+        # (它要容忍 `https://host/path`),拿切完的字符串去解析网段永远解析不出来,
+        # 于是 `10.0.0.0/24` 会被静默丢掉 —— 用户以为授权了整个网段,其实一条都没生效。
+        candidate = host_part.strip().lower().rstrip(".")
+        network = _as_network(candidate) if "/" in candidate else None
+        if network is None and "/" in candidate and _as_ip(candidate.split("/", 1)[0]) is not None:
+            # 形如 IP 又带 "/",但解析不出网段(如 10.0.0.0/99):必须拒绝。
+            # 否则 normalize_target 会把它当 URL 路径切掉,变成"只授权 10.0.0.0 一台" ——
+            # 用户以为授权了整段,实际只授权了一个地址,而且没有任何提示。
+            # 只对"斜杠前是 IP"的情况生效,这样 `https://a.example.com/x` 这种
+            # 粘 URL 的老习惯仍然被正确理解。
+            rejected.append(text)
+            continue
+        if network is not None:
+            # 显示成规范化写法(10.0.0.5/24 → 10.0.0.0/24)
+            key = str(network)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append(AllowEntry(target=key, expires=expires, network=network))
+            continue
+
+        host = normalize_target(host_part)
+        if not host or host in seen:
+            if not host:
+                rejected.append(text)
+            continue
+        if _as_ip(host) is None:
             if "." not in host or not _ENTRY_RE.match(host):
+                rejected.append(text)
                 continue
         seen.add(host)
-        out.append(host)
-    return out
+        entries.append(AllowEntry(target=host, expires=expires))
+    return entries, rejected
+
+
+def parse_allowlist(raw: Any) -> List[str]:
+    """逗号/空白分隔的授权清单 → 归一后的目标列表(含网段,不含有效期后缀)。
+
+    保留这个函数是因为"把这些字符串列出来"在文档、报错、CLI 里到处都要用;
+    真正的授权判定走 ``_parse()``,那里才带着有效期与网段类型。
+    """
+    return [entry.target for entry in _parse(raw)[0]]
+
+
+def describe_allowlist(entries: Optional[List[AllowEntry]] = None) -> List[str]:
+    """带有效期的可读形式,给 CLI / API 展示用。"""
+    return [entry.describe() for entry in (entries or [])]
 
 
 def scope_mode(settings: Any) -> str:
@@ -120,7 +259,24 @@ def scope_mode(settings: Any) -> str:
 
 
 def allowlist(settings: Any) -> List[str]:
-    return parse_allowlist(getattr(settings, "ADAPTER_ACTIVE_ALLOWLIST", ""))
+    """当前**生效**的授权目标(过期条目不在此列)。"""
+    today = _today()
+    return [entry.target for entry in _parse(getattr(settings, "ADAPTER_ACTIVE_ALLOWLIST", ""))[0]
+            if entry.active_on(today)]
+
+
+def entries(settings: Any) -> List[AllowEntry]:
+    """全部条目,含已过期的(调用方自己决定怎么展示)。"""
+    return _parse(getattr(settings, "ADAPTER_ACTIVE_ALLOWLIST", ""))[0]
+
+
+def expired_entries(settings: Any, today: Optional[date] = None) -> List[AllowEntry]:
+    when = today or _today()
+    return [entry for entry in entries(settings) if not entry.active_on(when)]
+
+
+def rejected_entries(settings: Any) -> List[str]:
+    return _parse(getattr(settings, "ADAPTER_ACTIVE_ALLOWLIST", ""))[1]
 
 
 def is_reserved(host: str) -> bool:
@@ -128,7 +284,7 @@ def is_reserved(host: str) -> bool:
     return any(host == tld.lstrip(".") or host.endswith(tld) for tld in RESERVED_TLDS)
 
 
-def is_authorized(target: str, settings: Any) -> bool:
+def is_authorized(target: str, settings: Any, today: Optional[date] = None) -> bool:
     """这个目标是否允许主动扫描。"""
     mode = scope_mode(settings)
     if mode == SCOPE_ANY:
@@ -139,16 +295,31 @@ def is_authorized(target: str, settings: Any) -> bool:
     host = normalize_target(target)
     if not host:
         return False
-    # 裸 IP 只能靠清单里的同一条 IP 放行 —— 后缀匹配对 IP 毫无意义,
-    # 而 `10.0.0.5` endswith `0.0.5` 这种"巧合匹配"是最危险的一类假阳性。
-    if merge.is_ip(host):
-        return host in set(allowlist(settings))
+    when = today or _today()
+    live = [entry for entry in entries(settings) if entry.active_on(when)]
+
+    ip = _as_ip(host)
+    if ip is not None:
+        # 裸 IP 只能靠同一条 IP 或包含它的网段放行 —— 后缀匹配对 IP 毫无意义,
+        # 而 `10.0.0.5` endswith `0.0.5` 这种"巧合匹配"是最危险的一类假阳性。
+        for entry in live:
+            if entry.is_network:
+                if ip.version == entry.network.version and ip in entry.network:
+                    return True
+            elif entry.target == host:
+                return True
+        return False
+
     if is_reserved(host):
         return True
-    return any(isinstance(entry, str) and merge.is_within(host, entry) for entry in allowlist(settings))
+    return any(
+        not entry.is_network and merge.is_within(host, entry.target) for entry in live
+    )
 
 
-def active_scope_reason(settings: Any, target: str) -> Optional[str]:
+def active_scope_reason(
+    settings: Any, target: str, today: Optional[date] = None
+) -> Optional[str]:
     """主动扫描被拒绝时的理由;允许则返回 None。
 
     这条字符串会原样出现在 `enrichment.sources[].reason` 里,所以要求:
@@ -157,28 +328,53 @@ def active_scope_reason(settings: Any, target: str) -> Optional[str]:
     mode = scope_mode(settings)
     if mode == SCOPE_OFF:
         return "active scanning disabled by policy (ADAPTER_ACTIVE_SCOPE=off)"
-    if is_authorized(target, settings):
+    if is_authorized(target, settings, today=today):
         return None
-    allowed = allowlist(settings)
-    hint = (
-        f"add it to ADAPTER_ACTIVE_ALLOWLIST (currently: {', '.join(allowed[:6])}"
-        f"{'…' if len(allowed) > 6 else ''})"
-        if allowed
-        else "ADAPTER_ACTIVE_ALLOWLIST is empty"
-    )
+
+    when = today or _today()
+    live = [entry for entry in entries(settings) if entry.active_on(when)]
+    parts: List[str] = []
+    if live:
+        shown = ", ".join(entry.describe() for entry in live[:6])
+        parts.append(f"currently: {shown}{'…' if len(live) > 6 else ''}")
+    else:
+        parts.append("ADAPTER_ACTIVE_ALLOWLIST is empty")
+
+    # 过期与被丢弃的条目必须点名:否则用户看到"清单里明明有这一条"却仍被拒,
+    # 只会得出"工具坏了"这个结论,然后去把 scope 改成 any。
+    expired = [entry.describe() for entry in expired_entries(settings, when)]
+    if expired:
+        parts.append(f"expired: {', '.join(expired[:4])}{'…' if len(expired) > 4 else ''}")
+    rejected = rejected_entries(settings)
+    if rejected:
+        parts.append(
+            f"ignored (unparseable): {', '.join(rejected[:4])}{'…' if len(rejected) > 4 else ''}"
+        )
+
     return (
-        f"target {normalize_target(target)} is not in the active-scan scope; {hint}. "
+        f"target {normalize_target(target)} is not in the active-scan scope; "
+        f"add it to ADAPTER_ACTIVE_ALLOWLIST ({'; '.join(parts)}). "
         "passive results are unaffected"
     )
 
 
-def summary(settings: Any, target: str = "") -> Dict[str, Any]:
+def summary(settings: Any, target: str = "", today: Optional[date] = None) -> Dict[str, Any]:
     """给 API / CLI / 报告用的授权状态快照。"""
+    when = today or _today()
     mode = scope_mode(settings)
-    allowed = allowlist(settings)
+    all_entries = entries(settings)
+    live = [entry for entry in all_entries if entry.active_on(when)]
+    expired = [entry for entry in all_entries if not entry.active_on(when)]
+
     payload: Dict[str, Any] = {
         "mode": mode,
-        "allowlist": allowed,
+        "allowlist": [entry.target for entry in live],
+        # 带有效期的人类可读形式:CLI/UI 都应该显示"这条什么时候到期",
+        # 因为"我授权过"和"我现在还有效"是两个不同的问题。
+        "allowlist_detail": [entry.describe() for entry in live],
+        "expired": [entry.describe() for entry in expired],
+        "rejected": rejected_entries(settings),
+        "networks": [entry.target for entry in live if entry.is_network],
         "defaults": list(DEFAULT_TEST_TARGETS),
         "reserved_tlds": list(RESERVED_TLDS),
         "active_enabled": bool(getattr(settings, "ADAPTER_ACTIVE_ENABLED", False)),
@@ -186,12 +382,12 @@ def summary(settings: Any, target: str = "") -> Dict[str, Any]:
     if target:
         host = normalize_target(target)
         payload["target"] = host
-        payload["authorized"] = is_authorized(host, settings)
-        payload["reason"] = active_scope_reason(settings, host)
+        payload["authorized"] = is_authorized(host, settings, today=when)
+        payload["reason"] = active_scope_reason(settings, host, today=when)
     return payload
 
 
-def note(settings: Any, target: str) -> str:
+def note(settings: Any, target: str, today: Optional[date] = None) -> str:
     """一句话人读说明,写进 `enrichment.note`(只在需要提醒时非空)。"""
     mode = scope_mode(settings)
     if mode == SCOPE_ANY:
@@ -201,9 +397,14 @@ def note(settings: Any, target: str) -> str:
         )
     if mode == SCOPE_OFF:
         return "active scanning disabled by policy (ADAPTER_ACTIVE_SCOPE=off)"
-    if is_authorized(target, settings):
+    if is_authorized(target, settings, today=today):
         return ""
     return (
         f"active scan skipped for {normalize_target(target)}: not in the authorized "
         "scope (see ADAPTER_ACTIVE_ALLOWLIST). Passive coverage is unaffected"
     )
+
+
+def today_iso() -> str:
+    """给 API 用的"今天是哪天" —— 过期判定依赖本机时钟,调用方有权知道它算的是哪天。"""
+    return _today().isoformat()

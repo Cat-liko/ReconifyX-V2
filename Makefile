@@ -7,7 +7,7 @@ PORT ?= 8000
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-dev test lint format tools fixtures fake-tools run build-exe docker-build docker-run clean
+.PHONY: help install install-dev test lint format tools fixtures fake-tools run build-exe build-exe-locked smoke docker-build docker-run clean
 
 help: ## 显示本帮助
 	@echo "用法：make <target>"
@@ -44,9 +44,17 @@ format: ## 自动修复（只做导入排序与未用导入清理；规则集见
 run: ## 本地启动 Web 服务（默认 127.0.0.1:$(PORT)）
 	$(PYTHON) -X utf8 -m uvicorn app.main:app --host 127.0.0.1 --port $(PORT)
 
-build-exe: ## 用 PyInstaller 打包 Windows 单文件 exe
+build-exe: ## 用 PyInstaller 打包 Windows 单文件 exe（装最新 PyInstaller，快速迭代用）
 	$(PYTHON) -m pip install pyinstaller
 	$(PYTHON) -m PyInstaller --noconfirm --clean ReconifyX.spec
+
+# 交付/回归用这一条:按 requirements.lock 装确定的版本,并写 dist\BUILD-INFO.txt。
+# 和 build-exe 的区别只在“依赖是否锁定、是否留元数据”—— 打包配置仍是同一个 spec。
+build-exe-locked: ## 可复现打包:按 requirements.lock 装依赖 + 写 dist\BUILD-INFO.txt
+	pwsh -NoProfile -File scripts/build_exe.ps1 -Python $(PYTHON)
+
+smoke: ## 对已打好的 exe 跑冒烟(打包完整性守门人;需要 pwsh)
+	pwsh -NoProfile -File scripts/smoke_exe.ps1 -ExePath dist/ReconifyX.exe
 
 docker-build: ## 构建 Docker 镜像
 	docker build -t reconifyx:local .

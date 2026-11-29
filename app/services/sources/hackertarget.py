@@ -12,12 +12,17 @@ from typing import Any
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import PassiveSource, SourceResult, cap_for, rate_limited, source
 
 #: 上游的错误说明里出现的词。只有命中这些词才判失败 —— 空行/未知行不算故障。
 _ERROR_HINTS = ("error", "invalid", "denied", "quota", "exceed", "limit", "membership")
 #: 其中属于"额度用完"的词。额度耗尽和参数错误要分开报,一句话就能让用户知道该等还是该改。
 _QUOTA_HINTS = ("quota", "exceed", "limit", "membership")
+
+#: 额度耗尽时建议的冷却秒数。免费额度按天计,所以理想值是"到明天";
+#: 但冷却有上限(PASSIVE_COOLDOWN_MAX_SECONDS,默认 6 小时),这里给 6 小时,
+#: 含义是"别在同一个工作时段里反复空跑",而不是精确的额度重置时间。
+_QUOTA_COOLDOWN_SECONDS = 6 * 3600
 
 _HOSTISH_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$")
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
@@ -44,7 +49,7 @@ class HackertargetSource(PassiveSource):
                 follow_redirects=True,
             )
             if resp.status_code == 429:
-                return r.finalize(False, "rate-limited (429)")
+                return rate_limited(r, resp)
             if resp.status_code in (401, 403):
                 return r.finalize(False, f"access denied ({resp.status_code})")
             resp.raise_for_status()
@@ -75,6 +80,10 @@ class HackertargetSource(PassiveSource):
                 lowered = line.lower()
                 if any(hint in lowered for hint in _ERROR_HINTS):
                     if any(hint in lowered for hint in _QUOTA_HINTS):
+                        # 免费额度按**天**计:一旦耗尽,当天再问一百次也是这个答案。
+                        # 所以不要只报一句"quota exceeded"就完 —— 把冷却时长一并给出
+                        # (实测就是这么发现的:同一天里它连续 3 轮扫描全是这一句)。
+                        r.retry_after = _QUOTA_COOLDOWN_SECONDS
                         return r.finalize(False, "quota exceeded")
                     return r.finalize(False, "api error")
             # 一行数据都没解析出来,却还有读不懂的行:正文大概是被换成说明页了

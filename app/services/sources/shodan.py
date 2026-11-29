@@ -18,7 +18,7 @@
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import PassiveSource, SourceResult, cap_for, rate_limited, source
 
 #: 域名 DNS 接口按页计费,每翻一页都是一次查询额度;超过 2 页性价比极低。
 #: Settings 里没有 SHODAN_MAX_PAGES,这里用 getattr 读可选项,而不是新增配置字段。
@@ -70,6 +70,9 @@ class ShodanSource(PassiveSource):
                 )
                 # 先判状态码再读 body:401 的 body 是 {"error": "Invalid API key"},
                 # 而 raise_for_status 的异常文本会带上含 key 的完整 URL。
+                # 429 单独走统一收尾,这样上游给的 Retry-After 才会被读下来
+                if resp.status_code == 429:
+                    return rate_limited(r, resp)
                 if resp.status_code >= 400:
                     return r.finalize(False, _http_detail(resp.status_code))
                 try:

@@ -3,6 +3,103 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.2] - 2026-11-29
+
+**让"变化"重新可信**：1.1.1 把被动源从 3 个扩到 15 个解决漏报，却顺手放大了误报 ——
+源侧抖动会被变化对比当成"资产新增/消失"。这一版给每条子域记"有几个源佐证"，
+并把差异分流成"有佐证的变化"与"单源证据"。同时补上授权清单的时间维度、网段支持，
+以及让日更监控活得过一周的 429 冷却。
+
+设计文档：[`docs/ADAPTERS.md`](docs/ADAPTERS.md) §20（证据强度）/ §21（429 冷却），
+[`docs/DESIGN.md`](docs/DESIGN.md) §14。
+
+### Added
+
+- **子域证据强度**：`basic.discover` 保留 `host → 见过它的源数` + `被骨干源见过的集合`
+  （以前算完就扔），产出 `ScanData.single_source_subdomains`（= 没有任何骨干源见过、
+  且只有一个源见过）。四个刻意的边界：失败/超时的源不算"它没见过"、成功源少于 2 个
+  时什么都不标、来源不明（support=0）不判弱、**骨干源（CT）见过的判强** —— 最后一条
+  是实测教训：第一版判据在 crt.sh 超时那一轮把 84% 的子域判成弱证据。
+- **差异分流**：`ScanDiff` 新增 `weak_new_subdomains` / `weak_removed_subdomains`；
+  `new_subdomains` / `removed_subdomains` 现在只装"有骨干源或 ≥2 个源佐证"的变化。
+  旧快照没有该字段时一律按"有佐证"处理（升级不该让监控突然变哑）。
+- **WebUI**：差异面板新增虚线边框的「单源证据（不计入资产变化）」块；CLI 概览新增
+  「其中单源证据 N」。
+- **授权清单支持有效期**：`host:YYYY-MM-DD`，到期日当天仍有效。写错日期按**拒绝**处理，
+  不会退化成永久有效。`host:8443` 仍按端口处理。
+- **授权清单支持网段**：`10.0.0.0/24` / `2001:db8::/32`，用 `ipaddress` 判定，
+  主机位归一化；网段永远不会放行域名。
+- **CLI `--revoke`**：本次运行内撤销授权（连**带有效期的同一条**一起撤，
+  否则会出现"撤销了却还在打"）。与 `--authorize` 操作同一份草稿，互不遮蔽。
+- **429 冷却** `app/services/sources/state.py`：读 `Retry-After`（秒数与 HTTP 日期两种格式）；
+  额度耗尽但状态码是 200 的源（hackertarget）也能通过 `retry_after` 触发冷却，
+  写进 `data/source_state.json`（`PASSIVE_STATE_PATH` 可改）；冷却期内**不再发请求**，
+  报告里写清 `skipped: cooling down for 8m`。`tools` 与 `GET /api/adapters` 的每个源
+  新增 `cooldown_seconds`。上限默认 6 小时。
+- **`requirements.lock`**：33 个包的精确版本（含 PyInstaller 6.22.3），
+  与 `requirements.txt`（兼容范围）分工不同。
+- **打包冒烟** `scripts/smoke_exe.ps1` + CI job `build-exe-smoke`：真打一次 exe，
+  断言版本号、`被动冗余源 4/12 在用`（0 = 模块没进 PYZ）、`--help` 退出码。
+  `release.yml` 也改用 lock 并跑冒烟 —— 发布路径与 CI 验过的路径必须是同一条。
+- **`scripts/build_exe.ps1`**：按 lock 装依赖 → 打包 → 写 `dist/BUILD-INFO.txt`
+  （时间 / VERSION / Python / PyInstaller / lock SHA256 / exe SHA256 与字节数）。
+- **`active_scope` 扩展**：新增 `allowlist_detail`（带有效期）、`expired`、`rejected`、
+  `networks`、`checked_on` —— 报告要能自证"凭什么放行、放到什么时候"。
+
+### Changed
+
+- 授权清单里写错的条目不再静默丢弃，而是进 `active_scope.rejected` 并在 CLI 告警。
+- 12 个源的 429 分支收口到 `base.rate_limited()`；`detail` 在没有 `Retry-After` 时
+  保持原文案不变。
+- `tests/adapter_helpers.make_settings()` 默认关掉冷却，单元测试不写 `data/`。
+
+### Not done（有意为之）
+
+- **没有做单源结果缓存**。它解决的问题已被 `app/core/cache.py` 的整次扫描级缓存覆盖；
+  为这点收益引入"结果陈旧度"对安全工具是负收益。理由写在 ADAPTERS.md §21.4。
+
+### Tests
+
+新增 81 个（总计 743）：证据强度与差异分流 21、限时/网段/被丢弃条目 25、
+CLI 授权参数 10、429 与冷却 28。
+
+---
+
+## [1.1.1] - 2026-11-29
+
+**主动扫描默认开启，但只打授权的域；被动源 3 → 15 做冗余**。设计文档见
+[`docs/ADAPTERS.md`](docs/ADAPTERS.md) §18 / §19。
+
+### Added
+
+- **授权范围三层闸**：`ADAPTER_ACTIVE_ENABLED`（偏好）/ `ADAPTER_ACTIVE_SCOPE`（策略）/
+  `ADAPTER_ACTIVE_ALLOWLIST`（事实）。出厂值只含官方测试靶与 RFC 2606/6761 保留域 ——
+  什么都不配时，主动扫描打不到任何一个真实业务系统。判定集中在
+  `app/services/adapters/scope.py`。
+- **12 个被动冗余源**（`app/services/sources/`，一个源一个文件）：hackertarget、urlscan、
+  wayback、rapiddns 出厂启用；otx / shodan / securitytrails / virustotal / chaos /
+  binaryedge 需要 key；anubis / threatminer 默认关（实测 403 / 522）。
+- **CLI** `--authorize` / `--scope` / `--no-sources`；`tools` 打印授权清单与被动源用量。
+- **`enrichment.active_scope`**：报告里记录本次的授权结论与当时生效的清单。
+- **`GET /api/adapters`** 增 `active_scope` 与 `passive_sources`。
+
+### Changed
+
+- `ADAPTER_ROUTE` 默认 `passive` → `both`；`ADAPTER_ACTIVE_ENABLED` 默认 `false` → `true`
+  （两者合起来仍受授权范围约束）。
+- 未授权是 `skipped`，**不是** `degraded`：degraded 必须继续只表示"骨干 CT 全挂"。
+
+### Fixed
+
+- **PyInstaller 打包后 12 个源全部丢失**：`pkgutil.iter_modules` 在冻结的 PYZ 里扫不到
+  模块名，源码运行正常、exe 里显示"被动冗余源 0/0 在用"，而当时 662 条测试全绿。
+  改成显式 import，并用 `test_every_source_file_is_imported` 守住。
+- **urlscan 查询语义**：裸 `domain:` 是模糊匹配（100 条里只有 9 条在目标域上），
+  改成 `page.domain:` 后 100/100 命中。
+- 单源超时必须小于整组预算（urlscan 原 2×12s > 20s 预算，永远先被切断）。
+
+---
+
 ## [1.1.0] - 2026-11-29
 
 **外部工具适配层**：在 Basic / Pro / Ultra 管线外面加一层"翻译官"，把 19 个成熟开源

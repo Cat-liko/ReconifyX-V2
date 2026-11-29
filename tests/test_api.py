@@ -21,7 +21,7 @@ def _client() -> httpx.AsyncClient:
 async def _fake_discover(domain, settings, **kwargs):
     # **kwargs 是为了跟真实签名 `discover(domain, settings, *, skip_backbone_sources=False)`
     # 对齐(1.1.0 新增的"适配器替换内置源"开关)。测试替身只关心返回值。
-    return [domain, f"www.{domain}"], [], False, []
+    return [domain, f"www.{domain}"], [], False, [], []
 
 
 @pytest.mark.parametrize(
@@ -85,7 +85,7 @@ async def test_duplicate_post_reuses_active_job(monkeypatch, tmp_path):
     async def slow_discover(domain, settings, **kwargs):
         calls["n"] += 1
         await asyncio.sleep(0.2)
-        return [domain], [], False, []
+        return [domain], [], False, [], []
 
     monkeypatch.setattr(basic, "discover", slow_discover)
     monkeypatch.setattr(main.settings, "RESULT_DIR", str(tmp_path))
@@ -184,6 +184,11 @@ async def test_adapters_endpoint_reports_scope_and_sources():
     passive = body["passive_sources"]
     assert passive["total"] >= 12
     assert passive["configured"] >= 5      # 5 个免 key 的源在任何机器上都可用（另 2 个需 key / 默认关）
+    # 1.1.2:过期与被丢弃的条目必须能从 API 读到,否则前端无法解释"配了却不生效"。
+    for key in ("allowlist_detail", "expired", "rejected", "networks"):
+        assert key in scope, f"active_scope 缺字段 {key}"
+    # 每个源都要带冷却状态:没有它,前端只能说"配了却没数据"。
+    assert all("cooldown_seconds" in row for row in passive["items"])
 
 
 async def test_meta_and_probes():

@@ -32,7 +32,7 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 from fastapi import FastAPI, Query, Request
@@ -231,6 +231,19 @@ async def _store_cached(key: str, payload: Any, degraded: bool) -> None:
 # ==================== 三条管线 ====================
 
 
+def _still_present(hosts: Optional[List[str]], final: List[str]) -> List[str]:
+    """只保留仍然出现在最终清单里的主机,并保持原顺序。
+
+    为什么要过滤:被动层的"单源证据"账本是在适配器之前算出来的。适配器(或去噪)
+    之后清单可能变了 —— 一个已经不在清单里的主机如果还留在"弱证据"里,报告就会
+    声称一个本次并不存在的资产证据薄弱,那是自相矛盾。
+    """
+    if not hosts:
+        return []
+    keep = set(final or [])
+    return [host for host in hosts if host in keep]
+
+
 async def _run_discovery(domain_key: str):
     """Basic:被动子域名发现 + DNS 情报(两条并发),产出 ScanData。
 
@@ -245,7 +258,7 @@ async def _run_discovery(domain_key: str):
     """
     replaced_by = await adapter_pipeline.builtin_replacement(settings)
 
-    (subdomains, assets, degraded, sources), dns_intel = await asyncio.gather(
+    (subdomains, assets, degraded, sources, single_source), dns_intel = await asyncio.gather(
         basic.discover(
             domain_key, settings, skip_backbone_sources=bool(replaced_by)
         ),
@@ -270,6 +283,9 @@ async def _run_discovery(domain_key: str):
     data = ScanData(
         total_found=len(subdomains),
         subdomains=subdomains,
+        # 适配器可能刚补进新子域:那些是"另一条通道"的产物,既不在单源证据账本里,
+        # 也不该被它牵连。所以这里按最终清单过滤一遍,而不是原样带过去。
+        single_source_subdomains=_still_present(single_source, subdomains),
         total_assets=len(assets),
         assets=assets,
         dns=dns_intel,
@@ -328,6 +344,7 @@ async def _run_pro_discovery(domain_key: str):
     data = ProScanData(
         total_found=len(subdomains),
         subdomains=subdomains,
+        single_source_subdomains=_still_present(base.single_source_subdomains, subdomains),
         total_assets=len(assets),
         assets=assets,
         dns=base.dns,
@@ -389,6 +406,7 @@ async def _run_ultra_discovery(domain_key: str):
     data = UltraScanData(
         total_found=len(subdomains),
         subdomains=subdomains,
+        single_source_subdomains=_still_present(base.single_source_subdomains, subdomains),
         total_assets=len(assets),
         assets=assets,
         dns=base.dns,

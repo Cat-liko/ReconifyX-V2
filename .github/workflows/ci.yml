@@ -95,3 +95,50 @@ jobs:
       - name: node --check app/static/app.js
         if: hashFiles('app/static/app.js') != ''
         run: node --check app/static/app.js
+
+  # 为什么除了 unit test 还要真打一次 exe：
+  # 单元测试跑在源码树上，看不见 PyInstaller 的裁剪结果 —— 模块到底进没进 PYZ、
+  # datas 里的静态文件还在不在、hiddenimports 有没有覆盖“运行时按字符串选”的模块。
+  # 1.1.1 之前踩过的真 bug 就在这里：数据源模块当时靠 pkgutil.iter_modules 自动发现，
+  # 源码里 12 个源都在，打进 PYZ 后一个都没被包含，exe 里显示“被动冗余源 0/12 在用”，
+  # 而当时 662 条测试全绿。这个 job 就是给这一类故障装的门禁：用 requirements.lock
+  # 装出确定的版本组合，真打一次 exe，再在成品上跑 scripts/smoke_exe.ps1。
+  build-exe-smoke:
+    name: build exe & smoke (windows-latest / Python 3.10)
+    runs-on: windows-latest
+    # 装依赖约 1-2 分钟、打包约 1-2 分钟，正常 3-5 分钟。上限给到 20 分钟：
+    # 既不冤枉慢 runner，也不让一个挂死的 exe 烧掉默认的 6 小时。
+    timeout-minutes: 20
+    env:
+      # 与 test job 同理：exe 会往 stdout 打中文，Windows 控制台默认代码页会乱码
+      # 甚至抛 UnicodeEncodeError（见 app/core/console.py）。smoke 脚本里还会再设一遍，
+      # 这里设是为了让构建/安装阶段的日志也干净。
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # 固定 3.10：requirements.lock 是在 3.10 上 freeze 的，而依赖里有
+          # `python_version < "3.11"` 这类条件依赖（exceptiongroup、typing-extensions
+          # 的 marker）。换 minor 版本会解析出另一套组合，那就不是“复现”了。
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: requirements.lock
+
+      - name: Install locked dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.lock
+
+      - name: Build single-file exe
+        # 走 spec 而不是命令行参数：CI / 本地 / Makefile 共用同一份打包配置，
+        # 否则“CI 打出来的 exe”和“交付的 exe”可能根本不是同一种东西。
+        # `python -m PyInstaller` 比裸 `pyinstaller` 稳：不依赖 Scripts 目录在 PATH 上。
+        run: python -m PyInstaller --noconfirm --clean ReconifyX.spec
+
+      - name: Smoke test the packaged exe
+        # 守门人本体：版本号 == app/core/config.py 的 VERSION、
+        # 被动冗余源 4/12 在用（0 就是模块没打进去）、--help 退出码 0。
+        run: pwsh -NoProfile -File scripts\smoke_exe.ps1 -ExePath dist\ReconifyX.exe

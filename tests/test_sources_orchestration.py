@@ -90,7 +90,7 @@ class TestOrchestration:
         _stub_legacy(monkeypatch, crtsh=["www.example.com"])
         _patch_sources(monkeypatch, [_FakeSource("otx", ["api.example.com"])])
 
-        subdomains, _assets, degraded, sources = await _discover(make_settings())
+        subdomains, _assets, degraded, sources, *_ = await _discover(make_settings())
         assert subdomains == ["api.example.com", "www.example.com"]
         assert degraded is False
         names = [src.name for src in sources]
@@ -106,7 +106,7 @@ class TestOrchestration:
 
         _patch_sources(monkeypatch, slow)
         started = asyncio.get_running_loop().time()
-        subdomains, _, _, _ = await _discover(make_settings())
+        subdomains, _, _, _, *_ = await _discover(make_settings())
         elapsed = asyncio.get_running_loop().time() - started
         assert len(subdomains) == 6
         # 串行会是 0.6s;并发应该接近 0.1s。给足余量避免 CI 抖动。
@@ -119,7 +119,7 @@ class TestOrchestration:
             monkeypatch,
             [_FakeSource("rapiddns", ["api.example.com", "evil.com", "badexample.com"])],
         )
-        subdomains, _, _, _ = await _discover(make_settings())
+        subdomains, _, _, _, *_ = await _discover(make_settings())
         assert subdomains == ["api.example.com", "www.example.com"]
 
     async def test_skipped_mode_makes_no_requests(self, monkeypatch):
@@ -128,7 +128,7 @@ class TestOrchestration:
         spare = _FakeSource("otx", ["api.example.com"])
         _patch_sources(monkeypatch, [spare])
 
-        subdomains, assets, degraded, sources = await _discover(
+        subdomains, assets, degraded, sources, *_ = await _discover(
             make_settings(), skip_backbone_sources=True
         )
         assert spare.calls == 0
@@ -149,20 +149,20 @@ class TestDegradedSemantics:
                 _FakeSource("wayback", ["c.example.com"]),
             ],
         )
-        subdomains, _, degraded, _ = await _discover(make_settings())
+        subdomains, _, degraded, _, *_ = await _discover(make_settings())
         assert len(subdomains) == 3
         assert degraded is True
 
     async def test_one_backbone_alive_is_not_degraded(self, monkeypatch):
         _stub_legacy(monkeypatch, crtsh_ok=False, certspotter=["www.example.com"])
         _patch_sources(monkeypatch, [])
-        _, _, degraded, _ = await _discover(make_settings())
+        _, _, degraded, _, *_ = await _discover(make_settings())
         assert degraded is False
 
     async def test_failed_extra_source_does_not_affect_degraded(self, monkeypatch):
         _stub_legacy(monkeypatch, crtsh=["www.example.com"])
         _patch_sources(monkeypatch, [_FakeSource("anubis", ok=False, detail="Timeout")])
-        _, _, degraded, sources = await _discover(make_settings())
+        _, _, degraded, sources, *_ = await _discover(make_settings())
         assert degraded is False
         anubis = next(src for src in sources if src.name == "anubis")
         assert anubis.ok is False and anubis.detail == "Timeout"
@@ -182,7 +182,7 @@ class TestBudget:
         _patch_sources(monkeypatch, [hang])
 
         started = asyncio.get_running_loop().time()
-        subdomains, _, degraded, sources = await _discover(
+        subdomains, _, degraded, sources, *_ = await _discover(
             make_settings(PASSIVE_EXTRA_BUDGET_SECONDS=0.2)
         )
         elapsed = asyncio.get_running_loop().time() - started
@@ -207,7 +207,7 @@ class TestObservability:
                 _FakeSource("urlscan", ["shared.example.com"]),
             ],
         )
-        _, _, _, sources = await _discover(make_settings())
+        _, _, _, sources, *_ = await _discover(make_settings())
         by_name = {src.name: src for src in sources}
         assert "1 host(s) no other source had" in by_name["otx"].detail
         # urlscan 与别人完全重合 → 不应声称有独有贡献
@@ -220,7 +220,7 @@ class TestObservability:
             [_FakeSource("otx", ["api.example.com"])],
             missing=[("virustotal", "requires VIRUSTOTAL_API_KEY (not configured)")],
         )
-        _, _, _, sources = await _discover(make_settings())
+        _, _, _, sources, *_ = await _discover(make_settings())
         vt = next(src for src in sources if src.name == "virustotal")
         assert vt.ok is False
         assert vt.detail.startswith("skipped: requires VIRUSTOTAL_API_KEY")
@@ -231,7 +231,7 @@ class TestObservability:
             "hackertarget", ["api.example.com"], ip_by_fqdn={"api.example.com": "192.0.2.10"}
         )
         _patch_sources(monkeypatch, [source])
-        _, assets, _, _ = await _discover(make_settings())
+        _, assets, _, _, *_ = await _discover(make_settings())
         assert any(rec.ip == "192.0.2.10" and "api.example.com" in rec.hostnames for rec in assets)
 
 

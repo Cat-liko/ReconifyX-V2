@@ -7,6 +7,13 @@
 一条重要的产品决定:没有历史基线时 ``baseline=True``,所有 ``new_*`` 保持为空。
 把"第一次看到的全部"渲染成"新增"是这类工具最常见的误导 —— 用户会以为一夜之间
 冒出了几百个子域。
+
+第二条产品决定(1.1.2):**"新增"必须是"有佐证的新增"**。
+冗余源越多,"某个源今天多报了一条"的概率越高。如果差异对比只做集合差,
+一次源侧抖动就会变成"新增了一个子域",下次再变回去又是"消失了" ——
+用户第一天会紧张,第三天就会开始忽略整个变化列表。所以集合差之后要再分一次:
+有 ≥2 个源佐证的变化才是 ``new_*`` / ``removed_*``,只有单源证据的进
+``weak_new_subdomains`` / ``weak_removed_subdomains``,渲染上分开、报警上不算。
 """
 
 from datetime import datetime, timezone
@@ -56,13 +63,29 @@ def compute_diff(
     prev_takeover = _as_set(previous, "takeover_domains")
     prev_ips = _as_set(previous, "ip_assets")
 
+    # 单源证据集合:本次 / 上次各自"只有一个源看到"的那批子域。
+    # 老快照没有这个字段 —— 此时集合为空 → 一切都按"有佐证"处理,
+    # 行为与 1.1.1 完全一致(升级不该让历史对比突然变得更吵或更钝)。
+    weak_now = _as_set(current, "single_source_subdomains")
+    weak_prev = _as_set(previous, "single_source_subdomains")
+
+    appeared = cur_sub - prev_sub
+    vanished = prev_sub - cur_sub
+    # 新出现 + 现在只有单源证据 → 弱新增;其余算真新增。
+    weak_new = appeared & weak_now
+    # 消失 + 上次也只有单源证据 → 弱消失。用"上次"的证据强度来判断,
+    # 因为这次它已经不在了,拿这次的强度去解释它的消失是本末倒置。
+    weak_removed = vanished & weak_prev
+
     return ScanDiff(
         domain=domain,
         baseline=False,
         compared_to_job_id=previous.get("job_id") or None,
         compared_at=_iso(previous.get("finished_at")),
-        new_subdomains=_clamp(cur_sub - prev_sub),
-        removed_subdomains=_clamp(prev_sub - cur_sub),
+        new_subdomains=_clamp(appeared - weak_new),
+        removed_subdomains=_clamp(vanished - weak_removed),
+        weak_new_subdomains=_clamp(weak_new),
+        weak_removed_subdomains=_clamp(weak_removed),
         new_live_urls=_clamp(cur_live - prev_live),
         removed_live_urls=_clamp(prev_live - cur_live),
         # 接管只看"新出现":消失的接管信号不值得报警(可能只是 DNS 被清掉了)
@@ -102,6 +125,11 @@ def build_snapshot(
         "total_live": int(getattr(result, "total_live", 0) or 0),
         "total_assets": int(getattr(result, "total_assets", 0) or 0),
         "subdomains": subdomains,
+        # 存进快照,下次对比才有"上次有多强"这个参照。它是内部快照字段,
+        # 不进 API 响应体(那份走 ScanData.single_source_subdomains)。
+        "single_source_subdomains": list(
+            getattr(result, "single_source_subdomains", []) or []
+        ),
         "live_urls": live_urls,
         "takeover_domains": takeover_domains,
         "ip_assets": ip_assets,

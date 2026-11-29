@@ -1,3 +1,15 @@
+# ReconifyX 运行时依赖 —— 这里写的是**兼容范围**(>=),不是锁定版本。
+#
+# 只想知道“能跑就行”的人装这个文件:它表达的是“这套代码允许哪些上游版本”。
+# 要**可复现地打包 exe**(CI、交付、回归),请装 requirements.lock:
+#   精确钉死每个包的版本,保证三个月后还能打出行为一致的产物。
+#
+#   python -m pip install -r requirements.txt   # 开发/尝试最新兼容版本
+#   python -m pip install -r requirements.lock  # 打包/复现(CI 与 build_exe.ps1 用这个)
+#
+# 升级依赖时两个文件一起改:改完范围,必须回 requirements.lock 里把精确版本也钉上,
+# 并重跑 `pwsh -File scripts\smoke_exe.ps1`(依赖漂移是“源码能跑、exe 少模块”的常见诱因)。
+
 fastapi>=0.110
 uvicorn[standard]>=0.29
 pydantic-settings>=2.2

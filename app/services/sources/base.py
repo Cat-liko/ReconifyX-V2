@@ -54,6 +54,34 @@ def clean_host(value: str) -> str:
     return host
 
 
+def parse_retry_after(value: Any) -> Optional[int]:
+    """解析 `Retry-After` 响应头,返回还要等多少秒。
+
+    RFC 7231 允许两种格式:秒数(`600`)与 HTTP 日期(`Wed, 21 Oct 2026 07:28:00 GMT`)。
+    两种都得认 —— 只认秒数的话,遇到用日期格式的服务就等于没读到,冷却会退化成
+    "用默认值",而默认值可能比上游要求的短得多。
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.isdigit():
+        return max(0, int(text))
+    try:
+        from email.utils import parsedate_to_datetime
+
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    import datetime as _dt
+
+    now = _dt.datetime.now(when.tzinfo) if when.tzinfo else _dt.datetime.now()
+    return max(0, int((when - now).total_seconds()))
+
+
 def cap_for(settings: Any) -> int:
     """单源最多采纳多少条主机名(见 Settings.PASSIVE_MAX_RESULTS_PER_SOURCE)。"""
     try:
@@ -87,7 +115,7 @@ class SourceResult:
     所以下游的合并逻辑一行都不用改。
     """
 
-    __slots__ = ("name", "fqdns", "ip_by_fqdn", "ip_meta", "urls", "health")
+    __slots__ = ("name", "fqdns", "ip_by_fqdn", "ip_meta", "urls", "health", "retry_after")
 
     def __init__(self, name: str):
         self.name = name
@@ -97,6 +125,9 @@ class SourceResult:
         # ip → {"ports": set[int], "products": set[str]}:富资产元数据
         self.ip_meta: Dict[str, Dict[str, Set]] = {}
         self.urls: Set[str] = set()
+        #: 上游返回 429 时要求的等待秒数(来自 Retry-After);无则为 None。
+        #: 由 `rate_limited()` 填。冷却状态机读它,报告里不直接展示。
+        self.retry_after: Optional[int] = None
         self.health = SourceHealth(name=name, ok=False, count=0, detail="")
 
     # -- 收数(全部带清洗,子类不需要自己处理大小写/尾点)------------------
@@ -148,10 +179,30 @@ class SourceResult:
         return f"<SourceResult {self.name} hosts={len(self.fqdns)} ok={self.health.ok}>"
 
 
+def rate_limited(res: SourceResult, resp: Any = None) -> SourceResult:
+    """统一的 429 收尾。
+
+    为什么要收成一处:12 个源各自写 `finalize(False, "rate-limited (429)")` 的时候,
+    没有任何一处负责读 `Retry-After` —— 于是"上游明确告诉我 600 秒后再来",
+    我们却在下次扫描里继续敲门。日更监控跑一周就被限流封死,就是这么来的。
+
+    detail 在没有 Retry-After 时保持原文案不变(测试与文档都在引用它),
+    拿到数值时才追加一句"什么时候可以再来"。
+    """
+    seconds = None
+    if resp is not None:
+        try:
+            seconds = parse_retry_after(resp.headers.get("Retry-After"))
+        except Exception:  # noqa: BLE001 - 头部解析失败不该影响失败上报
+            seconds = None
+    res.retry_after = seconds
+    if seconds is None:
+        return res.finalize(False, "rate-limited (429)")
+    return res.finalize(False, f"rate-limited (429, retry after {seconds}s)")
+
+
 class PassiveSource:
     """一个被动源的基类。子类只需要写 `name` 和 `fetch()`。
-
-    类属性:
 
         name            源名,同时是 `SourceHealth.name`(报告里就是这个字符串)
         requires_key    Settings 字段名。非空且该字段为空 → 该源不跑
@@ -267,8 +318,11 @@ def select_sources(settings: Any) -> Tuple[List[PassiveSource], List[Tuple[str, 
 
 
 def describe(settings: Any) -> List[Dict[str, Any]]:
-    """给 `/api/meta` 与自检用:每个源的配置状态。"""
+    """给 `/api/adapters` 与 `tools` 自检用:每个源的配置状态 + 冷却状态。"""
+    from app.services.sources import state as source_state
+
     wanted = parse_source_list(getattr(settings, "PASSIVE_EXTRA_SOURCES", "auto"))
+    cooling = source_state.describe(settings)
     rows: List[Dict[str, Any]] = []
     for inst in all_sources():
         if wanted is None:
@@ -284,6 +338,10 @@ def describe(settings: Any) -> List[Dict[str, Any]]:
                 "configured": inst.is_configured(settings),
                 "selected": selected,
                 "reason": reason,
+                # 冷却中的源这次不会跑。不显示出来,用户会以为"配了却从来没数据",
+                # 然后去关掉一个其实只是刚被限流过的源。
+                "cooldown_seconds": (cooling.get(inst.name) or {}).get("seconds", 0),
+                "cooldown_reason": (cooling.get(inst.name) or {}).get("reason", ""),
             }
         )
     return rows

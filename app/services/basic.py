@@ -20,6 +20,7 @@
 
 import asyncio
 import json
+import logging
 import re
 from typing import Dict, List, Set, Tuple
 
@@ -30,7 +31,10 @@ from app.core.domain import FQDN_RE
 from app.core.publicsuffix import embedded_registrable_domain
 from app.schemas.scan import AssetRecord, SourceHealth
 from app.services import sources as passive_sources
+from app.services.sources import state as source_state
 from app.services.sources.base import SourceResult
+
+logger = logging.getLogger(__name__)
 
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
@@ -273,6 +277,119 @@ def _annotate_unique(source_results: List[SourceResult], domain: str) -> None:
         res.health.detail = f"{res.health.detail}; {extra}" if res.health.detail else extra
 
 
+def _evidence_ledger(
+    source_results: List[SourceResult], domain: str
+) -> Tuple[Dict[str, int], Set[str]]:
+    """返回 ``(host -> 有多少个**成功**的源报过它, 被骨干源报过的主机集合)``。
+
+    这是"冗余"这个词唯一的可计算含义:两个互不相关的库都说某个主机存在,比一个库说
+    它存在可信得多;而只有一个库说过、其余库明明跑成功了却没见到它,那是一条弱证据。
+
+    只统计 ``ok=True`` 的源。失败/超时的源"没报告它"不能算作"没见过它" ——
+    否则骨干源一挂,所有主机都会被打成"单源证据",一次扫描的每个资产都失去体重。
+
+    第二个返回值是实测之后才补上的(理由见 ``_single_source_fqdns``)。
+    """
+    counts: Dict[str, int] = {}
+    backbone_seen: Set[str] = set()
+    for res in source_results:
+        if not getattr(res.health, "ok", False):
+            continue
+        is_backbone = res.health.name in _BACKBONE_SOURCES
+        for host in res.fqdns:
+            if not _is_valid_fqdn(host, domain):
+                continue
+            counts[host] = counts.get(host, 0) + 1
+            if is_backbone:
+                backbone_seen.add(host)
+    return counts, backbone_seen
+
+
+def _single_source_fqdns(
+    fqdns: List[str],
+    support: Dict[str, int],
+    backbone_seen: Set[str],
+    ok_sources: int,
+) -> List[str]:
+    """挑出"只有一个源看到、没有任何骨干源佐证"的子域。
+
+    这一条的第一版判据是"support == 1 就算弱",实测发现它错得很离谱:对 mozilla.org
+    的一次真实扫描里,148 个子域有 125 个(84%)被打成弱证据 —— 因为 crt.sh 当次超时,
+    剩下的主机几乎都只由 certspotter 一家给出。而 certspotter 是骨干源,它的结论就是
+    这个工具的**主证据**,不是"可疑的旁证"。把主证据标成弱证据,等于把所有新增都隔离掉,
+    监控从"太吵"直接变成"哑了"。
+
+    所以判据收紧成:**没有任何骨干源见过,且只有一个源见过**。CT 见过的名字意味着它真的
+    签发过证书,那是证据不是猜测;只有 RapidDNS / Wayback / urlscan 这类可选源见过的
+    名字,才是真正的"单源孤证"。
+
+    三个刻意的边界:
+
+    1. **成功源少于 2 个时一律返回空**。只配了/只跑了一个源的时候,每个主机都只被一个
+       源看到 —— 那不是"证据薄弱",那只是"我们只问了一个人"。
+    2. 骨干源见过的,一律判**强**(理由见上)。
+    3. ``support == 0``(主机只来自适配器/FOFA 兜底/DNS)不判弱:我们对它的来源没有记账,
+       没有记录不等于证据薄弱。
+    """
+    if ok_sources < 2:
+        return []
+    return sorted(
+        host for host in fqdns if support.get(host, 0) == 1 and host not in backbone_seen
+    )
+
+
+def _human_seconds(seconds: float) -> str:
+    """把剩余秒数说成人话。给报告读的不是机器,`3120s` 需要心算。"""
+    total = int(max(0, seconds))
+    if total < 90:
+        return f"{total}s"
+    if total < 5400:
+        return f"{round(total / 60)}m"
+    return f"{round(total / 3600, 1)}h"
+
+
+def _split_cooling(
+    sources: List, settings: Settings
+) -> Tuple[List, List[Tuple[str, float, str]]]:
+    """把"还在 429 冷却期"的源摘出来。
+
+    为什么要真跳过而不是"照跑但记一笔":冷却期的意义就是**不发请求**。
+    照跑等于没做这件事 —— 上游看到的还是一个每十分钟敲一次门的客户端。
+    """
+    ready: List = []
+    cooling: List[Tuple[str, float, str]] = []
+    info = source_state.describe(settings)
+    for src in sources:
+        name = str(getattr(src, "name", ""))
+        record = info.get(name) or {}
+        remaining = float(record.get("seconds") or 0)
+        if remaining > 0:
+            cooling.append((name, remaining, str(record.get("reason") or "")))
+        else:
+            ready.append(src)
+    return ready, cooling
+
+
+def _record_rate_limits(results: List[SourceResult], settings: Settings) -> None:
+    """把本次遇到的 429 / 额度耗尽写进冷却状态。
+
+    判据是"detail 说了限流" **或** "源自己给了 retry_after"。后者是给那些限流不体现在
+    状态码上的源留的口子:hackertarget 额度用完时回的是 **200 + 一行自然语言**,
+    如果只看 429,它会每轮扫描都被重试一遍(实测同一天连续三轮都是同一句
+    `quota exceeded`)。
+    """
+    for res in results:
+        detail = str(getattr(res.health, "detail", "") or "")
+        if not (detail.startswith("rate-limited") or getattr(res, "retry_after", None)):
+            continue
+        try:
+            source_state.note_rate_limit(
+                settings, res.health.name, res.retry_after, reason=detail
+            )
+        except Exception:  # noqa: BLE001 - 记冷却失败不许影响扫描结果
+            logger.debug("failed to record cooldown for %s", res.health.name, exc_info=True)
+
+
 async def _await_extra(
     tasks: Dict["asyncio.Task", object], settings: Settings
 ) -> List[SourceResult]:
@@ -330,7 +447,7 @@ async def discover(
     settings: Settings,
     *,
     skip_backbone_sources: bool = False,
-) -> Tuple[List[str], List[AssetRecord], bool, List[SourceHealth]]:
+) -> Tuple[List[str], List[AssetRecord], bool, List[SourceHealth], List[str]]:
     """异步入口:并发聚合免费被动源。
 
     核心目标:用户传入域名后,尽可能收全结果。
@@ -338,7 +455,7 @@ async def discover(
     所有源同时开跑、并发等待各自跑完;每个源受 SOURCE_TIMEOUT_SECONDS 单条超时约束。
     本地自部署无网关限制,不再设整体墙钟截止,慢的增强源也自然跑完。
 
-    返回 (去重升序 FQDN 列表, 轻量资产清单, degraded, 各源健康明细)。
+    返回 (去重升序 FQDN 列表, 轻量资产清单, degraded, 各源健康明细, 单源证据子域)。
     degraded=True 表示所有"骨干"证书透明度源均失败,结果可能不完整。
 
     ``skip_backbone_sources``(1.1.0 新增,默认 False = 行为与 1.0 完全一致)
@@ -365,8 +482,12 @@ async def discover(
     # 因为那种配置的诉求是"少发请求、少暴露",不该再补 12 个第三方。
     extra_sources: List = []
     missing_sources: List[Tuple[str, str]] = []
+    cooling_sources: List[Tuple[str, float, str]] = []
     if not skip_backbone_sources:
         extra_sources, missing_sources = passive_sources.select_sources(settings)
+        # 还在 429 冷却期的源直接不跑(见 app/services/sources/state.py):
+        # 上游说过"等一会儿再来",照跑等于没听见。
+        extra_sources, cooling_sources = _split_cooling(extra_sources, settings)
 
     headers = {"User-Agent": "ReconifyX/0.1 (+asm-discovery)"}
     async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
@@ -394,7 +515,7 @@ async def discover(
                     count=0,
                     detail="skipped: replaced by adapter",
                 )
-            ]
+            ], []
         # 先起冗余源(已在上面 create_task),再等骨干:两者本来就是同时在飞。
         results = list(
             await asyncio.gather(*legacy_tasks, return_exceptions=True) if legacy_tasks else []
@@ -443,6 +564,14 @@ async def discover(
 
     _annotate_unique(source_results, domain)
 
+    # 证据强度账本。放在 ``_annotate_unique`` 之后是因为它俩必须用同一批已采纳主机,
+    # 否则"独有贡献"与"单源证据"会给出互相矛盾的结论(一个是好事,一个是弱信号)。
+    support, backbone_seen = _evidence_ledger(source_results, domain)
+    ok_sources = sum(1 for res in source_results if res.health.ok)
+    single_source = _single_source_fqdns(
+        clean_fqdns, support, backbone_seen, ok_sources
+    )
+
     # 资产聚合:免费源带出的 IP → 主机名,并叠加 FOFA 的端口 / 指纹(若有)
     # 先按 IP 归并成 set,最后一次性排序:旧实现每插一条就 sorted(set(...) | {...}),
     # 在"一个 IP 挂上万个子域"的 CDN 场景下是 O(n² log n),纯 CPU 白烧。
@@ -478,4 +607,25 @@ async def discover(
     for name, reason in missing_sources:
         health.append(SourceHealth(name=name, ok=False, count=0, detail=f"skipped: {reason}"))
 
-    return clean_fqdns, assets, degraded, health
+    # 冷却中的源同样要"看得见":用户明明配了它,这次却没数据 ——
+    # 只写日志的话,他会以为这个源坏了,然后去关掉整层冗余。
+    for name, remaining, reason in cooling_sources:
+        # 把上次的原因一起说出来。只写"cooling down for 6h"而不说是"当天额度用完了",
+        # 用户看到的仍然是一句没头没尾的话,下一次还得去翻日志。
+        why = reason or "upstream asked us to wait"
+        health.append(
+            SourceHealth(
+                name=name,
+                ok=False,
+                count=0,
+                detail=(
+                    f"skipped: cooling down for {_human_seconds(remaining)}"
+                    f", last run: {why}"
+                ),
+            )
+        )
+
+    # 本次遇到的 429 要跨运行记住,否则下一次扫描还是照样敲门。
+    _record_rate_limits(source_results, settings)
+
+    return clean_fqdns, assets, degraded, health, single_source

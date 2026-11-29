@@ -14,7 +14,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.1"
+    VERSION: str = "1.1.2"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -107,6 +107,19 @@ class Settings(BaseSettings):
     # "多几个源"绝不该让扫描变慢一个数量级。超预算的源按"超时"记账并取消,
     # 已经回结果的照常合并(它们本来就是可选的增强)。
     PASSIVE_EXTRA_BUDGET_SECONDS: float = 20.0
+    # ---- 429 冷却(1.1.2)----
+    # 上游回 429 时通常带 `Retry-After: 600`,意思是"十分钟内别来"。以前我们只记一句
+    # "rate-limited" 就结束,下一次扫描照样敲门 —— 日更监控跑一周就被封死。
+    # 打开后:被限流的源进入冷却期,期间直接跳过并在报告里写明"还要等多久"。
+    PASSIVE_COOLDOWN_ENABLED: bool = True
+    # 上游没给 Retry-After 时的默认冷却(秒)。
+    PASSIVE_COOLDOWN_SECONDS: float = 900.0
+    # 冷却上限(秒)。Retry-After 理论上可以很大,一个源被锁 24 小时只会让用户
+    # 觉得"这源坏了"然后把整层冗余关掉。上限是为了给出"最多等多久"这个可预期的承诺。
+    PASSIVE_COOLDOWN_MAX_SECONDS: float = 21600.0
+    # 冷却状态文件。留空 = 与 HISTORY_DB_PATH 同目录的 source_state.json。
+    # 它必须跨进程活着(所以不能放临时目录),但也随时可以删 —— 删掉只是"忘了谁在冷却"。
+    PASSIVE_STATE_PATH: str = ""
 
     # ---- 免 key 冗余源(默认全开)----
     # Hackertarget:免费额度小(约 50 次/天)但会同时给出 host,ip,性价比高

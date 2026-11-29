@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -113,6 +114,11 @@ def _print_summary(
 
     _section("概览", p)
     _kv("子域名", result.get("total_found", 0), p)
+    # 单源证据:只有一个数据源看到、没有第二个源佐证。不单独说出来的话,用户会在
+    # 变化监控里把它当成"新资产"或"资产消失",而每次都是一场虚惊。
+    weak = result.get("single_source_subdomains") or []
+    if weak:
+        _kv("其中单源证据", len(weak), p, "dim")
     _kv("IP 资产", result.get("total_assets", 0), p)
     if "total_live" in result:
         _kv("存活主机", result.get("total_live", 0), p)
@@ -345,23 +351,44 @@ def _apply_adapter_overrides(args: argparse.Namespace) -> None:
             pairs.append(("PASSIVE_EXTRA_SOURCES", "none"))
 
         # ---- 主动扫描的授权范围 ----
-        # --authorize 与 --scope 走"追加/覆盖配置",而不是另开一套内存里的真值:
+        # --authorize / --revoke / --scope 都写进环境变量,而不是另开一套内存里的真值:
         # 环境变量是唯一真值来源,报告里记录的也是最终生效的那份清单。
+        #
+        # 增删都在**同一份草稿**上做,而不是"先 --authorize 再读环境变量 --revoke":
+        # 环境变量在最后才写入,中途回读只会读到旧值,两个参数同时给时会互相看不见。
         authorize = getattr(args, "authorize", None)
+        revoke = getattr(args, "revoke", None)
         scope_choice = getattr(args, "scope", None)
-        if authorize:
-            extra: List[str] = []
-            for chunk in authorize:
-                extra.extend(
-                    part for part in str(chunk).replace(";", ",").split(",") if part.strip()
-                )
+        if authorize or revoke:
+            from app.services.adapters import scope as adapter_scope
+
             current = str(get_settings().ADAPTER_ACTIVE_ALLOWLIST or "")
-            merged = ([current] if current.strip() else []) + extra
-            pairs.append(("ADAPTER_ACTIVE_ALLOWLIST", ",".join(merged)))
-            # 授权了却不打开主动,等于白授权 —— 用户显然是想打这个域,替他打开。
-            pairs.append(("ADAPTER_ACTIVE_ENABLED", "true"))
-            if not getattr(args, "route", None):
-                pairs.append(("ADAPTER_ROUTE", "both"))
+            draft = [item for item in re.split(r"[,;\s]+", current) if item.strip()]
+            for chunk in authorize or []:
+                draft.extend(
+                    part.strip()
+                    for part in str(chunk).replace(";", ",").split(",")
+                    if part.strip()
+                )
+            if revoke:
+                # 撤销要能吃掉限时写法:用户写 --revoke test.corp.com 时,
+                # 清单里那条 `test.corp.com:2026-12-31` 也必须一起消失,
+                # 否则"撤销了却还在打"是最坏的一种意外。
+                dropped = set()
+                for chunk in revoke:
+                    dropped.update(adapter_scope.parse_allowlist(chunk))
+                draft = [
+                    item
+                    for item in draft
+                    if not (set(adapter_scope.parse_allowlist(item)) & dropped)
+                ]
+            if draft:
+                pairs.append(("ADAPTER_ACTIVE_ALLOWLIST", ",".join(draft)))
+            if authorize:
+                # 授权了却不打开主动,等于白授权 —— 用户显然是想打这个域,替他打开。
+                pairs.append(("ADAPTER_ACTIVE_ENABLED", "true"))
+                if not getattr(args, "route", None):
+                    pairs.append(("ADAPTER_ROUTE", "both"))
         if scope_choice:
             pairs.append(("ADAPTER_ACTIVE_SCOPE", scope_choice))
 
@@ -431,18 +458,48 @@ def _do_tools(args: argparse.Namespace) -> int:
     elif mode == "off":
         print("  " + p("主动授权 off —— 主动扫描已被策略关闭", "yellow"))
     else:
+        # 显示"带有效期"的那一版:光说"这几个域被放行"不够,
+        # 还要说"放到什么时候" —— 临时授权忘了删是这个功能最可能的失败方式。
+        detail = scope_rows.get("allowlist_detail") or allowed
         print(
-            f"  主动授权 allowlist —— 只打这 {len(allowed)} 个域(及其子域):"
+            f"  主动授权 allowlist —— 只打这 {len(allowed)} 个目标(及其子域/网段):"
         )
-        for entry in allowed[:10]:
+        for entry in detail[:10]:
             print("    " + p(entry, "dim"))
-        if len(allowed) > 10:
-            print("    " + p(f"… 以及另外 {len(allowed) - 10} 条", "dim"))
+        if len(detail) > 10:
+            print("    " + p(f"… 以及另外 {len(detail) - 10} 条", "dim"))
+
+        # 过期与被丢弃的条目必须显式列出。它们都是"配置里看得见、实际不生效"的状态,
+        # 不点名的话用户只会得出"我明明配了却不生效"这个结论,然后去把 scope 改成 any。
+        expired = scope_rows.get("expired") or []
+        if expired:
+            print(
+                "  "
+                + p(f"⚠ 已过期、本次不放行 {len(expired)} 条:", "yellow")
+            )
+            for entry in expired[:5]:
+                print("    " + p(entry, "dim"))
+        rejected = scope_rows.get("rejected") or []
+        if rejected:
+            print(
+                "  "
+                + p(f"⚠ 无法解析、已忽略 {len(rejected)} 条(等于没授权):", "yellow")
+            )
+            for entry in rejected[:5]:
+                print("    " + p(entry, "dim"))
+
         print(
             "  "
             + p(
-                "要扫自己的服务器:reconifyx scan <域> --authorize <域> "
-                "(或把它写进 ADAPTER_ACTIVE_ALLOWLIST)",
+                "要扫自己的服务器:reconifyx scan <域> --authorize <域>"
+                "(或写进 ADAPTER_ACTIVE_ALLOWLIST)",
+                "dim",
+            )
+        )
+        print(
+            "  "
+            + p(
+                "限时授权:<域>:2026-12-31;网段:10.0.0.0/24;撤销 --revoke <域>",
                 "dim",
             )
         )
@@ -827,8 +884,19 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DOMAINS",
         action="append",
         help=(
-            "声明本次扫描已获授权的域名(逗号分隔,可重复)。"
+            "声明本次扫描已获授权的目标(逗号分隔,可重复)。"
+            "支持限时 <域>:2026-12-31 与网段 10.0.0.0/24。"
             "只有落在授权范围内的目标才会被主动扫描;出厂值只含官方公开测试靶。"
+            "⚠ 只影响本次运行,不会写进 .env。"
+        ),
+    )
+    scan.add_argument(
+        "--revoke",
+        metavar="DOMAINS",
+        action="append",
+        help=(
+            "本次运行内撤销授权(即使它已经在 ADAPTER_ACTIVE_ALLOWLIST 里)。"
+            "用于「今天就是不想碰这台机器」的场合;永久撤销请从配置里删掉那一条。"
         ),
     )
     scan.add_argument(

@@ -43,6 +43,9 @@ def make_settings(**overrides: Any) -> Any:
     settings.ADAPTER_ALLOW_ROOT_ACTIVE = True
     settings.ADAPTER_DNS_MEMORY_ENABLED = False
     settings.ADAPTER_TIMEOUT_SECONDS = 5.0
+    # 429 冷却默认关掉:它会把状态写进 data/ 之类的真实目录,单元测试不该留痕。
+    # 冷却本身有专门的测试(tests/test_source_cooldown.py),那里显式打开并用临时目录。
+    settings.PASSIVE_COOLDOWN_ENABLED = False
     for key, value in overrides.items():
         setattr(settings, key, value)
     return settings

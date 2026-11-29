@@ -279,6 +279,12 @@ pre.raw {
 .diff-box ul li { margin: 2px 0; word-break: break-all; }
 .diff-box .n { font-family: var(--mono); color: var(--text); }
 
+/* 单源证据:刻意做得比正式差异暗淡。它是"待观察"的证据,不是"已确认"的变化,
+   视觉上一旦和上面的新增/消失一样醒目,用户就会把它当变化。 */
+.diff-box.weak { margin-top: 12px; border-style: dashed; }
+.diff-box.weak h3 { color: var(--muted); }
+.diff-box.weak .count { font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+
 /* ---------- 提示 ---------- */
 
 .toast {

@@ -878,12 +878,34 @@ function panelEnrichment(enrichment) {
   const scope = enrichment.active_scope;
   if (scope) {
     rows.splice(1, 0, ['主动授权', describeScope(scope)]);
+    // 有效期单独一行:光说"哪些域被放行"不够,"放到什么时候"才是长期授权时最会出事的那一半。
+    const detail = scope.allowlist_detail || [];
+    const dated = detail.filter((item) => item.indexOf(':') > 0);
+    if (dated.length) rows.splice(2, 0, ['授权有效期', dated.slice(0, 6).join(' · ')]);
   }
   box.append(kv(rows));
   if (scope && (scope.mode === 'any' || (scope.mode === 'allowlist' && !scope.authorized))) {
     box.append(el('div', 'empty', scope.mode === 'any'
       ? '授权策略为 any：不检查目标归属。仅在你已获得书面授权时使用。'
       : `目标 ${scope.target || '-'} 不在授权范围内，本次只做了被动测绘（没有任何主动请求打到目标）。`));
+  }
+  // 过期与被丢弃的条目必须显式出现:它们都是"配置里看得见、实际不生效"的状态。
+  // 不点名的话,用户只会得出"我明明配了却不生效"这个结论,然后去把 scope 改成 any。
+  if (scope) {
+    const expired = scope.expired || [];
+    const rejected = scope.rejected || [];
+    if (expired.length) {
+      box.append(el('div', 'empty', `已过期、不再放行 ${expired.length} 条：${expired.slice(0, 6).join(' · ')}`));
+    }
+    if (rejected.length) {
+      box.append(
+        el(
+          'div',
+          'empty',
+          `无法解析、已忽略 ${rejected.length} 条（等于没授权）：${rejected.slice(0, 6).join(' · ')}`
+        )
+      );
+    }
   }
 
   const stats = [
@@ -1249,6 +1271,43 @@ function panelDiff() {
   block('新接管信号', diff.new_takeover_domains, 'add');
   block('新增 IP', diff.new_ip_assets, 'add');
   box.append(grid);
+
+  // 单源证据:来源只有一家、没有第二个源佐证的变化。
+  // 单独列出来而不是并进"新增/消失",是因为它回答的是另一个问题:
+  // 不是"资产变了",而是"某个源今天多报了一条"。混在一起会让用户
+  // 把源侧抖动当成资产变化,第三天开始就无视整个变化列表。
+  const weakNew = diff.weak_new_subdomains || [];
+  const weakGone = diff.weak_removed_subdomains || [];
+  if (weakNew.length || weakGone.length) {
+    const weakBox = el('div', 'diff-box weak');
+    const head = el('h3');
+    head.append(
+      document.createTextNode('单源证据（不计入资产变化）'),
+      el('span', 'n', fmtInt(weakNew.length + weakGone.length))
+    );
+    weakBox.append(head);
+    weakBox.append(
+      el(
+        'div',
+        'count',
+        '这些子域只有一个数据源看到过，别的源跑成功了却没见到它。' +
+          '多半是源侧抖动，不是资产真的出现或消失 —— 所以不算进上面的新增/消失。'
+      )
+    );
+    const mk = (title, items, kind) => {
+      if (!items.length) return;
+      const h = el('div', 'count', `${title} (${items.length})`);
+      const ul = el('ul');
+      items.slice(0, 40).forEach((item) => ul.append(el('li', kind, item)));
+      weakBox.append(h, ul);
+      if (items.length > 40) {
+        weakBox.append(el('div', 'count', `… 其余 ${items.length - 40} 条见导出`));
+      }
+    };
+    mk('单源新增', weakNew, 'add');
+    mk('单源消失', weakGone, 'del');
+    box.append(weakBox);
+  }
   return box;
 }
 

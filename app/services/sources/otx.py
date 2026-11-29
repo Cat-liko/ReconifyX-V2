@@ -14,7 +14,13 @@ from typing import Any
 
 import httpx
 
-from app.services.sources.base import PassiveSource, SourceResult, cap_for, source
+from app.services.sources.base import (
+    PassiveSource,
+    SourceResult,
+    cap_for,
+    rate_limited,
+    source,
+)
 
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
@@ -62,7 +68,7 @@ class OtxSource(PassiveSource):
                 )
                 if resp.status_code == 429:
                     # 实测匿名配额就是卡在这一步:正文是要求鉴权的 JSON,不是数据
-                    return r.finalize(False, "rate-limited (429)")
+                    return rate_limited(r, resp)
                 if resp.status_code in (401, 403):
                     return r.finalize(False, f"access denied ({resp.status_code})")
                 resp.raise_for_status()

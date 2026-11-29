@@ -18,6 +18,9 @@
 顺序:按模块名升序 import,保证注册顺序稳定 —— 输出与 diff 都依赖这一点。
 """
 
+#: `state` 不是数据源,但它是同一个 PyInstaller 风险面的一部分(见上面那段说明):
+#: 显式 import 才能保证"冷却状态"这个模块也被打进 exe。少打进去的后果是所有源
+#: 永远处于"现在就能跑"的状态 —— 而且没有任何报错。
 from app.services.sources import (  # noqa: F401  (import 是为了触发 @source 注册)
     anubis,
     binaryedge,
@@ -27,6 +30,7 @@ from app.services.sources import (  # noqa: F401  (import 是为了触发 @sourc
     rapiddns,
     securitytrails,
     shodan,
+    state,  # noqa: F401
     threatminer,
     urlscan,
     virustotal,
@@ -62,6 +66,8 @@ __all__ = [
     "urlscan",
     "virustotal",
     "wayback",
+    # 429 冷却状态(不是数据源,但必须一起打包,见上)
+    "state",
     # 契约与工具函数
     "PassiveSource",
     "SourceResult",
