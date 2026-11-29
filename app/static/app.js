@@ -1199,7 +1199,13 @@ function panelSources(job) {
       ['数据源', '状态', '条数', '备注'],
       sources.map((src) => [
         { text: src.name, cls: 'mono' },
-        src.ok ? pill('ok', 'ok') : pill('失败', 'critical'),
+        // 三态:ok / 跳过 / 失败。"跳过"=这一轮没发请求(没配 key 或在 429 冷却),
+        // 与"跑了但坏了"是两件事 —— 画成同一个红叉会把人赶到去关掉好源。
+        src.ok
+          ? pill('ok', 'ok')
+          : src.skipped
+            ? pill('跳过', 'warning')
+            : pill('失败', 'critical'),
         fmtInt(src.count),
         { text: src.detail || '-', cls: 'mono' },
       ]),
@@ -1271,6 +1277,18 @@ function panelDiff() {
   block('新接管信号', diff.new_takeover_domains, 'add');
   block('新增 IP', diff.new_ip_assets, 'add');
   box.append(grid);
+
+  // 旧版本写的基线没有证据强度。这时"消失"那一栏分不清真消失与源侧抖动 ——
+  // 不说破的话,升级后第一次对比会被当成一次资产暴跌。
+  if (diff.weakness_known === false) {
+    box.append(
+      el(
+        'div',
+        'empty',
+        '上次的快照是旧版本写的（没有证据强度），这次的「消失」无法区分真消失与源侧抖动。'
+      )
+    );
+  }
 
   // 单源证据:来源只有一家、没有第二个源佐证的变化。
   // 单独列出来而不是并进"新增/消失",是因为它回答的是另一个问题:

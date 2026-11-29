@@ -1,0 +1,178 @@
+"""扫描 → 历史快照 → 差异:给 CLI / 定时任务用的一条龙。
+
+为什么需要这个模块
+------------------
+WebUI 里这条路是分三段走的:POST /scan 建 job → job 完成后
+`_finalize_completed` 写历史 → GET /scan/{id}/diff 现算差异。三段之间靠 job 串起来。
+
+CLI 没有 job。而"变化监控"这件事在运维现场就是**一条计划任务命令**:
+每天跑一次,有新东西就以非零退出码告诉调度器。所以 CLI 这条路必须自己把三段
+接起来,否则:
+
+    - `reconifyx scan x` 不写历史 → 永远没有基线 → 永远没有"变化";
+    - 没有 `diff` 子命令 → 想知道变化必须起一个常驻 WebUI;
+    - 退出码恒为 0 → 计划任务无法区分"什么都没有"和"多了 12 个子域"。
+
+1.1.3 之前这三条全部成立。这个模块就是把它们补上,而且**不引入守护进程**:
+一条命令跑一次,跑完就退出,交给系统的 cron / 任务计划去重复。
+
+为什么不塞进 `app/main.py`
+--------------------------
+`main.py` 已经 1300 行,且承担 HTTP 层。这里全是"进程内的编排 + 落库",
+与请求生命周期无关,放在服务层能被 CLI 直接复用,也方便单测(不需要起 FastAPI)。
+"""
+
+import logging
+import time
+import uuid
+from typing import Any, Dict, Optional, Sequence, Tuple
+
+from app.core import history as history_module
+from app.services import diff_service
+
+logger = logging.getLogger("reconifyx.monitor")
+
+
+def _new_job_id() -> str:
+    """CLI 扫描的 job_id。
+
+    前缀刻意用 `cli-`:数据库里一眼能看出这条基线是命令行跑的还是网页跑的,
+    排查"为什么网页上没有这次记录"时省一次翻日志。
+    """
+    return f"cli-{uuid.uuid4().hex[:12]}"
+
+
+async def open_store(settings: Any):
+    """拿到可用的历史库(必要时 init 一次)。
+
+    幂等:WebUI 已经 init 过就直接还回去。失败只返回一个未就绪的 store,
+    调用方按"没有历史"处理 —— 历史是增强,它挂了不能拦住一次扫描。
+    """
+    store = history_module.HistoryStore(
+        path=settings.HISTORY_DB_PATH,
+        enabled=settings.HISTORY_ENABLED,
+        max_per_domain=settings.HISTORY_MAX_SCANS_PER_DOMAIN,
+    )
+    await store.init()
+    return store
+
+
+async def scan_with_baseline(
+    domain: str, plan: str = "Basic", *, settings: Any = None, store: Any = None
+) -> Dict[str, Any]:
+    """扫描一次、写快照、并返回本次相对上次的差异。
+
+    返回 dict(而不是元组):调用方要用到的东西已经有六七个,位置参数会让
+    "第 4 个是什么"变成每次都要翻签名的问题。
+    """
+    from app.main import scan_domain
+    from app.main import settings as api_settings
+
+    settings = settings or api_settings
+    started = time.time()
+    domain_key, plan_norm, data, degraded, sources = await scan_domain(domain, plan)
+    finished = time.time()
+
+    job_id = _new_job_id()
+    risk = getattr(data, "risk", None)
+    snapshot = diff_service.build_snapshot(
+        domain=domain_key,
+        plan=plan_norm,
+        job_id=job_id,
+        finished_at=finished,
+        result=data,
+        risk_score=int(getattr(risk, "risk_score", 0) or 0),
+        degraded=bool(degraded),
+    )
+
+    owns_store = store is None
+    store = store if store is not None else await open_store(settings)
+    history_on = bool(getattr(store, "enabled", False))
+    previous: Optional[Dict[str, Any]] = None
+    try:
+        # 先在写之前取基线。虽然 `previous()` 会按 job_id 排除本次,
+        # 但"读旧、写新"这个顺序没有歧义,以后改查询也不用担心。
+        previous = await store.previous(
+            domain_key, plan_norm, job_id, before=finished
+        )
+        await store.record(snapshot)
+    except Exception:  # noqa: BLE001 - 历史是增强,不能影响扫描本身
+        logger.warning("failed to record baseline for %s", domain_key, exc_info=True)
+    finally:
+        if owns_store:
+            await store.close()
+
+    diff = diff_service.compute_diff(domain_key, previous, snapshot)
+
+    return {
+        "domain": domain_key,
+        "plan": plan_norm,
+        "job_id": job_id,
+        "data": data,
+        "degraded": bool(degraded),
+        "sources": sources,
+        "snapshot": snapshot,
+        "previous": previous,
+        "diff": diff,
+        "history_enabled": history_on,
+        "started_at": started,
+        "finished_at": finished,
+    }
+
+
+def strong_changes(diff: Any) -> Dict[str, Sequence[str]]:
+    """差异里"值得叫醒人"的那几项(弱证据不算)。
+
+    这里的取舍就是 1.1.2 那个单源证据机制的目的:一个源抖一下就会让主机"出现"
+    又"消失",如果这也算变化,计划任务会在第一周就被人关掉。
+    """
+    if diff is None:
+        return {}
+    return {
+        "new_subdomains": list(getattr(diff, "new_subdomains", []) or []),
+        "removed_subdomains": list(getattr(diff, "removed_subdomains", []) or []),
+        "new_live_urls": list(getattr(diff, "new_live_urls", []) or []),
+        "new_takeover_domains": list(getattr(diff, "new_takeover_domains", []) or []),
+        "new_ip_assets": list(getattr(diff, "new_ip_assets", []) or []),
+    }
+
+
+def has_new_assets(diff: Any) -> bool:
+    """有没有**新增**(不含消失)。退出码只对"多出来的东西"敏感。
+
+    为什么只看新增:"资产消失"有一半是对方下线/迁移,属于正常运维;而"多了一个
+    子域/一条接管信号"是必须当天看一眼的事。把两者混成一个退出码,会让本来
+    该处理的那次淹没在噪声里。想连消失一起看,用 `diff` 子命令的人读输出。
+    """
+    if diff is None:
+        return False
+    return bool(
+        getattr(diff, "new_subdomains", None)
+        or getattr(diff, "new_live_urls", None)
+        or getattr(diff, "new_takeover_domains", None)
+        or getattr(diff, "new_ip_assets", None)
+    )
+
+
+async def diff_latest(
+    domain: str, plan: str = "Basic", *, settings: Any = None
+) -> Tuple[Optional[Any], int]:
+    """不算扫描:直接拿库里最近两次快照做差异(供 `reconifyx diff`)。
+
+    返回 ``(diff, 现有快照数)``。快照数用于区分两种"没有差异":
+    「从来没跑过」(0)和「只跑过一次,还没有基线」(1)—— 这两种的下一步动作
+    完全不同(去跑一次 vs 再跑一次),所以必须分开告诉用户。
+    """
+    from app.main import settings as api_settings
+
+    settings = settings or api_settings
+    store = await open_store(settings)
+    try:
+        rows = await store.snapshots(domain, plan, limit=2)
+    finally:
+        await store.close()
+
+    if len(rows) < 2:
+        return None, len(rows)
+    current, previous = rows[0], rows[1]
+    return diff_service.compute_diff(domain, previous, current), len(rows)

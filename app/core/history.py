@@ -75,6 +75,16 @@ class HistoryStore:
     def enabled(self) -> bool:
         return self._enabled
 
+    @property
+    def ready(self) -> bool:
+        """库已建好、可读写。
+
+        存在的理由:WebUI 走 lifespan 初始化,CLI 不走。CLI 需要一条"还没 init
+        就先 init"的判据,而去读 `_ready` 这种私有字段是有代价的 —— 它让外部代码
+        与实现细节耦合,以后加个连接池就会静默失效。
+        """
+        return bool(self._enabled and self._ready)
+
     async def init(self) -> None:
         """建库建表。失败只记日志并自我停用,不阻断服务启动。"""
         if not self._enabled:
@@ -89,12 +99,27 @@ class HistoryStore:
 
     def _init_sync(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self._path), check_same_thread=False)
-        # WAL:读写不互相阻塞;NORMAL 同步在"进程崩溃最多丢最后一个事务"与性能间取平衡
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.executescript(_SCHEMA)
-        conn.commit()
+        # timeout 是**另一个进程持有写锁**时的等待上限。默认 5 秒,
+        # 而一次千级子域的扫描写快照可能刚好压在边界上;两个 exe 实例指向同一个
+        # data/ 时更是常态。等久一点,换一个"慢但成功",比丢一行历史划算。
+        conn = sqlite3.connect(str(self._path), check_same_thread=False, timeout=15.0)
+        try:
+            # WAL:读写不互相阻塞;NORMAL 同步在"进程崩溃最多丢最后一个事务"与性能间取平衡。
+            #
+            # 这两条 PRAGMA 是**优化**,不是正确性前提:另一个进程正持写锁时
+            # `journal_mode=WAL` 会抛 "database is locked"。原来的写法是让整个
+            # init 失败 → `_enabled=False` → **历史功能静默消失**,只在 /readyz 里
+            # 看得见。宁可退回默认日志模式接着用,也不要静默关掉一个功能。
+            for pragma in ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=NORMAL"):
+                try:
+                    conn.execute(pragma)
+                except sqlite3.Error as exc:
+                    logger.warning("history: %s failed (%s); continuing", pragma, exc)
+            conn.executescript(_SCHEMA)
+            conn.commit()
+        except Exception:
+            conn.close()
+            raise
         self._conn = conn
 
     async def close(self) -> None:
@@ -106,9 +131,22 @@ class HistoryStore:
             logger.warning("failed to close history db", exc_info=True)
 
     def _close_sync(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        # 拿锁:否则正在写的线程会撞上"已关闭的连接",丢掉的恰好是关停那一瞬间的行。
+        # dns_memory 的 close 一直是这么做的,这里漏了。
+        with self._lock:
+            if self._conn is None:
+                return
+            try:
+                # 把 -wal 合回主库。WAL 模式下**已提交的数据可能还留在 -wal 里**:
+                # 直接拷走 reconifyx.db 会静默丢掉这些历史(实测主库 16KB / wal 107KB)。
+                # 失败不影响关闭本身,只是留给下次打开时重建。
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
 
     # ---------------- 写入 ----------------
 
@@ -155,33 +193,55 @@ class HistoryStore:
     # ---------------- 读取 ----------------
 
     async def previous(
-        self, domain: str, plan: str, exclude_job_id: str
+        self,
+        domain: str,
+        plan: str,
+        exclude_job_id: str,
+        before: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
-        """取该 (domain, plan) 上一次**不同于本次**的完整快照(差异对比的基线)。"""
+        """取该 (domain, plan) 上一次**不同于本次**的完整快照(差异对比的基线)。
+
+        ``before`` 是本次扫描的完成时间。**传它**,别依赖"最新那条":
+        对历史里某一次旧任务调 `/scan/{id}/diff` 时,按 `finished_at DESC` 取到的
+        是**未来**的那次扫描,新增/消失的方向会整体倒置 —— 看起来"多了一个主机",
+        其实是它后来消失了。
+        """
         if not (self._enabled and self._ready):
             return None
         try:
             return await asyncio.to_thread(
-                self._previous_sync, domain, plan, exclude_job_id
+                self._previous_sync, domain, plan, exclude_job_id, before
             )
         except Exception:  # noqa: BLE001
             logger.warning("failed to read previous scan", exc_info=True)
             return None
 
     def _previous_sync(
-        self, domain: str, plan: str, exclude_job_id: str
+        self,
+        domain: str,
+        plan: str,
+        exclude_job_id: str,
+        before: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         if self._conn is None:
             return None
+        sql = "SELECT snapshot FROM scans WHERE domain=? AND plan=? AND job_id<>?"
+        params: list = [domain, plan, exclude_job_id]
+        if before is not None:
+            sql += " AND finished_at < ?"
+            params.append(float(before))
+        sql += " ORDER BY finished_at DESC, id DESC LIMIT 1"
         with self._lock:
-            row = self._conn.execute(
-                "SELECT snapshot FROM scans WHERE domain=? AND plan=? AND job_id<>?"
-                " ORDER BY finished_at DESC, id DESC LIMIT 1",
-                (domain, plan, exclude_job_id),
-            ).fetchone()
+            row = self._conn.execute(sql, tuple(params)).fetchone()
         if row is None:
             return None
-        return json.loads(row[0])
+        payload = json.loads(row[0])
+        # 合法 JSON 但不是对象(`[]`、`123`)时,下游 `previous.get(...)` 会 AttributeError
+        # → 该域的 diff 一直 500,直到下一条好数据进来。坏数据只该毁掉它自己。
+        if not isinstance(payload, dict):
+            logger.warning("ignoring non-object snapshot for %s/%s", domain, plan)
+            return None
+        return payload
 
     async def recent(self, domain: str, limit: int = 20) -> List[Dict[str, Any]]:
         """某域名的历史扫描列表(不含 snapshot 正文),按时间倒序。"""
@@ -192,6 +252,45 @@ class HistoryStore:
         except Exception:  # noqa: BLE001
             logger.warning("failed to list scan history", exc_info=True)
             return []
+
+    async def snapshots(
+        self, domain: str, plan: str, limit: int = 2
+    ) -> List[Dict[str, Any]]:
+        """取最近 N 次扫描的**完整快照**,按时间倒序。
+
+        与 `previous()` 的区别是"谁决定基线":`previous()` 服务的是"刚跑完这一次,
+        对比上一次";而这条是"我没有刚跑完的结果,只想看最近两次之间发生了什么"——
+        `reconifyx diff <domain>` 用的就是它,这样**不必重新扫描**也能看变化,
+        也就不会因为"随手查一下"而多打一轮上游。
+        """
+        if not (self._enabled and self._ready):
+            return []
+        try:
+            return await asyncio.to_thread(self._snapshots_sync, domain, plan, limit)
+        except Exception:  # noqa: BLE001
+            logger.warning("failed to read scan snapshots", exc_info=True)
+            return []
+
+    def _snapshots_sync(self, domain: str, plan: str, limit: int) -> List[Dict[str, Any]]:
+        if self._conn is None:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT snapshot FROM scans WHERE domain=? AND plan=?"
+                " ORDER BY finished_at DESC, id DESC LIMIT ?",
+                (domain, plan, max(1, min(limit, 50))),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            try:
+                payload = json.loads(row[0])
+            except (ValueError, TypeError):
+                # 一行坏数据不该让"看变化"这件事整体失败:跳过它,继续看别的。
+                logger.warning("skipping unreadable snapshot row", exc_info=True)
+                continue
+            if isinstance(payload, dict):
+                out.append(payload)
+        return out
 
     def _recent_sync(self, domain: str, limit: int) -> List[Dict[str, Any]]:
         if self._conn is None:

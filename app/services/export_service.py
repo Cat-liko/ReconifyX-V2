@@ -15,7 +15,12 @@
 import csv
 import io
 import json
+import logging
+import re
+from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger("reconifyx.export")
 
 #: 支持的导出格式 → (MIME, 扩展名)
 EXPORT_FORMATS = {
@@ -340,8 +345,17 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         lines.append("| 源 | 状态 | 条数 | 备注 |")
         lines.append("|---|---|---|---|")
         for src in sources:
+            # 三态,不是两态:ok / skipped / 失败。
+            # "跳过"(未配 key、或正处 429 冷却)以前会被写成"失败",而冷却本身
+            # 存在的理由就是消除这种假故障 —— 展示层把它写回"失败",等于白做。
+            if src.get("ok"):
+                status = "ok"
+            elif src.get("skipped"):
+                status = "跳过"
+            else:
+                status = "失败"
             lines.append(
-                f"| {_md_cell(src.get('name'))} | {'ok' if src.get('ok') else '失败'} "
+                f"| {_md_cell(src.get('name'))} | {status} "
                 f"| {src.get('count', 0)} | {_md_cell(src.get('detail')) or '-'} |"
             )
         lines.append("")
@@ -388,3 +402,55 @@ def suggested_filename(payload: Dict[str, Any], fmt: str) -> str:
     # 去掉首尾的 "." 与 "_":既避免生成隐藏文件(. 开头),也避免 ".." 这种名字
     safe = "_".join(part for part in safe.strip("._").split("_") if part)[:80] or "result"
     return f"{safe}_{plan or 'scan'}_{stamp}.{ext}"
+
+
+#: 本工具自己写出的结果文件名长什么样。
+#:
+#: 两种形态都要覆盖(它们是历史原因造成的两种命名,谁都没错,只是没统一):
+#:   API:  ``example.com_Basic_20260101_120000_ab12cd34.json``(末尾 8 位 job_id)
+#:   CLI:  ``example.com_Basic_20260101_120000.json``
+#:
+#: 清理只认这个模式 —— 在 `res/` 里放东西的人可能放任何东西,
+#: 而"我删了用户一个文件"是那种无法挽回的错。
+_RESULT_NAME_RE = re.compile(r"_\d{8}_\d{6}(_[0-9a-f]{8})?\.json$")
+
+
+def prune_results(out_dir: Any, keep: int) -> List[Path]:
+    """结果目录只保留最近 ``keep`` 个文件,返回被删掉的路径。
+
+    ``keep <= 0`` 表示不清理。只动严格匹配 :data:`_RESULT_NAME_RE` 的普通文件:
+    子目录、用户自己放的文件、临时文件一律不碰。任何一步失败都只是少删一个,
+    绝不抛异常 —— 清理是卫生工作,不是扫描的一部分。
+    """
+    if not keep or keep <= 0:
+        return []
+    try:
+        directory = Path(out_dir)
+        candidates = [
+            path
+            for path in directory.iterdir()
+            if path.is_file() and _RESULT_NAME_RE.search(path.name)
+        ]
+    except OSError:
+        return []
+    if len(candidates) <= keep:
+        return []
+
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    candidates.sort(key=_mtime, reverse=True)  # 新的在前
+    removed: List[Path] = []
+    for path in candidates[keep:]:
+        try:
+            path.unlink()
+            removed.append(path)
+        except OSError:
+            logger.debug("could not prune %s", path)
+    if removed:
+        logger.info("pruned %d old result file(s) from %s", len(removed), out_dir)
+    return removed
+

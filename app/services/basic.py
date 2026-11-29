@@ -605,7 +605,11 @@ async def discover(
     # 但必须让用户看见 —— 他写进 PASSIVE_EXTRA_SOURCES 的名字被静默忽略,
     # 是那种几个月后才发现"原来一直没跑"的坑。
     for name, reason in missing_sources:
-        health.append(SourceHealth(name=name, ok=False, count=0, detail=f"skipped: {reason}"))
+        health.append(
+            SourceHealth(
+                name=name, ok=False, skipped=True, count=0, detail=f"skipped: {reason}"
+            )
+        )
 
     # 冷却中的源同样要"看得见":用户明明配了它,这次却没数据 ——
     # 只写日志的话,他会以为这个源坏了,然后去关掉整层冗余。
@@ -617,6 +621,8 @@ async def discover(
             SourceHealth(
                 name=name,
                 ok=False,
+                skipped=True,
+                cooldown_seconds=float(remaining),
                 count=0,
                 detail=(
                     f"skipped: cooling down for {_human_seconds(remaining)}"

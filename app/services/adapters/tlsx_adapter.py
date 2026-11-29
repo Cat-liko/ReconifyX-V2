@@ -16,13 +16,19 @@
 
 坑
 --
-1. **`port` 是字符串 `"443"`**（naabu 的同名字段是数字）。用统一转换函数，别直接
+1. **`route` 必须是 `ACTIVE`，不是 `DNS`**（1.1.3 修正）。它虽然只吐 TLS 元数据，
+   但拿元数据的方式是**对目标的 443 端口做一次完整 TCP + TLS 握手**。归到 DNS 档
+   的后果是：`ADAPTER_ACTIVE_ENABLED` 与 allowlist 两道闸都不检查，默认配置下
+   对任何域名都会握手 —— 也就是"三保险全开仍能对任意目标发 TCP"。
+   归 ACTIVE 之后它需要 `ADAPTER_ROUTE=active/both` + 授权清单命中才跑；这是对的，
+   因为"发一次握手"就是主动行为，不该因为"结果只是元数据"而豁免。
+2. **`port` 是字符串 `"443"`**（naabu 的同名字段是数字）。用统一转换函数，别直接
    塞进 int 字段。
-2. `subject_an` 是数组，`subject_org` 也是数组，`fingerprint_hash` 是嵌套对象。
-3. **不加 `-u/-l` 时会进入 Certificate Transparency 火 hose 模式**，永远刷日志
+3. `subject_an` 是数组，`subject_org` 也是数组，`fingerprint_hash` 是嵌套对象。
+4. **不加 `-u/-l` 时会进入 Certificate Transparency 火 hose 模式**，永远刷日志
    不返回（官方 README 明说 `-ctl` 是无输入时的默认）。我们总是先写 `-l` 文件，
    这条坑因此不会触发 —— 但值得记下来，是"wrapper 必须约束输入"的教科书案例。
-4. `-cert` / `-tc` 会把 PEM 整张证书塞进输出，输出膨胀几十倍。除非要原始证书，
+5. `-cert` / `-tc` 会把 PEM 整张证书塞进输出，输出膨胀几十倍。除非要原始证书，
    永远不加。
 """
 
@@ -41,7 +47,8 @@ from app.services.adapters.registry import register
 class TlsxAdapter(BaseAdapter):
     name = "tlsx"
     capability = Capability.TLS
-    route = Route.DNS
+    #: 443 端口的 TCP + TLS 握手 —— 属主动路线，见模块文档第 1 条坑。
+    route = Route.ACTIVE
     binary = "tlsx"
     priority = 80
     plans = ("pro", "ultra")

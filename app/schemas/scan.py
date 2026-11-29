@@ -59,6 +59,19 @@ class SourceHealth(BaseModel):
     ok: bool = Field(..., description="是否成功返回数据")
     count: int = Field(0, description="该源贡献的原始主机名条数")
     detail: str = Field("", description="失败原因 / 备注(如 timeout、rate-limited)")
+    skipped: bool = Field(
+        False,
+        description=(
+            "True=这一轮根本没发请求(未配 key,或正处于 429 冷却期)。"
+            "它与 ok=False 是两件事:前者是没轮到它,后者是它跑了但坏了。"
+            "所有人类可读的输出(报告 / CLI / UI)必须把两者画得不一样 ——"
+            "把正常休息的源显示成失败,是冗余源上线后最容易发生的误判:"
+            "运维会去关掉一个其实好好的源。"
+        ),
+    )
+    cooldown_seconds: float = Field(
+        0.0, description="距冷却结束还有多少秒;0 表示不在冷却中"
+    )
 
 
 class ScanInfo(BaseModel):
@@ -612,7 +625,20 @@ class ScanDiff(BaseModel):
     )
     weak_removed_subdomains: List[str] = Field(
         default_factory=list,
-        description="本次消失、但上次也只有一个源看到的子域(弱证据消失,不值得报警)",
+        description=(
+            "本次消失、但上次也只有一个源看到的子域(弱证据消失,不值得报警)。"
+            "`weakness_known=false` 时这一栏必然是空的 —— 不是没有弱消失,"
+            "而是上次的快照没记证据强度,分不出来。"
+        ),
+    )
+    weakness_known: bool = Field(
+        True,
+        description=(
+            "上次的快照里有没有证据强度信息(1.1.2 起才记录 single_source_subdomains)。"
+            "false 表示这次比的是升级前的旧快照:消失的主机全部落进 removed_subdomains,"
+            "无法区分真消失与源侧抖动。读者必须知道这一点 —— "
+            "否则升级后第一次对比会被当成一次资产暴跌。"
+        ),
     )
     new_live_urls: List[str] = Field(default_factory=list, description="本次新上线的 URL")
     removed_live_urls: List[str] = Field(default_factory=list, description="本次不再存活的 URL")

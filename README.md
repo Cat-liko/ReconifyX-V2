@@ -71,8 +71,13 @@ Ultra 与 Pro 的结果还能和该域名的上一次扫描做**差异对比**�
 | 路线 | 说明 | 工具 |
 |---|---|---|
 | **被动** `passive` | 一个包都不打目标，只查第三方数据源 | subfinder、amass、assetfinder、findomain、gau、theHarvester、SpiderFoot |
-| **解析** `dns` | 只打 DNS（查询目标的权威 NS） | dnsx、tlsx（证书 SAN 反推隐藏子域） |
-| **主动** `active` | TCP/UDP 直连目标主机 | httpx、naabu、nmap、whatweb、wafw00f、katana、nuclei（仅 takeover 模板）、subjack、gowitness、Sn1per |
+| **解析** `dns` | 只发 DNS 查询（查询目标的权威 NS），无 wordlist | dnsx |
+| **主动** `active` | TCP/UDP 直连目标主机 | httpx、naabu、nmap、whatweb、wafw00f、katana、nuclei（仅 takeover 模板）、subjack、gowitness、Sn1per、tlsx（443 握手取证书 SAN） |
+
+> `tlsx` 在 1.1.3 从"解析"挪到了"主动"：它拿 SAN 的方式是**对 443 做 TCP + TLS 握手**，
+> 不是 DNS 查询。归错档的后果是它把授权闸整个绕过去了。代价是默认
+> `ADAPTER_ROUTE=passive` 时它不跑；要 TLS SAN 扩张请用 `--route both`
+> 且目标在授权清单内（Pro/Ultra 的内置 TLS 情报不受影响，那个走同一道闸）。
 
 ```bash
 reconifyx tools                            # 哪些工具就绪、哪些没装、怎么装
@@ -89,6 +94,9 @@ reconifyx scan example.com --no-sources    # 只跑 1.0 的三个被动源
 - **主动扫描默认开，但只打授权域**：`ADAPTER_ACTIVE_SCOPE=allowlist`，出厂清单只含
   官方公开测试靶（`scanme.nmap.org` / `scanme.sh`）与 RFC 保留域，
   所以默认状态下**一个主动请求都打不到真实业务系统**；要扫自己的服务器必须显式授权；
+- **这道闸管的是"向目标发出的 HTTP/TCP"**，不只是外部工具：1.1.3 起 Pro/Ultra 的
+  自研探活、TLS 握手、接管正文抓取一起受它约束。DNS 查询（CT、`dnsx`、SPF/DMARC）
+  不在闸内 —— 它与"在浏览器里访问一下这个域名"同级，拦不住也不该由本工具拦；
 - **三态降级**：把"没装"(skipped) / "跑了但不可信"(degraded) / "正常" 分开，不让
   "没装工具"污染 `degraded` 这个信号；未授权的主动工具同样是 skipped；
 - **同名不同程序**：PATH 上的 `httpx` 可能是 Python 的 httpx 包，适配层用版本指纹
@@ -158,6 +166,38 @@ reconifyx scan corp.example.com --revoke legacy.corp.com
 （上游可以给任意大的数，而"这个源被锁一天"只会让人关掉整层冗余）。
 
 
+## 让监控自己跑起来（1.1.3）
+
+1.1.2 把"变化"判对了，但它只在网页里看得到：`reconifyx scan` 不写历史、没有 diff 子命令、
+退出码恒为 0。而运维现场的"监控"就是**一条计划任务命令**。
+
+```bash
+# 扫一次。第一次是基线，之后每次都会打印「变化」并且自动写进历史库。
+reconifyx scan corp.example.com --fail-on-new
+
+# 有新增（子域 / 存活 / 接管信号 / IP）就退出 3；什么都没有是 0；出错是 1。
+#   Windows 任务计划 / cron / CI 都能直接用它：
+#     schtasks /create /tn ReconifyX /tr "reconifyx scan corp.example.com --fail-on-new" ...
+#   退出码 3 表示"跑完了，多了东西，去看看" —— 不是失败。
+
+# 只看变化，不重新扫描（读本地 SQLite，~1 秒，零网络请求）
+reconifyx diff corp.example.com
+reconifyx diff corp.example.com --json - | jq '.diff.new_subdomains'
+```
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 正常（含"没有变化"） |
+| 1 | 出错 / 数据源降级 |
+| 2 | 用法错误 |
+| 3 | 有新增（仅 `--fail-on-new`） |
+
+为什么单开一个 3：用 1 表示"有变化"最省事，也最坏 —— 调度器会把它标成任务失败，
+几天之后真正的失败和正常的变化看起来一模一样。
+
+`res/` 下每次扫描的 JSON 现在有保留期（`RESULT_MAX_FILES`，默认 200，0 = 不清理）。
+此前只写不删，而 job 只活 10 分钟：磁盘一直在长，网页上早就打不开了。
+
 ## 不只是网页
 
 ```bash
@@ -166,15 +206,22 @@ reconifyx scan example.com                 # Basic,最快
 reconifyx scan example.com -p ultra        # 全家桶
 reconifyx scan example.com --json out.json --csv out.csv --md report.md -q
 
-# 2) 只看 DNS(不跑子域名发现,几百毫秒)
+# 2) 变化监控(不重扫,读历史)
+reconifyx diff example.com
+
+# 3) 只看 DNS(不跑子域名发现,几百毫秒)
 reconifyx dns example.com
 
-# 3) WebUI + HTTP API
+# 4) WebUI + HTTP API
 reconifyx serve --port 8000
 ```
 
 CLI 与 API 共享同一条管线函数,所以缓存、并发上限、降级语义完全一致 —— CLI 刚扫过的
 域名,接着用 API 查会直接命中缓存。
+
+`.env`、`data/`、`res/` 都锚定在 **exe 所在目录**（源码运行时是仓库根），不跟随当前
+工作目录。此前用任务计划启动（CWD = `C:\Windows\System32`）会读不到 `.env`、
+把数据库写到系统目录，而且不报错。`serve` 启动时会把这四个路径打出来。
 
 `--json -` 可以把结果写到 stdout,直接接进 `jq` / CI 管道。退化为"骨干源全挂"时
 CLI 默认返回非零退出码（`--allow-degraded` 可放行），方便 CI 感知数据不可信。

@@ -178,8 +178,15 @@ def _plan_cache_key(domain_key: str, plan_norm: str) -> str:
     return domain_key
 
 
-def _probe_coverage_note(total: int, complete: bool) -> str:
-    """探活覆盖度的英文人读说明(始终带上限 cap,截断时给出跳过数)。"""
+def _probe_coverage_note(total: int, complete: bool, blocked: str = "") -> str:
+    """探活覆盖度的英文人读说明(始终带上限 cap,截断时给出跳过数)。
+
+    ``blocked`` 非空表示**这一轮根本没探活**(未授权 / 主动扫描被关掉)。它必须
+    走单独一句,不能落进"Partial coverage"——那会让人以为探了但被 cap 截断,
+    于是去调大 cap,而真正该做的是加授权。
+    """
+    if blocked:
+        return f"Active probing skipped: {blocked}"
     cap = settings.PRO_MAX_PROBE_TARGETS
     if complete:
         return f"Full coverage: probed all {total} targets (cap {cap})."
@@ -314,15 +321,28 @@ async def _run_pro_discovery(domain_key: str):
 
     时效关键:探活(HTTP)与邮件审计(DNS)彼此独立,用 asyncio.gather 并发跑 ——
     HTTP 的网络等待与 DNS 的等待完全重叠,不串行累加。
+
+    授权闸(1.1.3):探活是**本工具自己发的 HTTP 包**,不走外部工具适配器,
+    所以它必须在这里单独判一次 —— 否则 `ADAPTER_ACTIVE_SCOPE=off` 只挡住了
+    装了的外部工具,挡不住探活。邮件审计走 DNS TXT,不属于这道闸(见 scope.py)。
     """
     base, degraded, sources = await _ensure_discovery(domain_key)
 
     probe_targets = base.subdomains if base.subdomains else [domain_key]
+    allowed, blocked = adapter_scope.active_verdict(settings, domain_key)
 
-    (live_assets, probe_complete), email_report = await asyncio.gather(
-        probe_service.probe_liveness(probe_targets, settings),
-        audit_service.audit_email_security_full(domain_key, base.subdomains, settings),
-    )
+    if allowed:
+        (live_assets, probe_complete), email_report = await asyncio.gather(
+            probe_service.probe_liveness(probe_targets, settings),
+            audit_service.audit_email_security_full(domain_key, base.subdomains, settings),
+        )
+    else:
+        # 一个 HTTP 包都不发。但报告里必须留下**为什么** —— 只给空清单的话,
+        # 用户看到的是"Pro 跑了但 0 个存活",会去查网络、查工具装没装。
+        live_assets, probe_complete = [], False
+        email_report = await audit_service.audit_email_security_full(
+            domain_key, base.subdomains, settings
+        )
 
     # 外部工具主动增强:技术指纹 / 端口 / TLS SAN 扩张 / 历史 URL / OSINT。
     # `live_assets` 是本次新造的对象,可以就地补 `tech`;`base.enrichment` 来自缓存,
@@ -352,7 +372,7 @@ async def _run_pro_discovery(domain_key: str):
         total_live=len(live_assets),
         live_assets=live_assets,
         probe_complete=probe_complete,
-        probe_note=_probe_coverage_note(len(probe_targets), probe_complete),
+        probe_note=_probe_coverage_note(len(probe_targets), probe_complete, blocked),
         email_audit=email_report,
     )
     data.risk = risk_service.assess(data)
@@ -373,13 +393,24 @@ async def _run_ultra_discovery(domain_key: str):
     base, degraded, sources = await _ensure_discovery(domain_key)
 
     probe_targets = base.subdomains if base.subdomains else [domain_key]
+    allowed, blocked = adapter_scope.active_verdict(settings, domain_key)
 
-    probe_result, email_report, cname_fanout = await asyncio.gather(
-        probe_service.probe_liveness_with_bodies(probe_targets, settings),
-        audit_service.audit_email_security_full(domain_key, base.subdomains, settings),
-        takeover_service.fanout_cname(domain_key, base.subdomains, settings),
-    )
-    live_assets, probe_bodies, probe_complete = probe_result
+    if allowed:
+        probe_result, email_report, cname_fanout = await asyncio.gather(
+            probe_service.probe_liveness_with_bodies(probe_targets, settings),
+            audit_service.audit_email_security_full(domain_key, base.subdomains, settings),
+            takeover_service.fanout_cname(domain_key, base.subdomains, settings),
+        )
+        live_assets, probe_bodies, probe_complete = probe_result
+    else:
+        # 未授权:不发 HTTP。但 CNAME 扇出与邮件审计都是纯 DNS,照跑 ——
+        # 接管检测的"悬空 CNAME"判定本来就只依赖 DNS,缺的只是正文指纹确认。
+        # 用空 bodies 继续 assemble,报告里仍然会列出悬空指向,只是不写"已确认"。
+        email_report, cname_fanout = await asyncio.gather(
+            audit_service.audit_email_security_full(domain_key, base.subdomains, settings),
+            takeover_service.fanout_cname(domain_key, base.subdomains, settings),
+        )
+        live_assets, probe_bodies, probe_complete = [], {}, False
 
     takeover_report = takeover_service.assemble_takeover(
         cname_fanout, probe_bodies, settings
@@ -414,7 +445,7 @@ async def _run_ultra_discovery(domain_key: str):
         total_live=len(live_assets),
         live_assets=live_assets,
         probe_complete=probe_complete,
-        probe_note=_probe_coverage_note(len(probe_targets), probe_complete),
+        probe_note=_probe_coverage_note(len(probe_targets), probe_complete, blocked),
         email_audit=email_report,
         takeover=takeover_report,
     )
@@ -662,6 +693,11 @@ async def _save_result(job: Job) -> None:
             return
         path = await asyncio.to_thread(_write_text_atomic, out_dir, fname, text)
         job.saved_path = str(path)
+        # 落盘之后顺手做一次保留期清理。放在 to_thread 里:删一堆文件是同步 IO,
+        # 不能挂在事件循环上。失败只记日志 —— 清理是卫生工作,不影响这次扫描。
+        await asyncio.to_thread(
+            export_service.prune_results, out_dir, settings.RESULT_MAX_FILES
+        )
     except Exception:  # noqa: BLE001 - 落盘失败不阻塞扫描结果,但要留痕
         logger.warning("failed to save result for job %s", job.job_id, exc_info=True)
 
@@ -1208,7 +1244,9 @@ async def scan_diff(job_id: str):
         risk_score=int(getattr(risk, "risk_score", 0) or 0),
         degraded=bool(job.degraded),
     )
-    previous = await history.previous(job.domain_key, job.plan, job.job_id)
+    previous = await history.previous(
+        job.domain_key, job.plan, job.job_id, before=job.finished_at
+    )
     return diff_service.compute_diff(job.domain_key, previous, current)
 
 

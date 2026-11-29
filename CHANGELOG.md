@@ -3,6 +3,71 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.3] - 2026-11-29
+
+**让"说过的话"变成真的**：这一版没有加新功能，修的是三处"文档说了、行为没做到"的
+不一致，外加把"变化监控"这条路补完 —— 1.1.2 之前它只能在一个常驻 WebUI 里走完。
+
+1. **授权闸装错了层**：`base._gate_reason` 只认 `Route.ACTIVE`，而 Pro/Ultra 的
+   自研探活（HTTP GET + TLS 握手）根本不走适配器。于是 `ADAPTER_ACTIVE_SCOPE=off`
+   只挡住了装了的外部工具，挡不住探活 —— 报告里同时印着 `authorized=false` 和
+   "active scanning disabled by policy"，而每个子域都收到了 HTTP 请求。
+   README「只打授权域」与 `ADAPTERS.md`「默认配置打不到任何真实业务系统」
+   在此之前**都不成立**。
+2. **冷却中的源被画成"失败"**：三处渲染（报告 / CLI / WebUI）只读 `ok`，
+   于是一个正常的 429 冷却在报告里是"失败"。冷却本来就是为了消除这种假故障。
+3. **监控只能靠网页**：`reconifyx scan` 不写历史、没有 `diff` 子命令、退出码恒为 0，
+   所以 cron / 任务计划这条最自然的监控路径走不通。
+
+### Added
+
+- **`reconifyx diff <domain>`**：读本地历史库，对比最近两次扫描，**不发起任何网络请求**。
+  没有记录 / 只有一次记录 / 有两次记录，三种情况给三种不同的下一步提示。
+- **`--fail-on-new`**（`scan` 与 `diff` 都有）：有**新增**资产时退出码 **3**。
+  单源证据不算新增（见 1.1.2 的强弱分流）。数据源降级时仍然返回 1 ——
+  不完整的数据不该用来判断变化。
+- **CLI 扫描自动写历史快照**：`reconifyx scan` 现在会留下基线，job_id 前缀 `cli-`，
+  数据库里一眼能看出这条是命令行跑的。此前只有 WebUI 的 job 会写。
+- **`RESULT_MAX_FILES`**（默认 200，0 = 不清理）：`res/` 按修改时间保留最近 N 个文件。
+  它原先只写不删，而 job 只活 10 分钟 —— 磁盘一直在长，网页上早就打不开了。
+  只删严格符合本工具命名规则的文件，`res/` 里用户自己的东西不动。
+- **`ScanDiff.weakness_known`**：上次快照是 1.1.2 之前的版本时（没有证据强度），
+  明确的"判不了"标记。CLI 与 WebUI 都会提示，不再把一次升级后的首次对比
+  显示成资产暴跌。
+- **`SourceHealth.skipped` / `cooldown_seconds`**：把"没轮到它"与"它跑了但坏了"
+  在数据层分开，供所有渲染点使用。
+- **`serve` 启动时打印基准目录 / 配置文件 / 数据目录 / 结果目录**；CLI `diff` 与
+  `scan --fail-on-new` 的退出码写进 `--help` 的 epilog。
+
+### Changed
+
+- **授权判定提到阶段入口**：新增 `scope.active_verdict()`，Pro/Ultra 开头判一次，
+  不通过就连自研探活一起停（CNAME 扇出与邮件审计是纯 DNS，照旧跑，报告里写明原因）。
+  `base._gate_reason` 保留为第二道，防绕过管线直接调 `adapter.run()`。
+- **`tlsx` 从 `Route.DNS` 改为 `Route.ACTIVE`**：它获取 SAN 的方式是对 443 做
+  **TCP + TLS 握手**，不是 DNS 查询。归到 DNS 档的后果是两道闸全绕过。
+  代价：默认 `ADAPTER_ROUTE=passive` 时它不再自动跑；要 TLS SAN 扩张请设
+  `ADAPTER_ROUTE=both` 且目标在授权清单内。
+- **报告里的 `active_scope` 当场重算**：Pro/Ultra 的 enrichment 是从 Basic 缓存深拷贝的，
+  `checked_on` 可能已经是 12 小时前的日期，而清单条目可能在这期间过期。
+- **相对路径改为锚定基准目录**：`.env` / `data/` / `res/` 现在挂在
+  `app.core.config.base_dir()`（exe 所在目录；源码运行时是仓库根），不再跟随 CWD。
+  此前双击、快捷方式、任务计划（CWD=System32）会得到三份不同的配置与历史。
+- **`HistoryStore`**：`previous()` 新增 `before` 参数（只取更早的快照 —— 否则对历史里的
+  旧任务做对比会拿到"未来"的基线，新增/消失方向整体倒置）；`close()` 现在会拿锁并
+  `wal_checkpoint(TRUNCATE)`（WAL 模式下已提交的数据可能还留在 `-wal` 里，直接拷
+  `reconifyx.db` 会静默丢历史）；`PRAGMA journal_mode=WAL` 失败不再让整个历史库自我停用。
+- **CLI 数据源摘要**：`ok / skip / fail` 三态；`tools` 的「在用 N 个」不再把冷却中的源
+  算进去，并单独列出冷却中的源与剩余时间。
+
+### Fixed
+
+- 冷却状态里一条手改坏的 `until` 值会让 `float()` 抛异常 → 整次写入失败 → 被
+  `debug` 吞掉 → **冷却对所有源永久失效且零信号**。现在逐条处理，坏一条只丢一条。
+- 快照是合法 JSON 但不是对象（`[]`）时，`previous.get(...)` 会让该域的 diff
+  持续 500。现在跳过坏行，按"这一轮没有基线"处理。
+- `previous()` 的 `ORDER BY finished_at DESC` 在对比旧任务时取到最新一次快照（见上）。
+
 ## [1.1.2] - 2026-11-29
 
 **让"变化"重新可信**：1.1.1 把被动源从 3 个扩到 15 个解决漏报，却顺手放大了误报 ——

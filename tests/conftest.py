@@ -43,6 +43,11 @@ def _clean_process_state(monkeypatch):
     # ---- 适配层:默认全关,离线,不碰任何外部二进制或本地 SQLite ----
     monkeypatch.setattr(settings, "ADAPTERS_ENABLED", False, raising=False)
     monkeypatch.setattr(settings, "ADAPTER_DNS_MEMORY_ENABLED", False, raising=False)
+    # 历史库默认关掉(1.1.3)。CLI 现在会自动写扫描快照,如果不关,任何跑 `scan`
+    # 的测试都会往仓库里的 data/reconifyx.db 写数据 —— 测试之间互相污染,
+    # 而且会在 git status 里留下一串二进制脏文件。需要历史的测试自己开,
+    # 并且用 tmp_path 当库文件(见 tests/test_monitor.py)。
+    monkeypatch.setattr(settings, "HISTORY_ENABLED", False, raising=False)
 
     from app.services.adapters import dns_memory, locate
 

@@ -68,6 +68,10 @@ def compute_diff(
     # 行为与 1.1.1 完全一致(升级不该让历史对比突然变得更吵或更钝)。
     weak_now = _as_set(current, "single_source_subdomains")
     weak_prev = _as_set(previous, "single_source_subdomains")
+    # 上次那份快照到底有没有证据强度信息?没有的话,"消失"这一栏分不了强弱 ——
+    # 必须让读者知道那是"判不了",而不是"判过了,都是强消失"。
+    # 直接把两种含义画成同一种,升级后的第一次对比会被当成"一夜之间掉了 34 个资产"。
+    weakness_known = "single_source_subdomains" in previous
 
     appeared = cur_sub - prev_sub
     vanished = prev_sub - cur_sub
@@ -80,6 +84,7 @@ def compute_diff(
     return ScanDiff(
         domain=domain,
         baseline=False,
+        weakness_known=weakness_known,
         compared_to_job_id=previous.get("job_id") or None,
         compared_at=_iso(previous.get("finished_at")),
         new_subdomains=_clamp(appeared - weak_new),

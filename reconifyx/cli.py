@@ -22,10 +22,8 @@ import json
 import os
 import re
 import sys
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
-from uuid import uuid4
 
 from app.core.console import ensure_safe_streams
 
@@ -33,6 +31,11 @@ from app.core.console import ensure_safe_streams
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_USAGE = 2
+#: 扫到了**变化**(仅 --fail-on-new 时)。单独一个码,是为了让计划任务能区分
+#: "跑完了,什么都没变"(0) 与 "跑完了,多了东西,去看一眼"(3)。
+#: 用 1 表示变化是最省事的写法,也是最坏的一种:调度器会把它标成"任务失败",
+#: 于是真正的失败和正常的变化看起来一模一样,几天之后就没人看了。
+EXIT_CHANGED = 3
 
 _PLAN_CHOICES = ("basic", "pro", "ultra")
 
@@ -84,6 +87,19 @@ def _fmt_int(value: Any) -> str:
         return f"{int(value):,}"
     except (TypeError, ValueError):
         return str(value)
+
+
+def _fmt_wait(seconds: Any) -> str:
+    """把"还剩多少秒"写成 45m / 6.0h。冷却时长是可读的运维信息。"""
+    try:
+        left = float(seconds or 0)
+    except (TypeError, ValueError):
+        return "?"
+    if left <= 0:
+        return "0m"
+    if left < 3600:
+        return f"{max(1, int(left // 60))}m"
+    return f"{left / 3600:.1f}h"
 
 
 def _section(title: str, p: _Painter) -> None:
@@ -202,7 +218,15 @@ def _print_summary(
         _section("数据源", p)
         for src in sources:
             ok = bool(getattr(src, "ok", False))
-            mark = p("ok  ", "green") if ok else p("fail", "red")
+            # 三态:ok / skip / fail。"skip" 是这一轮没发请求(未配 key 或在 429 冷却),
+            # 与"跑了但坏了"必须分开画 —— 冷却存在的意义就是别让人把正常休息的源当故障。
+            skipped = bool(getattr(src, "skipped", False))
+            if ok:
+                mark = p("ok  ", "green")
+            elif skipped:
+                mark = p("skip", "yellow")
+            else:
+                mark = p("fail", "red")
             detail = getattr(src, "detail", "") or ""
             print(
                 f"  {mark}  {str(getattr(src, 'name', '?')):<12}"
@@ -211,6 +235,103 @@ def _print_summary(
 
     # ---- 外部工具适配层 ----
     _print_enrichment(result.get("enrichment"), p)
+
+
+#: 变化段里每类最多列几个名字。列表是给人"扫一眼"的,完整数据在 JSON 里。
+_DIFF_PREVIEW = 8
+
+
+def _print_diff(diff: Any, p: _Painter, history_enabled: bool = True) -> None:
+    """打印本次相对上一次的变化。
+
+    分两段画,是因为它们的**后果不同**:上半段是"该看一眼"的强变化,下半段是
+    "知道就行"的弱证据。混在一起打印的结果,是第一周还看,第三周就整体略过 ——
+    而漏掉的那一条往往就在噪声里。
+
+    `diff is None` 时什么都不打印(调用方自己决定要不要提示"没有基线")。
+    """
+    if diff is None:
+        return
+
+    _section("变化", p)
+    if not history_enabled:
+        # 关掉历史库时"永远没有基线"。不点明的话,用户会以为是第一次跑,
+        # 于是反复跑、反复看到同一句话,却始终等不到变化。
+        print(
+            "  "
+            + p(
+                "历史库已关闭(HISTORY_ENABLED=false),本次没有基线,也不会记录变化",
+                "yellow",
+            )
+        )
+        return
+    if getattr(diff, "baseline", False):
+        print("  " + p("首次记录,本次已写入基线;下次扫描后这里会显示变化", "dim"))
+        return
+
+    def bucket(label: str, items: Sequence[Any], level: str = "") -> None:
+        names = [str(item) for item in items or []]
+        if not names:
+            return
+        shown = "、".join(names[:_DIFF_PREVIEW])
+        more = f"… 另有 {len(names) - _DIFF_PREVIEW} 条" if len(names) > _DIFF_PREVIEW else ""
+        head = f"  {label:<10}{len(names):>4}  "
+        print(p(head, level) + p(shown + ("  " + more if more else ""), level or "dim"))
+
+    compared = getattr(diff, "compared_to_job_id", None) or "-"
+    when = getattr(diff, "compared_at", None) or "-"
+    print("  " + p(f"对比对象 {compared} @ {when}", "dim"))
+    if not getattr(diff, "weakness_known", True):
+        print(
+            "  "
+            + p(
+                "⚠ 上次快照是旧版本写的,没有证据强度 —— 下面的「消失」分不清"
+                "真消失与源侧抖动",
+                "yellow",
+            )
+        )
+
+    bucket("新增子域", getattr(diff, "new_subdomains", []))
+    bucket("消失子域", getattr(diff, "removed_subdomains", []))
+    bucket("新增存活", getattr(diff, "new_live_urls", []))
+    bucket("新增 IP", getattr(diff, "new_ip_assets", []))
+    bucket(
+        "新接管信号",
+        getattr(diff, "new_takeover_domains", []),
+        "red" if getattr(diff, "new_takeover_domains", None) else "",
+    )
+
+    weak_new = getattr(diff, "weak_new_subdomains", []) or []
+    weak_gone = getattr(diff, "weak_removed_subdomains", []) or []
+    if weak_new or weak_gone:
+        print()
+        print(
+            "  "
+            + p(
+                f"单源证据:{len(weak_new)} 新增 / {len(weak_gone)} 消失"
+                " —— 只有一个源看到,不计入变化报警(--fail-on-new 不算它)",
+                "dim",
+            )
+        )
+        if weak_new:
+            print("    " + p("新增:" + "、".join(weak_new[:_DIFF_PREVIEW]), "dim"))
+        if weak_gone:
+            print("    " + p("消失:" + "、".join(weak_gone[:_DIFF_PREVIEW]), "dim"))
+
+    total = sum(
+        1
+        for field in (
+            "new_subdomains",
+            "removed_subdomains",
+            "new_live_urls",
+            "new_ip_assets",
+            "new_takeover_domains",
+        )
+        if getattr(diff, field, None)
+    )
+    if not total and not (weak_new or weak_gone):
+        print("  " + p("没有变化", "green"))
+
 
 
 def _print_active_scope(scope_info: Any, p: _Painter) -> None:
@@ -505,7 +626,15 @@ def _do_tools(args: argparse.Namespace) -> int:
         )
 
     # ---- 被动源(1.1.1 的冗余)----
-    ready_passive = [r for r in passive_rows if r["configured"] and r["selected"]]
+    # "在用"只数**这一轮真的会发请求**的源。冷却中的源配着、选着,但一个请求都不发;
+    # 把它们算进"在用",用户看到的 12/15 就是个虚数,而"到底有几个源在替我干活"
+    # 恰恰是他最需要的一个数。
+    cooling = [r for r in passive_rows if r.get("cooldown_seconds")]
+    ready_passive = [
+        r
+        for r in passive_rows
+        if r["configured"] and r["selected"] and not r.get("cooldown_seconds")
+    ]
     pending = [r for r in passive_rows if not r["configured"]]
     default_off = [
         r for r in passive_rows if r["configured"] and not r["selected"]
@@ -515,6 +644,16 @@ def _do_tools(args: argparse.Namespace) -> int:
         f"  被动冗余源 {len(ready_passive)}/{len(passive_rows)} 在用"
         + (f"(未配 key:{', '.join(r['name'] for r in pending[:8])})" if pending else "")
     )
+    if cooling:
+        print(
+            "  "
+            + p(
+                "  冷却中:"
+                + ", ".join(f"{r['name']}({_fmt_wait(r['cooldown_seconds'])})" for r in cooling)
+                + " —— 上游刚限流过,这段时间不发请求;不是故障",
+                "dim",
+            )
+        )
     if default_off:
         print(
             "  "
@@ -570,8 +709,8 @@ def _do_tools(args: argparse.Namespace) -> int:
 def _do_scan(args: argparse.Namespace) -> int:
     _apply_adapter_overrides(args)
 
-    from app.main import build_payload, scan_domain, settings
-    from app.services import export_service
+    from app.main import build_payload, settings
+    from app.services import export_service, monitor_service
 
     p = _Painter(_use_color(args))
 
@@ -587,10 +726,10 @@ def _do_scan(args: argparse.Namespace) -> int:
         )
         return EXIT_USAGE
 
-    started = time.time()
+
     try:
-        domain_key, plan_norm, data, degraded, sources = asyncio.run(
-            scan_domain(args.domain, args.plan)
+        outcome = asyncio.run(
+            monitor_service.scan_with_baseline(args.domain, args.plan)
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -602,22 +741,31 @@ def _do_scan(args: argparse.Namespace) -> int:
         print(f"error: scan failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_ERROR
 
-    finished = time.time()
+    data = outcome["data"]
+    degraded = outcome["degraded"]
+    sources = outcome["sources"]
+    diff = outcome["diff"]
+    finished = outcome["finished_at"]
     payload = build_payload(
-        job_id=f"cli-{uuid4().hex[:12]}",
-        domain_key=domain_key,
-        plan_norm=plan_norm,
+        job_id=outcome["job_id"],
+        domain_key=outcome["domain"],
+        plan_norm=outcome["plan"],
         result=data,
         degraded=degraded,
         sources=sources,
-        created_at=started,
+        created_at=outcome["started_at"],
         finished_at=finished,
-        elapsed_ms=int((finished - started) * 1000),
+        elapsed_ms=int((finished - outcome["started_at"]) * 1000),
     )
+    # 差异一并塞进落盘结果:三个月后翻这份 JSON 的人,最想知道的不是
+    # "当时有多少子域",而是"当时比上一次多了什么"。快照里有集合,但没有结论。
+    if diff is not None:
+        payload["diff"] = diff.model_dump()
 
     # stdout 上有导出内容时,摘要让路(判定已在扫描前做过)
     if not args.quiet and not to_stdout:
         _print_summary(payload, sources, p)
+        _print_diff(diff, p, outcome.get("history_enabled", True))
 
     # ---- 导出 ----
     written: List[Path] = []
@@ -656,6 +804,10 @@ def _do_scan(args: argparse.Namespace) -> int:
             written.append(path)
         except OSError as exc:
             print(f"warning: cannot write {path}: {exc}", file=sys.stderr)
+        # 只在**默认结果目录**里做保留期清理。用户自己用 -o 指的目录不碰:
+        # 那里可能是他的归档盘,清理规则不该由一个安全扫描工具替他决定。
+        if not args.outdir:
+            export_service.prune_results(out_dir, settings.RESULT_MAX_FILES)
 
     if written and not args.quiet:
         _section("已写出", p)
@@ -671,6 +823,73 @@ def _do_scan(args: argparse.Namespace) -> int:
         )
         return EXIT_ERROR
 
+    if getattr(args, "fail_on_new", False) and monitor_service.has_new_assets(diff):
+        # 变化不是失败。用独立退出码,调度器才能把它和"任务出错"分开。
+        if not args.quiet and not to_stdout:
+            print()
+            print(p("  有新增资产(详见上面的「变化」段)", "yellow"))
+        return EXIT_CHANGED
+
+    return EXIT_OK
+
+
+def _do_diff(args: argparse.Namespace) -> int:
+    """`reconifyx diff`:不重新扫描,直接读历史库看最近两次的变化。
+
+    为什么不重扫:看变化这件事应该是**免费的**。如果每次 `diff` 都要打一轮上游,
+    人就会因为"只是想看一下"而消耗配额,SC 之后连真正该跑的那次都没额度了。
+    要新数据就跑 `scan`(它顺便把历史写了)。
+    """
+    from app.core.domain import normalize_domain
+    from app.services import monitor_service
+
+    p = _Painter(_use_color(args))
+    try:
+        domain_key = normalize_domain(args.domain)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    try:
+        diff, count = asyncio.run(
+            monitor_service.diff_latest(domain_key, args.plan)
+        )
+    except Exception as exc:  # noqa: BLE001 - CLI 边界
+        print(f"error: cannot read history: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if diff is None:
+        # 三种"没有差异"的下一步完全不同,所以必须分开说 —— 只回一句
+        # "没有变化"会让用户以为跑过了,其实一次都没跑。
+        if count == 0:
+            print(f"{domain_key}({args.plan})还没有扫描记录。", file=sys.stderr)
+            print(f"先跑一次让它有基线:reconifyx scan {domain_key} -p {args.plan}", file=sys.stderr)
+        else:
+            print(f"{domain_key}({args.plan})只有 1 次记录,还没有可对比的基线。", file=sys.stderr)
+            print(f"再跑一次就可以对比:reconifyx scan {domain_key} -p {args.plan}", file=sys.stderr)
+        return EXIT_OK
+
+    if args.json:
+        body = {"domain": domain_key, "plan": args.plan, "diff": diff.model_dump()}
+        text = json.dumps(body, ensure_ascii=False, indent=2)
+        if args.json == "-":
+            sys.stdout.write(text + "\n")
+        else:
+            try:
+                path = Path(args.json)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text + "\n", encoding="utf-8")
+            except OSError as exc:
+                print(f"error: cannot write {args.json}: {exc}", file=sys.stderr)
+                return EXIT_ERROR
+
+    if not args.json or args.json != "-":
+        print()
+        print(p(f"{_project_name()} v{_version()}", "bold") + p(f"  ·  变化  ·  {domain_key}", "dim"))
+        _print_diff(diff, p)
+
+    if args.fail_on_new and monitor_service.has_new_assets(diff):
+        return EXIT_CHANGED
     return EXIT_OK
 
 
@@ -738,6 +957,29 @@ def _do_dns(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _print_paths(p: "_Painter", settings: Any) -> None:
+    """打印"这次到底用哪份配置、写哪个目录"。
+
+    1.1.3 把所有相对路径钉到了 exe/仓库根(`app.core.config.base_dir`),所以这几行
+    现在是可以相信的 —— 而在那之前,同样的命令从快捷方式、任务计划和命令行启动会
+    读到三份不同的 .env。把路径打出来,是让这类问题**在启动时就暴露**,而不是
+    在三个月后表现为"配置没生效"。
+    """
+    from pathlib import Path
+
+    from app.core.config import BASE_DIR
+
+    env_path = Path(BASE_DIR) / ".env"
+    data_dir = Path(str(settings.HISTORY_DB_PATH)).parent
+    print(p(f"  基准目录 {BASE_DIR}", "dim"))
+    print(
+        p(f"  配置文件 {env_path}", "dim")
+        + (p("", "dim") if env_path.exists() else p("  (不存在,使用出厂值)", "yellow"))
+    )
+    print(p(f"  数据目录 {data_dir}", "dim"))
+    print(p(f"  结果目录 {settings.RESULT_DIR}", "dim"))
+
+
 def _do_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
@@ -784,6 +1026,7 @@ def _do_serve(args: argparse.Namespace) -> int:
 
     port = sock.getsockname()[1]
     print(f"{_project_name()} v{_version()} → http://{host}:{port}/")
+    _print_paths(_Painter(_use_color(args)), settings)
     try:
         from app.main import app as asgi_app
 
@@ -837,8 +1080,12 @@ def build_parser() -> argparse.ArgumentParser:
             "  reconifyx scan example.com            # Basic,最快\n"
             "  reconifyx scan example.com -p ultra   # 全家桶\n"
             "  reconifyx scan example.com --json out.json --md report.md\n"
+            "  reconifyx scan example.com --fail-on-new   # 定时任务:有新增就退出 3\n"
+            "  reconifyx diff example.com           # 不重扫,看最近两次的变化\n"
             "  reconifyx dns example.com\n"
             "  reconifyx serve --port 8000\n"
+            "\n"
+            "退出码:0=正常 1=出错 2=用法错 3=有新增(--fail-on-new)\n"
         ),
     )
     parser.add_argument(
@@ -868,6 +1115,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scan.add_argument("-q", "--quiet", action="store_true", help="不打印人类可读摘要")
     scan.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
+    scan.add_argument(
+        "--fail-on-new",
+        action="store_true",
+        help=(
+            "扫到**新增**资产时以退出码 3 结束(新增子域 / 存活 / 接管信号 / IP)。"
+            "给 cron / 计划任务用:「跑一次,有变化就叫我」。"
+            "只看强证据 —— 单源抖出来的主机不算(见 docs/ADAPTERS.md §20)。"
+            "数据源降级时仍然返回 1(不完整的数据不该用来判断变化)。"
+        ),
+    )
     # ---- 外部工具适配层(1.1.0)----
     scan.add_argument(
         "--active",
@@ -928,6 +1185,34 @@ def build_parser() -> argparse.ArgumentParser:
         help="本轮不读写被动 DNS 记忆库",
     )
     scan.set_defaults(func=_do_scan)
+
+    # ---- diff ----
+    diff = sub.add_parser(
+        "diff",
+        help="看最近两次扫描之间的变化(不重新扫描,直接读本地历史)",
+        description=(
+            "读本地历史库,对比同一域名最近两次扫描。不发起任何网络请求 —— "
+            "想拿新数据请先跑一次 scan(scan 会自动写历史)。"
+        ),
+    )
+    diff.add_argument("domain", help="主域名(与 scan 时用的同一个)")
+    diff.add_argument(
+        "-p",
+        "--plan",
+        default="basic",
+        choices=_PLAN_CHOICES,
+        help="看哪个计划的历史(默认 basic;历史是按 域+计划 分开存的)",
+    )
+    diff.add_argument(
+        "--json", metavar="PATH", help="把差异写成 JSON(PATH 为 - 时写到 stdout)"
+    )
+    diff.add_argument(
+        "--fail-on-new",
+        action="store_true",
+        help="有**新增**资产时以退出码 3 结束(与 scan --fail-on-new 语义一致)",
+    )
+    diff.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色")
+    diff.set_defaults(func=_do_diff)
 
     # ---- tools ----
     tools = sub.add_parser("tools", help="查看外部工具适配层:哪些就绪、哪些没装、怎么装")

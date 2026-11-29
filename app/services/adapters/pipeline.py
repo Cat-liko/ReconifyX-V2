@@ -391,7 +391,18 @@ async def augment_active(
     要并回来，并受 `ADAPTER_MAX_NEW_SUBDOMAINS` 约束。
     """
     if not getattr(settings, "ADAPTERS_ENABLED", True):
+        if report is not None:
+            report.active_scope = _active_scope(domain, settings)
         return report, subdomains, assets, live_assets, sources, degraded
+
+    # 授权结论必须**当场重算**,不能沿用 Basic 那一份。
+    # Pro/Ultra 的 report 是 `base.enrichment.model_copy(deep=True)` —— 而 Basic
+    # 结果可能来自 12 小时的缓存。这期间会发生两件事:授权清单里的条目可能过期了,
+    # 或者用户刚把域名加进来。存证材料里最不该错的就是"这一轮到底允不允许",
+    # 它必须等于本轮真实的判定,而不是几小时前那次的判定。
+    # 放在"没装任何外部工具就早退"之前,因为这件事与装没装工具无关。
+    if report is not None:
+        report.active_scope = _active_scope(domain, settings)
 
     try:
         adapters = _select(settings, band=band, caps=_ACTIVE_CAPS)

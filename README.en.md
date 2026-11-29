@@ -203,6 +203,36 @@ light/dark theme toggle.
 
 ![Takeover detection results](docs/screenshots/takeover.png)
 
+### CLI: scheduled change monitoring (1.1.3)
+
+`scan` now records a history snapshot, `diff` reads that history without touching the
+network, and `--fail-on-new` uses a dedicated exit code so a scheduler can tell
+"nothing changed" from "task failed".
+
+```bash
+reconifyx scan corp.example.com --fail-on-new   # scans, records baseline, reports the diff
+reconifyx diff corp.example.com                 # latest two snapshots, no network requests
+reconifyx diff corp.example.com --json - | jq '.diff.new_subdomains'
+```
+
+| Exit code | Meaning |
+|---|---|
+| 0 | OK (including "no changes") |
+| 1 | Error / degraded data sources |
+| 2 | Usage error |
+| 3 | New assets found (only with `--fail-on-new`) |
+
+Only *new* assets count (new subdomains / live URLs / takeover signals / IPs), and
+single-source evidence never does — otherwise a flaky source would trip the alarm every
+other day and the scheduled task would be switched off within a week. Degraded runs still
+return 1: incomplete data is not a basis for a change verdict.
+
+`.env`, `data/` and `res/` are anchored to the directory holding the executable, not to
+the current working directory — launching from Task Scheduler (`CWD = System32`) used to
+read a different `.env` and write a different database, silently. `serve` prints all four
+resolved paths on startup. `RESULT_MAX_FILES` (default 200, 0 = keep everything) finally
+bounds the `res/` directory, which used to grow forever.
+
 ### HTTP API
 
 | Method | Path | Description |

@@ -499,8 +499,8 @@ ADAPTERS_ENABLED=true
 ADAPTER_ROUTE=both                   # passive | active | both | none（1.1.1 起默认 both）
 ADAPTER_PASSIVE_TOOLS=auto           # auto | 逗号白名单
 ADAPTER_DNS_TOOLS=auto
-ADAPTER_ACTIVE_ENABLED=true          # 主动扫描总闸（1.1.1 起默认开）
-ADAPTER_ACTIVE_SCOPE=allowlist       # allowlist | off | any（见 §18）
+ADAPTER_ACTIVE_ENABLED=true          # 主动扫描总闸（1.1.1 起默认开；1.1.3 起也管自研探活）
+ADAPTER_ACTIVE_SCOPE=allowlist       # allowlist | off | any（见 §18；off = 不发 HTTP/TCP）
 ADAPTER_ACTIVE_ALLOWLIST=scanme.nmap.org,scanme.sh,example.com,example.net,example.org
 ADAPTER_ACTIVE_TOOLS=auto
 
@@ -530,6 +530,9 @@ PASSIVE_EXTRA_BUDGET_SECONDS=20      # 冗余源整组共享的墙钟预算
 ADAPTER_DNS_MEMORY_ENABLED=true
 ADAPTER_DATA_DIR=data/adapters
 ADAPTER_DNS_MEMORY_RETAIN_DAYS=180
+
+# 结果文件保留期（1.1.3）：res/ 只保留最近 N 个，0 = 不清理
+RESULT_MAX_FILES=200
 
 # 单项二进制覆盖（httpx 同名冲突时的逃生口）
 SUBFINDER_BIN=  AMASS_BIN=  HTTPX_BIN=  NUCLEI_BIN=  ...
@@ -755,19 +758,43 @@ reconifyx scan example.com --scope off
 它们只解决"目标落在范围内"。除此之外仍需：路线允许主动、工具真的装好、不触发 root /
 API key 闸（闸门顺序见 18.7）。
 
-### 18.7 这道闸管不到的地方（最容易误判的四处）
+### 18.7 这道闸管不到的地方（1.1.3 修订：以前这里是四个洞）
 
-1. **只管 `route=active`**。`dns` 档（dnsx / tlsx）不在这道闸里：它们会向目标的权威 NS
-   发起查询，目标域的 DNS 运营方能看到我们的递归出口 IP。要彻底静默，把
-   `ADAPTER_DNS_TOOLS=` 清空，而不是指望授权范围。
-2. **naabu 默认不经过它**。`NAABU_PASSIVE_ONLY=true`（默认）时 naabu 把自己的 route
+**先说结论**：1.1.2 及以前，这道闸只装在外部工具适配器这一层，`_gate_reason` 也只认
+`Route.ACTIVE`。而 Pro/Ultra 的自研探活（`probe_service` 直接发 HTTP GET）、TLS 握手
+（`tls_service`）、接管正文抓取**根本不走适配器**，所以 `ADAPTER_ACTIVE_SCOPE=off`
+只挡住了装了的外部工具，挡不住探活 —— 报告里同时印着 `authorized=false` 和
+"active scanning disabled by policy"，而每个子域都收到了 HTTP 请求。
+本文档在本节写下过的"默认配置打不到任何真实业务系统"，在那一刻只对适配器成立。
+
+现在：
+
+1. **闸在阶段入口算一次**（`scope.active_verdict()`，由 `_run_pro_discovery` /
+   `_run_ultra_discovery` 调用）。不通过则自研探活、TLS 握手、正文抓取一起停，
+   `probe_note` 写明原因（`Active probing skipped: …`）。适配器层的 `_gate_reason`
+   保留为第二道，防绕过管线直接调 `adapter.run()`。
+2. **边界是"HTTP/TCP 打到目标"**，不含 DNS。CT 源、`dnsx`（只解析已知名字，无 wordlist）、
+   SPF/DMARC 的 TXT 查询都不在闸内 —— 它们与"在浏览器里访问一下这个域名"同级。
+   把 DNS 也算进来只会造出"Basic 能解析、Pro 不能"的半截闸，而人一旦发现闸有缝，
+   就会去把 `scope` 改成 `any`。`ADAPTER_ACTIVE_SCOPE=off` 的含义因此精确为
+   **"不发 HTTP/TCP"**。
+3. **`tlsx` 已从 `DNS` 档改为 `ACTIVE` 档**。它虽然是"只吐元数据"，但拿数据的方式是
+   对目标的 443 做一次完整 TCP + TLS 握手。归在 DNS 档的后果是
+   `ADAPTER_ACTIVE_ENABLED` 与 allowlist 两道闸全跳过 —— 也就是"三保险全开仍能
+   对任意目标发 TCP"。代价是它现在需要 `ADAPTER_ROUTE=active/both` + 授权清单命中。
+4. **naabu 默认仍不经这道闸**：`NAABU_PASSIVE_ONLY=true`（默认）时它把自己的 route
    改写成 `passive`（查 Shodan InternetDB，零包直达目标）；只有 `=false` 的真端口扫描
-   才进这道闸。
-3. **闸在定位之前**。未授权时连"装没装"都不探测（不 exec 任何二进制）。所以
+   才进闸。
+5. **闸在定位之前**：未授权时连"装没装"都不探测（不 exec 任何二进制）。所以
    "装了 httpx 但没授权"的表现是 `skipped` + 一句授权原因，而不是"没装 httpx"。
-4. **闸门顺序是有意的**：适配器自身开关 → 主动总闸 → 授权范围 → root → API key。
+6. **闸门顺序是有意的**：适配器自身开关 → 主动总闸 → 授权范围 → root → API key。
    最便宜、最该先回答的问题排在最前面；把授权放在 root 之后会让用户收到
    "缺少权限"的错误提示，而真实原因是"这个域不归你"。
+7. **`ADAPTER_ACTIVE_ENABLED=false` 现在也停自研探活**。它叫"主动扫描总闸"，
+   而探活就是本工具自己发的主动包；以前它只管外部工具，名不副实。
+8. **解析后按 IP 复核没有做**（刻意的）：边界是"名字属我"，不是"字节只落在我的 IP 上"。
+   自家子域大量挂在 CDN / 托管上，逐 IP 拦会误伤；接管检测的全部价值恰恰在于
+   探悬空 CNAME 指向的第三方端点。要可见性，看报告里的 IP 资产清单，不要靠闸。
 
 ---
 
@@ -1072,3 +1099,82 @@ certspotter 一家给出。
 对安全工具是负收益 —— **对安全工具来说，结果新不新鲜比结果省不省流量重要。**
 
 真正让日更监控活下来的，是上面那套"被限流就别再来"的机制，不是缓存。
+
+---
+
+## 22. 让监控自己跑起来（1.1.3）
+
+### 22.1 问题：三个断点，全在命令行这一侧
+
+1.1.2 把"变化"判对了（§20），但这条路只能在常驻 WebUI 里走完：
+
+    POST /scan  ──→ job 完成回调写历史 ──→ GET /scan/{id}/diff
+
+CLI 没有 job。于是 `reconifyx scan` **不写历史快照** —— 跑一百次也永远没有基线；
+没有 `diff` 子命令 —— 想知道变化必须起一个网页服务；退出码只有 0/1/2 ——
+计划任务无法区分"什么都没变"和"多了 12 个子域"。
+
+**而运维现场的"监控"就是一条计划任务命令。** 这三条断点合起来的意思是：
+这个工具自称做"风险变化监控"，但那段只能人坐在浏览器前面完成。
+
+### 22.2 一条命令闭环
+
+    reconifyx scan corp.example.com --fail-on-new   # 扫一次 + 写基线 + 报告变化
+    reconifyx diff corp.example.com                 # 只看变化，零网络请求
+
+实现放在 `app/services/monitor_service.py`（`scan_with_baseline` / `diff_latest`），
+而不是塞进 `app/main.py`：后者承担 HTTP 层与 job 编排，而这里全是"进程内编排 + 落库"，
+与请求生命周期无关。CLI 直接复用，测试也不必起 FastAPI。
+
+### 22.3 为什么 `diff` 不重新扫描
+
+看变化这件事应当是**免费的**。如果每次 `diff` 都要打一轮上游，人就会因为"只是想看一下"
+而烧掉配额，等到真正该跑的那次反而没额度。`diff` 只读本地 SQLite 的最近两次快照，
+实测约 1 秒。
+
+三种"没有差异"分开说，因为下一步动作完全不同：
+
+| 情况 | 提示 |
+|---|---|
+| 0 次记录 | 还没有扫描记录 → 先跑一次 |
+| 1 次记录 | 只有基线 → 再跑一次才能对比 |
+| ≥2 次 | 正常输出差异 |
+
+只回一句"没有变化"会让用户以为跑过了，其实一次都没跑。
+
+### 22.4 为什么退出码是 3，而不是 1
+
+用 1 表示"有变化"最省事，也是最坏的一种：调度器会把那次运行标成 **任务失败**，
+于是"正常的变化"和"真的出错了"在监控面板上长得一模一样。几天之后没人再看那个红点，
+而变化监控的全部价值就是"有人会看"。
+
+    0 = 正常（含"没有变化"）   1 = 出错/降级   2 = 用法错   3 = 有新增（--fail-on-new）
+
+两条刻意的边界：
+
+- **只看新增，不看消失**。"资产消失"有一半是对方下线/迁移，属于正常运维；"多了一个
+  子域/一条接管信号"必须当天看一眼。混成一个退出码，该处理的那次会淹没在噪声里。
+- **数据源降级时不报 3**，仍然返回 1：不完整的数据不该用来判断变化。宁可这一次不报警，
+  也不要在"CT 全挂"的那一轮说"一切正常"。
+
+### 22.5 与 WebUI 的关系
+
+同一份 SQLite（`HISTORY_DB_PATH`），同一套 `diff_service`。CLI 写进去的快照带 `cli-`
+前缀的 job_id，网页上也能看到、也能对比 —— 两种入口不是两套数据。
+
+`--fail-on-new` 不看弱证据（§20）：单源抖出来的主机不算变化，否则计划任务会在第一周
+被人关掉。
+
+### 22.6 三件宿主环境的小事（同一版顺手修的）
+
+1. **相对路径不再跟随 CWD**。`.env` / `data/` / `res/` 锚定 `config.base_dir()`
+   （exe 所在目录；源码运行时是仓库根）。任务计划的 CWD 是 `%SystemRoot%\System32`，
+   以前会读不到 `.env`、把库写到系统目录，**而且不报错** —— 用户只会得出"配置没生效"
+   和"历史丢了"两个结论。`serve` 启动时会把基准目录 / 配置文件 / 数据目录 / 结果目录
+   四行打出来。
+2. **`res/` 有保留期了**（`RESULT_MAX_FILES`，默认 200）。此前只写不删，而 job 只活
+   `JOB_TTL_SECONDS=600` —— 磁盘一直在长，网页上早就打不开了。只删严格匹配本工具命名
+   规则的文件；用户自己放进 `res/` 的东西不动。
+3. **`weakness_known`**。上次快照是 1.1.2 之前写的（没有证据强度）时，"消失"那一栏
+   分不出真消失与源侧抖动。行为上只能全算强消失（宁吵不哑），但必须给出这个标记，
+   否则升级后的第一次对比会被读成"一夜掉了 34 个资产"。

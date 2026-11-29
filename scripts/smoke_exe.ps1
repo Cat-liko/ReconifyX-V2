@@ -10,7 +10,7 @@
     冗余源模块当时靠 pkgutil 自动发现，源码里跑得好好的，打进 PYZ 之后一个都没被
     包含 —— 单元测试全绿，而 exe 里 tools 显示“被动冗余源 0/12 在用”。
 
-    所以这个脚本只问三个“只有成品才答得上来”的问题：
+    所以这个脚本只问四个“只有成品才答得上来”的问题：
 
       1. `version` 打出来的版本号 == 源码里的 VERSION
          守的是：entrypoint、配置、冻结后的模块导入链真的连上了。
@@ -53,7 +53,7 @@
     pwsh -NoProfile -File scripts\smoke_exe.ps1 -ExePath "D:\a\ReconifyX\dist\ReconifyX.exe"
 
 .NOTES
-    退出码：0 = 三条全过；1 = 有断言失败或脚本自身出错（哪一条见输出）。
+    退出码：0 = 四条全过；1 = 有断言失败或脚本自身出错（哪一条见输出）。
     单条命令没有超时：由调用方兜底（CI 的 timeout-minutes；本地 Ctrl+C）。
     本文件必须以 UTF-8（无 BOM）保存，仓库里按 .gitattributes 走 LF；因此请用
     PowerShell 7（pwsh）执行 —— Windows PowerShell 5.1 会按 ANSI 读中文，正则里的
@@ -184,7 +184,7 @@ try {
     # -----------------------------------------------------------------------
     # 1/3 version
     # -----------------------------------------------------------------------
-    Write-Step "1/3 version —— 入口点真的连到了配置"
+    Write-Step "1/4 version —— 入口点真的连到了配置"
 
     $result = Invoke-ReconifyX -Exe $exeFull -Arguments @("version")
     $versionOk = $true
@@ -211,7 +211,7 @@ try {
     # -----------------------------------------------------------------------
     # 2/3 tools —— 打包完整性的守门人
     # -----------------------------------------------------------------------
-    Write-Step "2/3 tools —— 被动冗余源模块真的被打进 PYZ 了"
+    Write-Step "2/4 tools —— 被动冗余源模块真的被打进 PYZ 了"
 
     # --no-color：本脚本捕获输出时 isatty 本来就是 false，但显式传上，本地在真终端里
     # 直接跑（不经捕获）也不会往日志里混 ANSI 转义序列。
@@ -262,7 +262,7 @@ try {
     # -----------------------------------------------------------------------
     # 3/3 --help
     # -----------------------------------------------------------------------
-    Write-Step "3/3 --help —— 冻结后的 argparse 打印帮助不会崩"
+    Write-Step "3/4 --help —— 冻结后的 argparse 打印帮助不会崩"
 
     $result = Invoke-ReconifyX -Exe $exeFull -Arguments @("--help")
     $helpOk = $true
@@ -280,6 +280,32 @@ try {
     }
     else {
         Write-Ok "--help 退出码 0，输出 $($result.Lines.Count) 行"
+    }
+
+    # -----------------------------------------------------------------------
+    # 4/4 diff --help —— 1.1.3 的监控子命令真的在成品里
+    # -----------------------------------------------------------------------
+    Write-Step "4/4 diff --help —— 监控子命令进了成品"
+
+    $result = Invoke-ReconifyX -Exe $exeFull -Arguments @("diff", "--help")
+    $diffOk = $true
+    if ($result.ExitCode -ne 0) {
+        Write-Bad "退出码 $($result.ExitCode)，期望 0"
+        $diffOk = $false
+    }
+    $diffText = $result.Lines -join "`n"
+    if ($diffText -notmatch '--fail-on-new') {
+        Write-Bad "diff 的帮助里没有 --fail-on-new"
+        Write-Host "  提示：子命令丢了不会让单元测试变红（测试跑的是源码树），"
+        Write-Host "        但成品里就没有『定时任务看变化』这条路了。"
+        $diffOk = $false
+    }
+    if (-not $diffOk) {
+        Show-ActualOutput -Title "& $(Split-Path -Leaf $exeFull) diff --help" -Lines $result.Lines
+        $failures.Add("diff --help 未通过：期望退出码 0 且帮助里有 --fail-on-new")
+    }
+    else {
+        Write-Ok "diff 子命令可用（含 --fail-on-new）"
     }
 
     # -----------------------------------------------------------------------

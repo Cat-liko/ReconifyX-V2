@@ -167,12 +167,22 @@ def note_rate_limit(
     }
     # 顺手清掉已经过期的记录:这个文件只该装"现在还生效"的东西,
     # 否则几个月后它会攒满一堆无意义的条目(而且没人会去手洗)。
-    data = {
-        key: value
-        for key, value in data.items()
-        if isinstance(value, dict) and float(value.get("until") or 0) > reference
-    }
-    save(settings, data)
+    #
+    # 逐条 try:一条手改坏的值(比如 "until": "tomorrow")以前会让 `float()` 抛异常,
+    # 异常被上层吞掉 → 这次写入整个失败 → 冷却对所有源**永久失效且零信号**,
+    # 与"缓存坏了就当没有"的承诺正好相反。坏一条只该丢一条。
+    cleaned: dict = {}
+    for key, value in data.items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            until = float(value.get("until") or 0)
+        except (TypeError, ValueError):
+            logger.debug("dropping malformed cooldown for %s", key)
+            continue
+        if until > reference:
+            cleaned[key] = value
+    save(settings, cleaned)
     return span
 
 

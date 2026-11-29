@@ -1,20 +1,48 @@
+import sys
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def base_dir() -> Path:
+    """数据与配置的基准目录 —— 一切相对路径都挂在它下面。
+
+    为什么不直接用当前工作目录(CWD)
+    --------------------------------
+    这是 1.1.3 修的一类"静默换环境"的坑。打包成单文件 exe 之后,同一台机器上:
+
+        双击 exe            → CWD = exe 所在目录      → 读 exe 旁边的 .env
+        从"任务计划"启动     → CWD = %SystemRoot%\\System32 → 读不到 .env,data/ 写到 System32
+        从快捷方式启动       → CWD = 快捷方式的"起始位置"
+
+    三条路会得到三份不同的配置和三个不同的历史库,而且**没有任何地方报错** ——
+    用户只会得出"我改了配置没生效"和"历史记录丢了"这两个结论,然后开始怀疑工具。
+
+    基准目录固定成"exe 所在目录"(源码运行时是仓库根),上面三种启动方式就一致了。
+    需要挪数据位置的人仍然可以用绝对路径覆盖 `HISTORY_DB_PATH` / `RESULT_DIR`。
+    """
+    if getattr(sys, "frozen", False):
+        # PyInstaller 单文件:sys.executable 是 exe 自身(不是 _MEIPASS 临时目录)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
+BASE_DIR = base_dir()
 
 
 class Settings(BaseSettings):
     """全局配置。所有敏感项从环境变量 / .env 读取,严禁硬编码在业务逻辑中。"""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(BASE_DIR / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
     )
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.2"
+    VERSION: str = "1.1.3"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -231,10 +259,17 @@ class Settings(BaseSettings):
     # job 存储上限。1000 目标 Ultra 结果 ~4-12MB,256 条封顶约 1-3GB;超限按 created_at 淘汰最老。
     JOB_STORE_MAXSIZE: int = 256
     # 结果落盘目录:每次扫描完成自动把结果 JSON 保存到本地此目录(相对项目根)。
-    RESULT_DIR: str = "res"
+    RESULT_DIR: str = str(BASE_DIR / "res")
     # job 结果 JSON 单文件上限:超出则不落盘(只在内存/JOB_STORE 里留一份),
     # 避免超大域一次扫描就写出几十 MB 文件。落盘失败不影响扫描结果本身。
     RESULT_MAX_BYTES: int = 8 * 1024 * 1024
+    # 结果目录最多保留多少个文件(0 = 不清理)。超出后按修改时间删最旧的。
+    #
+    # 为什么需要:原先是"只写不删"。日更 100 个域跑一年 ≈ 3.6 万个文件、几个 GB,
+    # 而 JOB_TTL 只有 10 分钟 —— 也就是说**磁盘一直在长,但网页上早就打不开了**。
+    # 真正的价值只有最近那几次(历史对比靠 SQLite 快照,不靠这些 JSON)。
+    # 只删严格符合本工具命名规则的文件,res/ 里用户自己放的东西不动。
+    RESULT_MAX_FILES: int = 200
 
     # ==================== DNS 情报(所有计划共享) ====================
     # 主域的 A/AAAA/NS/MX/TXT/CAA/SOA 记录。与 discover 完全并发,墙钟几乎不增加。
@@ -270,7 +305,7 @@ class Settings(BaseSettings):
     # 每完成一次真实扫描就把"指纹摘要 + 子域名清单"记进本地 SQLite。
     # 有了历史才能回答 ASM 最关心的那个问题:这一次比上一次多了/少了什么。
     HISTORY_ENABLED: bool = True
-    HISTORY_DB_PATH: str = "data/reconifyx.db"
+    HISTORY_DB_PATH: str = str(BASE_DIR / "data" / "reconifyx.db")
     # 每个 (domain, plan) 组合最多保留多少次历史扫描(超出按时间淘汰最老)
     HISTORY_MAX_SCANS_PER_DOMAIN: int = 50
 
@@ -333,11 +368,15 @@ class Settings(BaseSettings):
     # (`ADAPTER_ACTIVE_SCOPE` / `ADAPTER_ACTIVE_ALLOWLIST`)。
     # 两层为什么都要:前者是"这台机器上的运营者想不想主动扫描",后者是
     # "这个域名归不归他管"。前者是偏好,后者是法律边界,不能合成一个开关。
+    #
+    # 1.1.3 起它管的是**全部主动发包**,不只是外部工具:置 false 之后,Pro/Ultra
+    # 的探活(HTTP)、TLS 握手、接管正文抓取也会停 —— 之前它们绕过了这个开关,
+    # 导致"主动扫描关了却仍在发 HTTP"。DNS 查询不受它约束(见 scope.py)。
     ADAPTER_ACTIVE_ENABLED: bool = True
     # 主动扫描的目标范围。三档:
     #   allowlist = 只打 ADAPTER_ACTIVE_ALLOWLIST 里的域(默认,出厂值只含
     #               官方公开测试靶和 RFC 2606 保留域,所以默认状态下打不到任何真实业务)
-    #   off       = 主动扫描一律拒绝(即使 ADAPTER_ACTIVE_ENABLED=true)
+    #   off       = 一律不发 HTTP/TCP(即使 ADAPTER_ACTIVE_ENABLED=true)。DNS 查询照旧
     #   any       = 不检查目标。**只有在你已获得书面授权时才用**
     ADAPTER_ACTIVE_SCOPE: str = "allowlist"
     # 授权的目标域(逗号分隔)。匹配规则是"按标签的后缀匹配":
@@ -417,7 +456,7 @@ class Settings(BaseSettings):
     # 记下"这个域下我们曾经见过哪些主机名",本轮所有源都没给出时从记忆里补回来。
     # 它解决的是 ASM 最严重的误报类型:"上游抖了"被误读成"资产少了 900 个"。
     ADAPTER_DNS_MEMORY_ENABLED: bool = True
-    ADAPTER_DATA_DIR: str = "data/adapters"
+    ADAPTER_DATA_DIR: str = str(BASE_DIR / "data" / "adapters")
     # 超过这么多天没再出现就真的遗忘(否则清单只增不减,两年后就没意义了)
     ADAPTER_DNS_MEMORY_RETAIN_DAYS: int = 180
 

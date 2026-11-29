@@ -96,12 +96,15 @@ class Route(str, enum.Enum):
 
         PASSIVE  一个包都不打目标。只查第三方库 / 证书日志 / 搜索引擎。
                  第三方 API 运营方看得见我们,目标看不见。
-        DNS      只打 DNS:查询目标的**权威 NS**。目标域的 DNS 运营方能看到我们的
-                 递归解析器出口 IP,但看不到任何 TCP 连接。
+        DNS      只发 DNS 查询:目标的**权威 NS** 能看到递归解析器出口 IP,
+                 但看不到任何 TCP 连接。当前只有 dnsx,而且它只解析**我们已经知道
+                 的**名字(没有 wordlist,不是字典爆破)—— 与"在浏览器里访问一下
+                 这个域名"同级,所以它不属于授权闸的对象(见 scope.py 的边界说明)。
         ACTIVE   TCP/UDP 直连目标主机。目标的 WAF / IDS / 运维看得一清二楚。
 
-    用户侧只有两个开关(`ADAPTER_ROUTE=passive|both`),DNS 档默认随 passive 一起跑:
-    它的噪声是"一次 DNS 查询",收益是"证书 SAN 反推出的隐藏子域",性价比极高。
+    用户侧只有两个开关(`ADAPTER_ROUTE=passive|both`),DNS 档默认随 passive 一起跑。
+    tlsx 在 1.1.3 从 DNS 档挪到了 ACTIVE 档:它拿数据的方式是 443 端口握手,
+    不是 DNS 查询,"结果只是元数据"不能成为豁免一次 TCP 连接的理由。
     """
 
     PASSIVE = "passive"
@@ -112,10 +115,6 @@ class Route(str, enum.Enum):
     def is_passive_band(self) -> bool:
         """是否属于"被动路线"(零 TCP 连接)。"""
         return self in (Route.PASSIVE, Route.DNS)
-
-    @property
-    def touches_target(self) -> bool:
-        return self in (Route.DNS, Route.ACTIVE)
 
 
 # ---------------------------------------------------------------------------
@@ -628,6 +627,11 @@ class BaseAdapter:
         #   1) 运营者想不想主动扫描?(偏好)
         #   2) 这个目标归不归他管?(法律边界)
         # 合成一个开关一定会错 —— 偏好不该覆盖边界,见 scope.py 的说明。
+        #
+        # 这里是**第二道**。第一道在阶段入口(`scope.active_verdict`,由
+        # main 的 Pro/Ultra 调用):不通过就整段不跑,连自研探活一起停。
+        # 留这一道是为了防"绕过管线直接调 adapter.run()"的路径(测试、脚本、
+        # 以后新增的入口),不是重复劳动。
         if self.route is Route.ACTIVE:
             if not getattr(settings, "ADAPTER_ACTIVE_ENABLED", False):
                 return "active route disabled (set ADAPTER_ACTIVE_ENABLED=true)"

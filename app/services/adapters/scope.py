@@ -18,6 +18,22 @@
 把它们合成一个开关就一定会错:偏好不该能覆盖法律边界,而"我记得我配过"
 也不该替代一份可核对的清单。
 
+这道闸管什么、不管什么(1.1.3 写清楚)
+--------------------------------------
+管:**向目标发出的 HTTP / TCP 连接** —— 探活、TLS 握手、端口、指纹、接管正文抓取、
+任何 ACTIVE 档的外部工具。
+
+不管:**DNS 查询** —— CT/被动源、`dnsx` 解析已知名字、SPF/DMARC 的 TXT 查询。
+理由不是"DNS 不算触碰",而是它与"在浏览器里访问一下这个域名"完全同级:拦不住,
+也不该由本工具拦。把它算进来只会造出"Basic 能解析、Pro 不能"这种自相矛盾的半截闸,
+而人一旦发现闸有缝,就会去把 `scope` 改成 `any`。
+
+1.1.2 及以前的真实缺陷是**这道闸只装在外部工具适配器那一层**
+(`base.py` 的 `_gate_reason` 只认 `Route.ACTIVE`)。自研的 Pro/Ultra 探活根本
+不走适配器,于是 `ADAPTER_ACTIVE_SCOPE=off` 对它们完全无效 —— 文档写着"只打授权域",
+行为却是"只对装了的外部工具有效"。所以判定必须提到**阶段入口**
+(见 `active_verdict()`),一条判断同时管住自研管线与外部工具。
+
 出厂值刻意只放行"官方公开测试靶"与 RFC 保留域
 -------------------------------------------
     scanme.nmap.org        Nmap 官方测试机,其页面明确写明"欢迎扫描"
@@ -57,7 +73,7 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.services.adapters import merge
 
@@ -356,6 +372,36 @@ def active_scope_reason(
         f"add it to ADAPTER_ACTIVE_ALLOWLIST ({'; '.join(parts)}). "
         "passive results are unaffected"
     )
+
+
+def active_verdict(
+    settings: Any, target: str, today: Optional[date] = None
+) -> Tuple[bool, str]:
+    """阶段入口的一次性判定:这一轮能不能向这个目标发 HTTP/TCP?
+
+    返回 ``(允许, 原因)``,允许时原因为空串。
+
+    为什么要有这一层(而不是每个调用点自己判一次)
+    --------------------------------------------
+    Pro/Ultra 里有**四条**独立的出网通道:适配器层(Pipeline)、自研探活
+    (`probe_service`)、TLS 握手(`tls_service`,由探活顺带调用)、接管正文抓取。
+    在每一处各写一遍判定,就会有四处漂移的可能 —— 1.1.2 的现实是四个里只有一个判了。
+
+    所以判定放在**阶段入口**算一次,结果直接决定"跑 / 不跑",四通道一起生效。
+    `base._gate_reason` 里那道检查仍然保留,作用是防止有人绕过管线直接调
+    `adapter.run()`(测试、脚本、以后新增的入口)。
+    """
+    if not getattr(settings, "ADAPTER_ACTIVE_ENABLED", False):
+        # 第一层闸:运营者本人的偏好。关掉它意味着"这台机器上不发主动包",
+        # 这与目标归属无关 —— 所以理由必须说清是"关了开关",不是"没授权"。
+        return False, (
+            "active scanning disabled by operator (ADAPTER_ACTIVE_ENABLED=false); "
+            "passive results only"
+        )
+    reason = active_scope_reason(settings, target, today=today)
+    if reason:
+        return False, reason
+    return True, ""
 
 
 def summary(settings: Any, target: str = "", today: Optional[date] = None) -> Dict[str, Any]:
