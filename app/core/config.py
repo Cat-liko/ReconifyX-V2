@@ -139,7 +139,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.5"
+    VERSION: str = "1.1.6"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -513,6 +513,14 @@ class Settings(BaseSettings):
     PREFLIGHT_ENABLED: bool = True
     # 单工具的版本探测超时(秒)。探测失败一律当"没装",绝不拖住启动。
     PREFLIGHT_PROBE_TIMEOUT_SECONDS: float = 10.0
+    # 预检结果缓存多久(秒)。
+    #
+    # 为什么要缓存:探测要真的执行每个工具一次,其中 SpiderFoot 要 2.7 秒
+    # (Python 框架 import)。整段预检因此约 3 秒 —— 每次双击都付这个钱太贵。
+    # 缓存条目按"二进制路径 + 大小 + 修改时间"校验:换了/升级了某个工具,那一行
+    # 自动失效重新探测;**没装上的工具不进缓存**(它们本来就便宜,一个 which 就完了)。
+    # 0 = 不缓存(每次都重新探测,相当于每次都预热)。
+    PREFLIGHT_CACHE_TTL_SECONDS: int = 21600
 
     # ---- 工具路径 ----
     # 额外工具目录,会被**前置**到子进程的 PATH(便携版工具解到某目录时用)。
@@ -568,6 +576,24 @@ class Settings(BaseSettings):
     GAU_MAX_URLS: int = 2000
     # theHarvester 的数据源(必须显式给,它没有默认源列表)
     THEHARVESTER_SOURCES: str = "crtsh,certspotter,otx,urlscan,hackertarget"
+    # SpiderFoot 要跑哪几个模块。**必须是逗号分隔的模块名**,不要留空。
+    #
+    # 为什么不用 `-u passive`(1.1.6 实测):那个参数在 SpiderFoot 里的意思是
+    # "这个用例",不是"一个包都不打目标"。实测它启用了 **172 个模块**,其中
+    # sfp_spider(爬站)、sfp_portscan_tcp(端口扫描)、sfp_tool_nmap(真跑 nmap)、
+    # sfp_dnsbrute(子域爆破)全在里面 —— 一个对外声明"被动"的适配器在主动扫目标,
+    # 而且 4 分钟都跑不完,最后以超时结束、什么都没有。
+    #
+    # 默认两个的实测耗时:15 秒(主要是 SpiderFoot 自己的退出等待,不是网络)。
+    #
+    # **不要默认加 sfp_crt**。它是免费模块里唯一真正能出子域的,但它会给 crt.sh 上的
+    # **每一张证书**单独抓详情(`/…?d=<id>`),实测单张 15 秒;一个证书多一点点的
+    # 域名就是几分钟,最后撞上 180 秒超时、一条产出都没有 —— 用户看到的就是
+    # "spiderfoot 接不上"。要它的话显式加上,并同时调大 ADAPTER_TIMEOUT_SECONDS。
+    #
+    # 一旦配了这三个之外的模块,适配器的路线会**自动变成主动**,从而走 §18 的授权闸
+    # —— 曝光面必须如实声明,不然闸门就是错的。
+    SPIDERFOOT_MODULES: str = "sfp_dnsresolve,sfp_certspotter"
     # 截图:gowitness 第一次运行会下载一个 Chrome(几百 MB),必须明确同意才开
     ADAPTER_SCREENSHOTS_ENABLED: bool = False
     GOWITNESS_MAX_TARGETS: int = 50

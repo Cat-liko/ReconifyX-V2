@@ -40,9 +40,26 @@ module（`sfp_*`）各自采集一类信息（DNS、证书、泄露库、社媒�
 - **每轮都会写 `~/.spiderfoot/spiderfoot.db`**，并发跑会争同一个 SQLite 库。
   我们用 `SPIDERFOOT_DATA` 把它指进 `ADAPTER_DATA_DIR` 下的独立子目录。
 - 它自己 poll DB、等最多 60s 做后处理才退出 —— 所以慢，超时给到 180s。
+- **`-u passive` 不等于"被动"**（1.1.6 实测）。那个参数在 SpiderFoot 里的意思是
+  "这个用例"，不是"一个包都不打目标"：实测启用了 **172 个模块**，其中
+  `sfp_spider`（爬站）、`sfp_portscan_tcp`（端口扫描）、`sfp_tool_nmap`（真跑 nmap）、
+  `sfp_dnsbrute`（子域爆破）全在里面。后果有两个：一是 4 分钟都跑不完，最后以超时
+  结束、什么都没有（用户看到的正是"接不上"）；二是一个对外声明"被动"的适配器在
+  **主动扫目标**，把授权闸整个绕过去了。现在改成显式 `-m` 模块清单
+  （`SPIDERFOOT_MODULES`），只放不向目标发包的模块；配了别的模块时适配器路线自动
+  变成主动，从而走 §18 的授权闸。
+- **`sfp_crt` 慢到会毁掉整次调用**（1.1.6 实测）。它是免费模块里唯一真能出子域的，
+  但会给 crt.sh 上**每一张证书**单独抓详情（`/…?d=<id>`），单张 15 秒；证书多一点的
+  域名就是几分钟，最后撞上 180 秒超时、一条产出都没有。所以它**不在默认集里**：
+  默认只有 `sfp_dnsresolve` + `sfp_certspotter`（约 15 秒），要 crt.sh 请显式加上，
+  并同时调大 `ADAPTER_TIMEOUT_SECONDS`。
+- **`-q` 会把错误也一起藏掉**（官方说明：`Disable logging. This will also hide
+  errors!`）。实测日志走 **stderr**、JSON 走 **stdout**，所以现在不传 `-q`：
+  解析不受影响，而"为什么一个事件都没有"留在 `stderr_tail` 里。
 """
 
 import os
+from typing import Any, Dict, List, Tuple
 
 from app.services.adapters import parsers
 from app.services.adapters.base import (
@@ -84,8 +101,47 @@ class SpiderfootAdapter(BaseAdapter):
         "install: git clone https://github.com/smicallef/spiderfoot && "
         "pip install -r requirements.txt   (entry point is sf.py, not `spiderfoot`)"
     )
-    #: SpiderFoot 自己等 60s 后处理，默认 120s 太紧
-    timeout = 180.0
+    #: 超时上限。默认模块集实测约 16 秒(其中一半是 SpiderFoot 自己的退出等待,
+    #: 不是网络),60 秒足够;以前给 180 秒是因为 `-u passive` 那个坑 —— 它永远
+    #: 跑不完,180 秒只是把"失败"推迟三分钟。
+    timeout = 60.0
+
+    #: 允许在"被动"路线上跑的模块。**只放不向目标发包的**:
+    #:   sfp_certspotter / sfp_crt —— 查证书透明度日志(第三方)
+    #:   sfp_dnsresolve          —— 只发 DNS 查询(按 §18.7,不在授权闸内)
+    PASSIVE_MODULES: Tuple[str, ...] = (
+        "sfp_certspotter",
+        "sfp_crt",
+        "sfp_dnsresolve",
+        "sfp_hackertarget",
+        "sfp_robtex",
+    )
+
+    #: 慢到会改变"这次扫描能不能跑完"的模块。**不放在默认集里**,但用户点名时要提醒。
+    #: 实测:sfp_crt 会给 crt.sh 上每张证书单独抓详情,单张 15 秒 —— 证书多的域名
+    #: 直接撞 180 秒超时,一条产出都没有。
+    SLOW_MODULES: Dict[str, str] = {
+        "sfp_crt": "crt.sh 会给每张证书抓详情(单张约 15 秒),证书多的域名要几分钟",
+    }
+
+    def __init__(self, settings: Any) -> None:
+        super().__init__(settings)
+        self._modules = self._resolve_modules(settings)
+        # 曝光面必须如实声明:一旦配上会接触目标的模块,这个适配器就不是被动的了
+        # (与 naabu 的 `-passive` 是同一个模式,见 base.__init__ 的注释)。
+        if any(module not in self.PASSIVE_MODULES for module in self._modules):
+            self.route = Route.ACTIVE
+
+    @staticmethod
+    def _resolve_modules(settings: Any) -> Tuple[str, ...]:
+        """把 `SPIDERFOOT_MODULES` 解析成模块名元组(去重、保序)。"""
+        raw = str(getattr(settings, "SPIDERFOOT_MODULES", "") or "")
+        out: List[str] = []
+        for item in raw.replace(";", ",").split(","):
+            name = item.strip()
+            if name and name not in out:
+                out.append(name)
+        return tuple(out)
 
     def _preflight(self, options: AdapterOptions) -> None:
         """没有可用的 Python 解释器时明确跳过,而不是让 exe 去吃参数。
@@ -102,6 +158,11 @@ class SpiderfootAdapter(BaseAdapter):
                 "SpiderFoot 是 Python 脚本(sf.py),但没有找到可用的解释器;"
                 "请设置 PYTHON_BIN 或安装 Python"
             )
+        if not self._modules:
+            raise AdapterSkip(
+                "SPIDERFOOT_MODULES 为空:没有模块要跑(填模块名,"
+                "例如 sfp_crt,sfp_certspotter,sfp_dnsresolve)"
+            )
 
     def _build_argv(self, target, options: AdapterOptions, binary: str, workdir: str):
         from app.services.adapters import runner
@@ -116,11 +177,16 @@ class SpiderfootAdapter(BaseAdapter):
             target,
             "-t",
             "DOMAIN_NAME",
-            "-u",
-            "passive",          # 官方"被动用例"：不主动接触目标
+            # **不用 `-u passive`**。实测它启用了 172 个模块(含爬站、端口扫描、
+            # 真跑 nmap、DNS 爆破),既慢(4 分钟以上)又不是被动。见文件头第 6 条。
+            "-m",
+            ",".join(self._modules),
             "-o",
             "json",
-            "-q",               # 日志走 stderr，压掉
+            # 不传 `-q`:`-q` 的官方说明是 "Disable logging. This will also hide
+            # errors!" —— 那个工具偏偏是最容易静默失败的一个。实测日志走 **stderr**、
+            # JSON 走 stdout,所以放开它不会污染解析,只会把"为什么失败"留在
+            # stderr_tail 里。
             "-max-threads",
             "4",
         ]

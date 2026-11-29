@@ -389,7 +389,7 @@ docstring 记录了该工具的全部坑（那些坑比这张表长得多，也�
 | assetfinder | subdomain | passive | 60 | `--subs-only <domain>`；**没有 `-version`**（`requires_version=False`） | stdout 纯文本 | 可选 |
 | gau | url | passive | 85 | `--subs --threads --timeout <domain>`；**不用 `-o`**（那是 O_APPEND） | stdout 纯文本 URL | 可选 |
 | theHarvester | osint | passive | 85 | `-d -b crtsh,certspotter,otx,urlscan,hackertarget -f <workdir>/harvest -l -q` | `<prefix>.json` 文件 | 可选 |
-| spiderfoot | osint | passive | 50 | `[python] sf.py -s -t DOMAIN_NAME -u passive -o json -q`；`SPIDERFOOT_DATA` 隔离 | stdout（逗号单独成行的数组） | 可选 |
+| spiderfoot | osint | passive | 50 | `[python] sf.py -s -t DOMAIN_NAME -m <模块清单> -o json`；**不用 `-u passive`**（会跑 172 个模块，含爬站/端口扫描），**不传 `-q`**（会连错误一起藏掉） | stdout（逗号单独成行的数组） | 可选 |
 | dnsx | dns | dns | 90 | `-l -json -or -a -aaaa -cname -resp -silent`（**`-or` 必须**） | stdout JSONL | 不 |
 | tlsx | tls | active | 80 | `-l -json -san -cn -c -timeout`（**不加 `-cert`**） | stdout JSONL（`port` 是字符串） | 不 |
 | httpx | http | active | 90 | `-l -json -td -title -status-code -web-server -cdn -rl`（**不开 `-tls-grab`/`-ss`**） | stdout JSONL | 不 |
@@ -1386,3 +1386,57 @@ reconifyx preflight --cached        # 复用 5 分钟内的探测结果
 服务起来之后同一份结论在 `GET /api/preflight`。`reconifyx tools` 仍然是完整能力
 矩阵（19 个 + 被动源 + 主动授权范围），两个命令的分工是"每天开机看一眼"与
 "坐下来逐项排查"。
+
+### 23.10 探一次就够：磁盘缓存（1.1.6）
+
+1.1.5 的启动预检每次都要真的执行 17 个工具，其中 `spiderfoot` 光 `import` 就要
+2.7 秒 —— 整段预检约 3 秒，**每次双击都付这个钱**。1.1.6 加了一层磁盘缓存
+（`data/preflight-cache.json`，`PREFLIGHT_CACHE_TTL_SECONDS` 默认 6 小时）：
+
+| | 1.1.5 | 1.1.6（命中缓存） |
+|---|---|---|
+| 预检本身 | 1.9 s | ~0.05 s |
+| 整个进程 | 2.4 s | 0.48 s |
+
+三条规则：
+
+1. **只缓存"已就绪"的行**。它们的代价是一次真实 exec；"没装"的探测只是一次
+   `which()`，便宜到不值得缓存 —— 也就避免"刚装好的工具还要等 6 小时才显示"。
+2. **按 `路径 + 大小 + 修改时间` 校验**。升级或替换某个二进制，那一行立刻失效。
+   只比路径的话，表里会一直显示**旧版本号**，而版本号恰恰是最容易被信以为真的字段。
+3. **缓存里的时间戳不刷新**。命中缓存时沿用上次**真跑**的时间，否则每次启动都把它
+   推后一遍，缓存就永远不会过期。
+
+`reconifyx preflight --refresh` 强制重测（换机器、怀疑结果时用）。
+
+### 23.11 SpiderFoot：三层"就绪但永远跑不完"（1.1.6）
+
+1.1.5 里 `spiderfoot` 在预检里显示就绪（`sf.py -h` 能跑），但真实调用**每次都撞
+180 秒超时、零产出**。三层原因，每层都不报错：
+
+1. **`-u passive` 不表示被动。** 那是 SpiderFoot 的"用例"参数，不是"不碰目标"。
+   实测它启用了 **172 个模块**，其中 `sfp_spider`（爬站）、`sfp_portscan_tcp`、
+   `sfp_tool_nmap`（真跑 nmap）、`sfp_dnsbrute` 全在里面。后果有两个：跑不完，
+   以及**一个对外声明 passive 的适配器在主动扫目标** —— 它因此绕过了整道授权闸。
+   现在改成显式 `-m` 模块清单（`SPIDERFOOT_MODULES`）。
+2. **`sfp_crt` 慢到毁掉整次调用。** 它是免费模块里唯一真能出子域的，但会给 crt.sh
+   上**每一张证书**单独抓详情（`/…?d=<id>`），实测单张 15 秒。证书多一点的域名
+   就是几分钟，最后超时、零产出。所以它**不在默认集里**：默认只有
+   `sfp_dnsresolve` + `sfp_certspotter`（实测 16 秒）。要 crt.sh 请显式加上，
+   预检会提醒"会慢，同时调大 `ADAPTER_TIMEOUT_SECONDS`"。
+3. **`-q` 会把错误也一起藏掉。** 官方说明是 `Disable logging. This will also hide
+   errors!` —— 偏偏这个工具最容易静默失败。实测日志走 **stderr**、JSON 走
+   **stdout**，所以现在不传 `-q`：解析不受影响，"为什么一个事件都没有"留在
+   `stderr_tail` 里。
+
+配套的两条不变量：
+
+- 一旦配了 `PASSIVE_MODULES` 之外的模块，适配器的 `route` **自动变成主动**
+  （和 naabu 的 `-passive` 同一个模式，见 `base.__init__`），从而走 §18 的授权闸。
+  曝光面必须如实声明，否则闸门就是错的。
+- 超时从 180 秒降到 60 秒。默认集只要 16 秒；以前那 180 秒只是把"失败"推迟三分钟。
+
+> 默认集的取舍值得说明白：**没有 API key 时 SpiderFoot 的免费模块很薄**。
+> 默认两个模块换来的是"16 秒、不挂、不越权"，而不是"大量新增资产"。它的价值
+> 主要出现在配了 key 之后（`sfp_certspotter` / `sfp_virustotal` / `sfp_shodan` …），
+> 那时把模块加进 `SPIDERFOOT_MODULES` 即可。

@@ -273,8 +273,21 @@ class TestSpiderfoot:
         argv = argv_of(SpiderfootAdapter, make_settings())
         assert argv[0] == sys.executable       # sf.py 必须用解释器跑
         assert "-s" in argv and TARGET in argv
-        assert "-u" in argv and "passive" in argv
         assert "-o" in argv and "json" in argv
+
+    def test_argv_uses_an_explicit_module_list(self):
+        """1.1.6: `-u passive` 会启用 172 个模块(含爬站/端口扫描),必须显式点名。
+
+        这条断言守的是一个**安全属性**,不只是性能:声明为 passive 的适配器不经过
+        授权闸,而 `-u passive` 里的模块会真的向目标发包。
+        """
+        argv = argv_of(SpiderfootAdapter, make_settings())
+
+        assert "-u" not in argv
+        assert "-m" in argv
+        assert argv[argv.index("-m") + 1] == "sfp_dnsresolve,sfp_certspotter"
+        # 日志不能再压掉:失败原因只出现在 stderr
+        assert "-q" not in argv
 
     def test_entry_point_is_sf_py_but_override_field_is_spiderfoot(self):
         assert SpiderfootAdapter.binary == "sf.py"

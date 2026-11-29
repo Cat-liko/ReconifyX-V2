@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
@@ -74,6 +75,11 @@ class PreflightRow:
     version: Optional[str] = None
     reason: str = ""
     duration_ms: int = 0
+    #: 这一行取自磁盘缓存(二进制没变过),没有真的再跑一次
+    cached: bool = False
+    #: 这一行**实际探测**的时间戳。缓存行的 here 用的是上次真跑的时间 ——
+    #: 否则每次启动都会把它刷新一遍,缓存就永远不会过期。
+    checked_at: float = 0.0
     #: 深度检查的结论。**只在有问题时**才非空 —— 一条"一切正常"的注释
     #: 每行都重复一遍,很快就没人看了。
     note: str = ""
@@ -92,6 +98,8 @@ class PreflightReport:
     python_bin: str = ""
     duration_ms: int = 0
     checked_at: float = 0.0
+    #: 有多少行直接来自磁盘缓存(没有真的执行)
+    cached: int = 0
     #: 预检自身出错时的说明。"预检失败" 和 "没有工具" 必须能区分开 ——
     #: 否则一个异常会被读成 17 个工具全丢了。
     error: str = ""
@@ -191,7 +199,7 @@ def _nmap_data_missing(binary_path: Optional[str]) -> bool:
         return False
 
 
-def _depth_note(row: PreflightRow) -> str:
+def _depth_note(row: PreflightRow, settings: Any = None) -> str:
     """在"能执行"之后再确认它**能不能真的干活**。返回一句给人看的话。"""
     if not row.available:
         return ""
@@ -205,6 +213,40 @@ def _depth_note(row: PreflightRow) -> str:
     if row.name == "nmap":
         if _nmap_data_missing(row.path):
             return "缺少 nmap-services / nmap-service-probes;-sV 会静默失效(需要整个 nmap 目录)"
+        return ""
+    if row.name == "spiderfoot":
+        return _spiderfoot_note(settings)
+    return ""
+
+
+def _spiderfoot_note(settings: Any) -> str:
+    """SpiderFoot 的模块清单是它唯一"配错了也不报错"的地方。
+
+    配了会接触目标的模块本身不算错误(路线会自动变成主动、走授权闸),但用户必须
+    知道:从这一刻起这个工具会真的向目标发包,而不是"只查第三方"。
+    """
+    if settings is None:
+        return ""
+    try:
+        from app.services.adapters.spiderfoot_adapter import SpiderfootAdapter
+
+        modules = SpiderfootAdapter._resolve_modules(settings)
+        if not modules:
+            return "SPIDERFOOT_MODULES 为空,跑完不会有任何产出(填模块名即可)"
+        slow = [m for m in modules if m in SpiderfootAdapter.SLOW_MODULES]
+        if slow:
+            return (
+                SpiderfootAdapter.SLOW_MODULES[slow[0]]
+                + ";建议同时调大 ADAPTER_TIMEOUT_SECONDS"
+            )
+        unsafe = [m for m in modules if m not in SpiderfootAdapter.PASSIVE_MODULES]
+        if unsafe:
+            return (
+                "这些模块会主动接触目标:"
+                + ",".join(unsafe[:4])
+                + "(已按主动路线处理,需要授权)"
+            )
+    except Exception:  # noqa: BLE001 - 读配置失败不该让整张表消失
         return ""
     return ""
 
@@ -311,10 +353,109 @@ async def _probe_one(adapter: Any, settings: Any, *, force: bool, timeout: float
     return adapter, info, int((time.perf_counter() - started) * 1000)
 
 
+# ---------------------------------------------------------------------------
+# 磁盘缓存
+#
+# 为什么必须有这一层:探测要真的执行每个工具一次,而 SpiderFoot 是 Python 框架,
+# 光 import 就要 2.7 秒 —— 整段预检因此约 3 秒。每次双击都付这个钱太贵,而
+# "工具装完就不会变"是这个场景里最稳的假设。
+#
+# 缓存只收**已就绪**的行:它们的代价是一次真实 exec;"没装"的探测只是一次
+# which(),便宜到不值得缓存 —— 也就避免"刚装好却还显示缺失"这种最烦的错。
+# ---------------------------------------------------------------------------
+
+_CACHE_FILE = "preflight-cache.json"
+
+
+def _cache_path(settings: Any) -> Optional[Path]:
+    """缓存文件:`<基准目录>/data/preflight-cache.json`(与历史库同一条规则)。"""
+    try:
+        from app.core.config import BASE_DIR
+
+        return Path(BASE_DIR) / "data" / _CACHE_FILE
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _load_cache(settings: Any) -> Dict[str, Dict[str, Any]]:
+    path = _cache_path(settings)
+    if path is None:
+        return {}
+    try:
+        if not path.is_file():
+            return {}
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    tools = payload.get("tools") if isinstance(payload, dict) else None
+    return tools if isinstance(tools, dict) else {}
+
+
+def _entry_valid(entry: Optional[Dict[str, Any]], ttl: float, now: float) -> bool:
+    """缓存条目还能用吗:没超期、文件还在、大小与修改时间都没变。
+
+    为什么要比 `size + mtime_ns`:"同一个路径换了个版本"是这里最可能的失效方式
+    (升级工具、或把 1.0 换成 2.0)。只比路径的话,升级之后表里会一直显示**旧版本
+    号**,而版本号恰恰是这张表最容易被信以为真的字段。
+    """
+    if not entry or not entry.get("ok") or ttl <= 0:
+        return False
+    try:
+        if now - float(entry.get("checked_at", 0)) > ttl:
+            return False
+        raw_path = entry.get("path")
+        if not raw_path:
+            return False
+        stat = os.stat(str(raw_path))
+        return (
+            int(stat.st_size) == int(entry.get("size", -1))
+            and int(stat.st_mtime_ns) == int(entry.get("mtime_ns", -1))
+        )
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def _save_cache(settings: Any, rows: List[PreflightRow]) -> None:
+    """把"就绪"的行写回缓存。**永不抛异常** —— 写不了只是下次慢一点。"""
+    path = _cache_path(settings)
+    if path is None:
+        return
+    now = time.time()
+    tools: Dict[str, Any] = {}
+    try:
+        for row in rows:
+            if not row.available or not row.path:
+                continue
+            stat = os.stat(row.path)
+            tools[row.name] = {
+                "path": row.path,
+                "version": row.version,
+                "reason": row.reason,
+                "ok": True,
+                "checked_at": float(row.checked_at or now),
+                "size": int(stat.st_size),
+                "mtime_ns": int(stat.st_mtime_ns),
+            }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(
+            json.dumps({"version": 1, "tools": tools}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError):
+        return
+
+
 async def run(
-    settings: Any, *, force: bool = True, depth: bool = True
+    settings: Any, *, force: bool = False, depth: bool = True
 ) -> PreflightReport:
-    """跑一遍预检。**永不抛异常** —— 启动路径上一个异常比一张不完美的表更糟。"""
+    """跑一遍预检。**永不抛异常** —— 启动路径上一个异常比一张不完美的表更糟。
+
+    `force=False`(默认)时优先用磁盘缓存:二进制没变过的工具不再执行一遍。
+    这是启动路径该有的行为 —— 探测一次要 2~3 秒(SpiderFoot 的 import 占了大头),
+    每次双击都付这个钱没有意义。`preflight --refresh` 强制重测。
+    """
     from app.services.adapters import registry, runner
 
     started = time.perf_counter()
@@ -339,6 +480,9 @@ async def run(
         return report
 
     timeout = float(getattr(settings, "PREFLIGHT_PROBE_TIMEOUT_SECONDS", 10) or 10)
+    ttl = float(getattr(settings, "PREFLIGHT_CACHE_TTL_SECONDS", 21600) or 0)
+    cache = {} if force else _load_cache(settings)
+    now = time.time()
     try:
         adapters = expected_adapters(settings)
         if not adapters:
@@ -348,8 +492,25 @@ async def run(
             chosen = {adapter.name for adapter in registry.select(settings)}
         except Exception:  # noqa: BLE001 - 白名单解析失败不该挡住预检
             chosen = {adapter.name for adapter in adapters}
-        triples = await asyncio.gather(
-            *(_probe_one(a, settings, force=force, timeout=timeout) for a in adapters)
+
+        # 命中缓存的直接跳过:**只有"已就绪"的工具才值得缓存**,因为探测它们的
+        # 代价是一次真实的 exec(SpiderFoot 2.7 秒),而"没装"的探测只是一次
+        # which(),便宜到没有缓存的必要 —— 也就不会出现"刚装好却还显示缺失"。
+        usable: Dict[str, Dict[str, Any]] = {}
+        pending: List[Any] = []
+        for adapter in adapters:
+            entry = cache.get(adapter.name)
+            if _entry_valid(entry, ttl, now):
+                usable[adapter.name] = entry
+            else:
+                pending.append(adapter)
+
+        triples = (
+            await asyncio.gather(
+                *(_probe_one(a, settings, force=force, timeout=timeout) for a in pending)
+            )
+            if pending
+            else []
         )
     except Exception as exc:  # noqa: BLE001
         report.error = f"{type(exc).__name__}: {exc}"
@@ -370,15 +531,40 @@ async def run(
                 version=getattr(info, "version", None),
                 reason=getattr(info, "reason", ""),
                 duration_ms=elapsed,
+                checked_at=now,
             )
         )
+    for adapter in adapters:
+        entry = usable.get(adapter.name)
+        if entry is None:
+            continue
+        rows.append(
+            PreflightRow(
+                name=adapter.name,
+                capability=adapter.capability.value,
+                route=adapter.route.value,
+                plans=list(adapter.plans),
+                enabled=adapter.name in chosen,
+                available=True,
+                path=entry.get("path"),
+                version=entry.get("version"),
+                reason=entry.get("reason") or "ok",
+                duration_ms=0,
+                cached=True,
+                checked_at=float(entry.get("checked_at", 0) or 0),
+            )
+        )
+    report.cached = len(usable)
+
     # 按"优先级降序 + 名字升序":和 `reconifyx tools` 同一套顺序,两张表能对着看
     by_name = {a.name: a for a in adapters}
     rows.sort(key=lambda r: (-(by_name[r.name].priority if r.name in by_name else 0), r.name))
     if depth:
         for row in rows:
-            row.note = _depth_note(row)
+            row.note = _depth_note(row, settings)
     report.rows = rows
+    if ttl > 0:
+        _save_cache(settings, rows)
     report.duration_ms = int((time.perf_counter() - started) * 1000)
     return report
 
@@ -471,7 +657,7 @@ def render(report: PreflightReport, paint: Paint = None, stream: Any = None) -> 
             + _pad(row.name, widths[1])
             + _pad(row.capability, widths[2])
             + _pad(str(row.version or "-"), widths[3])
-            + _pad(f"{row.duration_ms}ms", widths[4])
+            + _pad("缓存" if row.cached else f"{row.duration_ms}ms", widths[4])
             + detail,
             file=out,
         )
@@ -497,6 +683,15 @@ def render(report: PreflightReport, paint: Paint = None, stream: Any = None) -> 
             p(
                 f"  预热完成:最慢 {slowest.name} {slowest.duration_ms}ms"
                 "(首次调用要编译 .pyc / 解压模板;之后快得多)",
+                "dim",
+            ),
+            file=out,
+        )
+    if report.cached:
+        print(
+            p(
+                f"  其中 {report.cached}/{report.total} 行来自缓存(二进制没变过);"
+                "`preflight --refresh` 强制重测",
                 "dim",
             ),
             file=out,
@@ -533,6 +728,7 @@ def to_dict(report: PreflightReport) -> Dict[str, Any]:
         "python_bin": report.python_bin,
         "duration_ms": report.duration_ms,
         "checked_at": report.checked_at,
+        "cached": report.cached,
         "error": report.error,
         "skipped": report.skipped,
         "tools": [
@@ -547,6 +743,7 @@ def to_dict(report: PreflightReport) -> Dict[str, Any]:
                 "reason": row.reason,
                 "note": row.note,
                 "duration_ms": row.duration_ms,
+                "cached": row.cached,
             }
             for row in report.rows
         ],

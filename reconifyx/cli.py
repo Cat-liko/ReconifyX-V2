@@ -601,7 +601,7 @@ def _do_preflight(args: argparse.Namespace) -> int:
     from app.services.adapters import preflight as adapter_preflight
 
     settings = config.get_settings()
-    report = asyncio.run(adapter_preflight.run(settings, force=not args.cached))
+    report = asyncio.run(adapter_preflight.run(settings, force=args.refresh))
 
     if args.json:
         print(json.dumps(adapter_preflight.to_dict(report), ensure_ascii=False, indent=2))
@@ -1427,9 +1427,9 @@ def build_parser() -> argparse.ArgumentParser:
     pre.add_argument("--json", action="store_true", help="输出 JSON")
     pre.add_argument("--quiet", action="store_true", help="只打一行摘要")
     pre.add_argument(
-        "--cached",
+        "--refresh",
         action="store_true",
-        help="复用 5 分钟内的探测结果(默认每次都重测,顺便预热)",
+        help="忽略缓存,强制重新探测(默认复用 6 小时内的结果:二进制没变就不重跑)",
     )
     pre.add_argument(
         "--strict",

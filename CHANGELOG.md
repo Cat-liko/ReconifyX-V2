@@ -3,6 +3,55 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.6] - 2026-11-29
+
+**修 1.1.5 的两个反馈：启动有点慢；SpiderFoot 接不上。**
+
+1. **启动慢**：1.1.5 的预检每次都要真的执行 17 个工具，其中 SpiderFoot 光 `import`
+   就要 2.7 秒，整段约 3 秒 —— 每次双击都付这个钱。改成磁盘缓存后：
+
+   | | 1.1.5 | 1.1.6 |
+   |---|---|---|
+   | 预检本身 | 1.9 s | ~0.05 s |
+   | 整个进程 | 2.4 s | 0.48 s |
+
+   缓存只在"二进制没变过"时生效（比 路径 + 大小 + 修改时间），升级工具后那一行立刻
+   重测；`preflight --refresh` 强制全部重测。**只缓存"已就绪"的行** —— "没装"的探测
+   本来就便宜，也就不会出现"刚装好还要等 6 小时"。
+
+2. **SpiderFoot 接不上**：它在预检里显示就绪（`sf.py -h` 能跑），但真实调用每次都撞
+   180 秒超时、零产出。三层原因，每层都不报错：
+
+   - **`-u passive` 不表示被动**。实测启用 **172 个模块**，含 `sfp_spider`（爬站）、
+     `sfp_portscan_tcp`、`sfp_tool_nmap`（真跑 nmap）、`sfp_dnsbrute`。后果有两个：
+     跑不完，以及**一个对外声明 passive 的适配器在主动扫目标** —— 它因此绕过了
+     整道授权闸。改成显式 `-m` 模块清单。
+   - **`sfp_crt` 慢到毁掉整次调用**。它给 crt.sh 上每张证书单独抓详情，实测单张
+     15 秒；证书多一点的域名就是几分钟，最后超时、零产出。默认集里去掉它。
+   - **`-q` 把错误一起藏掉**（官方说明：`This will also hide errors!`）。实测日志走
+     stderr、JSON 走 stdout，所以不再传 `-q`：解析不受影响，失败原因留在 `stderr_tail`。
+
+### Added
+
+- `SPIDERFOOT_MODULES`（默认 `sfp_dnsresolve,sfp_certspotter`，实测 16 秒）。
+- `PREFLIGHT_CACHE_TTL_SECONDS`（默认 6 小时，0 = 不缓存）。
+- `reconifyx preflight --refresh`：忽略缓存强制重测（替掉 1.1.5 的 `--cached`，
+  语义反转成"默认就用缓存"）。
+- 预检的 `spiderfoot` 行会点名三件事：模块列表为空、配了会主动接触目标的模块、
+  配了已知慢模块（附"同时调大超时"的提示）。
+
+### Changed
+
+- SpiderFoot 超时 180 s → 60 s。默认集只要 16 秒；以前的 180 秒只是把"失败"推迟
+  三分钟。要 `sfp_crt` 的话请同时调大 `ADAPTER_TIMEOUT_SECONDS`。
+- 配了 `PASSIVE_MODULES` 之外的模块时，SpiderFoot 的 `route` **自动变成主动**
+  （与 naabu 的 `-passive` 同一模式），从而走 §18 的授权闸。曝光面必须如实声明。
+
+### 未做
+
+- 没给 `sfp_crt` 加"只取前 N 张证书"的上限 —— 那是 SpiderFoot 模块内部行为，改它
+  等于 fork 上游。默认不放它、并在预检里说明，比偷偷改别人模块诚实。
+
 ## [1.1.5] - 2026-11-29
 
 **先把工具装上，再让程序自己说清楚装上了没有**。1.1.0 起适配层就写着"19 个工具"，但
