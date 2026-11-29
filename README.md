@@ -107,8 +107,9 @@ reconifyx scan example.com --no-sources    # 只跑 1.0 的三个被动源
 |---|---|
 | 骨干（CT） | crt.sh、CertSpotter |
 | 第三方（带 IP+端口+指纹） | FOFA（需密码） |
-| 免 key 冗余 | Hackertarget、OTX、urlscan、Wayback CDX、ThreatMiner、Anubis、RapidDNS |
-| 需 key 冗余 | Shodan、SecurityTrails、VirusTotal、Chaos、BinaryEdge（没 key 自动跳过） |
+| 免 key 冗余（默认在跑） | Hackertarget、urlscan、Wayback CDX、RapidDNS |
+| 免 key 但上游当前不可用（默认关，点名可开） | Anubis（Cloudflare 403）、ThreatMiner（522/超时） |
+| 需 key 冗余（没 key 静默跳过） | Shodan、SecurityTrails、VirusTotal、Chaos、BinaryEdge、OTX |
 
 - **冗余不稀释 `degraded`**：新源一个都不算骨干，`degraded` 仍然只在 CT 全挂时为真；
 - **每个源的独有贡献会写在报告里**（`N host(s) no other source had`）——

@@ -740,8 +740,15 @@ API key 闸（闸门顺序见 18.7）。
 ## 19. 被动数据源冗余（1.1.1）
 
 被动源从 3 个扩到 15 个：保留 1.0 的 crt.sh / CertSpotter / FOFA，新增 12 个冗余源。
-代码在 `app/services/sources/`，一个源一个文件，`base.py` 定义 `PassiveSource` 契约，
-`__init__.py` 用 `pkgutil` 自动发现 —— 加一个源只需要放一个文件，不会漏改 `__all__`。
+代码在 `app/services/sources/`，一个源一个文件，`base.py` 定义 `PassiveSource` 契约。
+
+**为什么是显式 import，而不是 pkgutil 自动扫目录**：自动发现（加一个文件就生效）写得
+很诱人，但它有一个只在打包之后才暴露的坑 —— PyInstaller 把模块放进 PYZ 归档，
+`pkgutil.iter_modules` 在冻结的包里扫不到那些名字，于是**源码运行时 12 个源都在，
+打出来的 exe 里一个源都没有**。这个坑是打包后跑 `reconifyx tools` 才发现的（它诚实地
+显示"被动冗余源 0/0 在用"），不是写代码时能看出来的。现在改成显式 import，并用一条
+测试守住"目录里有 `foo.py` 就必须被 import"，所以它不会退化成"某个源永远不跑"那种
+不报错、只让覆盖率悄悄变差的故障。
 
 ### 19.1 三个源为什么不够
 
@@ -766,24 +773,42 @@ API key 闸（闸门顺序见 18.7）。
 
 ### 19.2 12 个源各自覆盖什么
 
-| 源 | key | 它看得见什么别人看不见的 | 主要配置 |
-|---|---|---|---|
-| hackertarget | 免 | 同时给 host + ip，额度小（约 50 次/天）但便宜 | `HACKERTARGET_URL` |
-| otx | 免 | AlienVault 被动 DNS 库，分页 500 条/页 | `OTX_URL` / `OTX_MAX_PAGES=2` |
-| urlscan | 免（可选 key 提额） | 别人扫过的页面 → 域名 + IP | `URLSCAN_SEARCH_URL` / `URLSCAN_MAX_RESULTS=1000` |
-| wayback | 免 | 归档 URL 反推主机名，是 CT 之外最独立的旁路证据 | `WAYBACK_CDX_URL` / `WAYBACK_MAX_RESULTS=2000` |
-| threatminer | 免 | 免费的被动 DNS；服务端偶发 5xx，失败只算它自己 | `THREATMINER_URL` |
-| anubis | 免 | 老牌免费源，覆盖不错但可用性一般 | `ANUBIS_URL` |
-| rapiddns | 免 | 对国内域名覆盖尤其好；没有 API，走 HTML 表格解析（最脆的一个） | `RAPIDDNS_URL` |
-| shodan | `SHODAN_API_KEY` | 被它扫到过的 IP → 反查域名 | `SHODAN_DNS_URL` / `SHODAN_MAX_PAGES=2` |
-| securitytrails | `SECURITYTRAILS_API_KEY` | 商业被动 DNS，历史解析记录 | `SECURITYTRAILS_URL` / `..._MAX_PAGES=2` |
-| virustotal | `VIRUSTOTAL_API_KEY` | 子域分页 | `VIRUSTOTAL_SUBDOMAINS_URL` / `..._MAX_PAGES=2` |
-| chaos | `CHAOS_KEY`（免费 key） | ProjectDiscovery 的公开 bug bounty 资产库 | `CHAOS_DNS_URL` |
-| binaryedge | `BINARYEDGE_API_KEY` | 商业扫描数据 | `BINARYEDGE_URL` |
+| 源 | key | 出厂 | 它看得见什么别人看不见的 | 主要配置 |
+|---|---|---|---|---|
+| hackertarget | 免 | **跑** | 同时给 host + ip，额度小（约 50 次/天）但便宜 | `HACKERTARGET_URL` |
+| urlscan | 免（可选 key 提额） | **跑** | 别人扫过的页面 → 域名 + IP；查询必须写 `page.domain:` | `URLSCAN_SEARCH_URL` / `URLSCAN_MAX_RESULTS=1000` |
+| wayback | 免 | **跑** | 归档 URL 反推主机名，是 CT 之外最独立的旁路证据；单次 8–13s | `WAYBACK_CDX_URL` / `WAYBACK_MAX_RESULTS=2000` |
+| rapiddns | 免 | **跑** | 对国内域名覆盖尤其好；没有 API，走 HTML 表格解析（最脆的一个） | `RAPIDDNS_URL` |
+| otx | **要** `OTX_API_KEY` | 有 key 才跑 | AlienVault 被动 DNS 库，分页 500 条/页 | `OTX_URL` / `OTX_MAX_PAGES=2` |
+| anubis | 免 | 默认关 | 老牌免费源，但实测 403 Cloudflare 拦截 | `ANUBIS_URL` |
+| threatminer | 免 | 默认关 | 免费被动 DNS，但实测 522 / ReadTimeout | `THREATMINER_URL` |
+| shodan | `SHODAN_API_KEY` | 有 key 才跑 | 被它扫到过的 IP → 反查域名 | `SHODAN_DNS_URL` / `SHODAN_MAX_PAGES=2` |
+| securitytrails | `SECURITYTRAILS_API_KEY` | 有 key 才跑 | 商业被动 DNS，历史解析记录（现需付费 plan） | `SECURITYTRAILS_URL` / `..._MAX_PAGES=2` |
+| virustotal | `VIRUSTOTAL_API_KEY` | 有 key 才跑 | 子域分页 | `VIRUSTOTAL_SUBDOMAINS_URL` / `..._MAX_PAGES=2` |
+| chaos | `CHAOS_KEY`（免费） | 有 key 才跑 | ProjectDiscovery 的公开 bug bounty 资产库 | `CHAOS_DNS_URL` |
+| binaryedge | `BINARYEDGE_API_KEY` | 有 key 才跑 | 商业扫描数据 | `BINARYEDGE_URL` |
 
-合计 3 + 12 = 15。免 key 的 7 个在 `auto` 下默认就跑；需要 key 的 5 个没配 key 就静默
-跳过（`auto` 模式下"没配就别跑"不是错误）。每个源的 URL 都有覆盖项，只为自建镜像 /
-内网代理准备 —— 默认值就是官方地址。
+合计 3 + 12 = 15。**出厂实际在跑的是 4 个**（hackertarget / urlscan / wayback / rapiddns）；
+5 个需要 key（没配就静默跳过 —— `auto` 模式下"没配就别跑"不是错误）；另外 3 个**默认关**。
+
+默认关掉的那 3 个不是"能力差"，而是**确定性不可用或不可能匿名可用**，理由各不同：
+
+- **otx**：匿名访问已被关闭，实测固定返回 `429 Anonymous access to this endpoint is limited`。
+  所以它被声明成"需要 key"的源 —— 没 key 就根本不跑，而不是每次扫描都留一条红行。
+- **anubis**：实测 403（Cloudflare "Attention Required!"）。
+- **threatminer**：实测 522 HTML 与 ReadTimeout 交替出现。
+
+一个每次扫描都失败、每次都留一条红色 health 的源，长期效果是**训练用户忽略整个健康列表** ——
+那比少一个源糟得多。它们没有被删掉：`PASSIVE_EXTRA_SOURCES=anubis,urlscan` 点名即可启用
+（`default_enabled` 只影响 auto 模式）。
+
+每个源的 URL 都有覆盖项，只为自建镜像 / 内网代理准备 —— 默认值就是官方地址。
+
+另外记录一个实测踩到的语义坑（urlscan）：裸 `domain:example.com` 是**模糊匹配**，
+100 条结果里只有 9 条真的落在目标域上（其余是"页面上提到过这个域名"的别人家扫描，
+例如 `task.domain=manage.some-cdn.com` 而 `page.domain=tw.yahoo.com`）。改成
+`page.domain:example.com` 之后 100/100 命中，且 `page.domain` 与 `page.ip` 这一对
+是可信的（`page.ip` 正是这个落地页的 IP）。规格文档里没写这一条，只有真跑一次才知道。
 
 ### 19.3 为什么它们一个都不算骨干
 
@@ -816,8 +841,13 @@ certificate-transparency sources failed, but N secondary source(s) still reporte
 ### 19.4 "N host(s) no other source had" 怎么用
 
 每个源的 `detail` 里会追加一句 `N host(s) no other source had`：只有它找到的主机数
-（算法是"并集 − 其它源"，每个源一次集合差，零网络、零存储成本）。它是"冗余到底值不值"
-的唯一答案，也是删源的依据：
+（算法：先给每条主机数"被几个源见过"，只被一个源见过的才算独有贡献 —— 一次遍历，
+零网络、零存储成本）。两个刻意的口径：
+
+- **只统计被采纳的主机**（通过归属与 FQDN 校验的）。否则一个返回了 30 条别人家域名的源
+  会显示"30 个独有主机"，而那 30 条一条都没进清单 —— 那种数字比没有数字更糟。
+- 它只在**本次并集**里有意义：少了某个源，别的源的 N 会跟着变。别拿两轮不同源组合的 N
+  直接比大小，那是在比较两个不同的坐标系。
 
 - 连续多轮 `N=0`，而且这个源经常限流或失败 → 删掉。它占着墙钟、占着一个失败计数，
   什么也没带来。
@@ -849,7 +879,7 @@ certificate-transparency sources failed, but N secondary source(s) still reporte
 
 | 机制 | 默认 | 说明 |
 |---|---|---|
-| 单源超时 | `SOURCE_TIMEOUT_SECONDS=12` | 慢源（OTX 分页）可用 `timeout_mult` 放宽 |
+| 单源超时 | `SOURCE_TIMEOUT_SECONDS=12` | 慢源用 `timeout_mult` 放宽（wayback 1.5，其余 1.0）。**必须小于整组预算**，否则单独那一路永远先被预算切断，倍数成了摆设 |
 | 整组预算 | `PASSIVE_EXTRA_BUDGET_SECONDS=20` | 选中的冗余源共享的墙钟上限（auto 下最多 12 个）。超预算的按超时记账并取消（`timed out after 20s (shared budget for N sources)`），已经回来的照常合并 |
 | 单源上限 | `PASSIVE_MAX_RESULTS_PER_SOURCE=3000` | 边解析边判，不是先收完再截；泛解析域名能把一次扫描撑成 MB 级 JSON |
 | 缺 key | — | `auto` 下静默跳过；点名了才报 `skipped: requires …` |
