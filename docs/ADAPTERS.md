@@ -963,6 +963,11 @@ certificate-transparency sources failed, but N secondary source(s) still reporte
 
 WebUI 把它们放在一个虚线边框的「单源证据（不计入资产变化）」块里，颜色压暗。
 
+![单源证据块：消失子域名为 0，单源消失 2 条](screenshots/evidence-strength.png)
+
+注意截图里「消失子域名 = 0」而「单源消失 = 2」—— 同一个事实，两种后果。
+左边那一格是报警，右边那块只是记录。
+
 ### 20.2.1 判据的第一版是错的（实测教训）
 
 第一版写的是"`support == 1` 就算弱"。用一个真实域名跑了一次，结果 148 个子域里有

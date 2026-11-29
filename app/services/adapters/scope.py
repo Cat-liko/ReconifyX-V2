@@ -368,13 +368,15 @@ def summary(settings: Any, target: str = "", today: Optional[date] = None) -> Di
 
     payload: Dict[str, Any] = {
         "mode": mode,
-        "allowlist": [entry.target for entry in live],
-        # 带有效期的人类可读形式:CLI/UI 都应该显示"这条什么时候到期",
+        "allowlist": [entry.target for entry in live],        # 带有效期的人类可读形式:CLI/UI 都应该显示"这条什么时候到期",
         # 因为"我授权过"和"我现在还有效"是两个不同的问题。
         "allowlist_detail": [entry.describe() for entry in live],
         "expired": [entry.describe() for entry in expired],
         "rejected": rejected_entries(settings),
         "networks": [entry.target for entry in live if entry.is_network],
+        # 有效期是按哪一天判定的。存证与排障时"当时本机认为是哪天"本身也是证据 ——
+        # 服务器时钟漂了一天,所有到期判断都会跟着漂,而那是最难想到的一种原因。
+        "checked_on": when.isoformat(),
         "defaults": list(DEFAULT_TEST_TARGETS),
         "reserved_tlds": list(RESERVED_TLDS),
         "active_enabled": bool(getattr(settings, "ADAPTER_ACTIVE_ENABLED", False)),
