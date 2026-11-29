@@ -136,7 +136,8 @@ class AdapterResult(BaseModel):
     source_path: Optional[str] = None   # 实际调用的二进制绝对路径（可审计）
     argv: List[str] = []                # 实际命令行（可审计，不含 key）
     stderr_tail: str = ""               # 末 2 KiB，给"为什么失败"提供线索
-    truncated: bool = False             # 输出触发大小上限被截断
+    truncated: bool = False             # **stdout** 触发大小上限（失控输出 → 已 kill）
+    stderr_truncated: bool = False      # **stderr** 用满 64 KiB 诊断预算（没 kill，见 §5.2）
     notes: List[str] = []
 ```
 
@@ -147,8 +148,12 @@ class AdapterResult(BaseModel):
 | 状态 | `ok` | `skipped` | `degraded` | 何时 | 用户该做什么 |
 |---|---|---|---|---|---|
 | 正常 | ✅ | ❌ | ❌ | 跑通并解析出数据 | 无 |
-| 降级 | ❌ | ❌ | ✅ | 超时 / 崩溃 / 输出超标 / JSON 解析失败 | 看 `degraded_reason`，可能需要调超时或装依赖 |
-| 未参与 | ❌ | ✅ | ❌ | 未启用 / 二进制没装 / 不满足 root 条件 | **什么都不用做**，这是正常配置状态 |
+| 降级 | ❌ | ❌ | ✅ | 超时 / 崩溃 / stdout 超标 / JSON 解析失败 | 看 `degraded_reason`，可能需要调超时或装依赖 |
+| 未参与 | ❌ | ✅ | ❌ | 未启用 / 二进制没装 / 不满足 root 条件 / **冷却中** | **什么都不用做**，这是正常配置状态 |
+
+**超时抢救回来的记录仍然算"降级"**：`ok=False` + `results` 非空（见 §5.1）。
+数据可以用，但它没跑完，所以不能当作"覆盖已经接住"的证据 —— §8 里清 `degraded`
+的条件只接受 `ok=True` 的适配器。
 
 **为什么"没装工具"不算 degraded**：默认配置下用户没装 subfinder 是常态。
 如果这算 degraded，那每次 Basic 扫描都会 `degraded=true`，而 `degraded` 在
@@ -208,14 +213,30 @@ class BaseAdapter:
 - 超时后 kill 进程**树**：POSIX 用 `start_new_session=True` + `os.killpg`；
   Windows 用 `proc.kill()` 再 best-effort `taskkill /PID <pid> /T /F`
   （`CREATE_NO_WINDOW` 防止弹黑窗——本项目会以 exe 形态双击运行，弹窗不可接受）。
+- **超时不等于零产出**（1.1.4）：`run()` 会先把已经收集到的输出交给 `_parse`，
+  抢救回来的记录带在 `AdapterResult.results` 里，并附一条
+  `timed out after Xs; kept N record(s) already produced` 的 note。
+  `ok` 仍然是 `False`（工具确实没跑完），所以它不能用来清 `degraded`（见 §8）。
+  在此之前，nmap（`--host-timeout 5m` × 25 个目标、`-T2` 礼貌模式，几乎必然超时）
+  和 whatweb 会报告"0 个资产"，而 `parsers` 里专门为这个时刻写的截断抢救是死代码。
 
 ### 5.2 输出上限
 
-- `ADAPTER_MAX_OUTPUT_BYTES=32 MiB`（stdout），stderr 单独 64 KiB。
-- **边读边计数**，超过立即停止读取并 kill。不能"先收集完再判大小"——一个吐 2 GB 的
-  坏二进制会先把内存吃光。
-- 触发上限 → `truncated=True` + `degraded=True` + `degraded_reason="output exceeded …"`。
-  截断的行一律丢弃（半行 JSON 解析出垃圾比丢掉更糟）。
+- `ADAPTER_MAX_OUTPUT_BYTES=32 MiB`（stdout），stderr 单独 64 KiB —— 但两者的
+  **处置方式不同**（1.1.4 修正）：
+  - **stdout 超标** = 工具失控，立即停止读取并 kill（保留原行为），
+    `truncated=True` + `degraded=True` + `degraded_reason="stdout exceeded …"`；
+  - **stderr 超标** = 只是诊断信息用完了预算，**继续读并丢弃**，不 kill。
+    必须继续读：停读会让管道写满、子进程阻塞，最后变成"超时"，反而更糟。
+    此时 `stderr_truncated=True`，而 `truncated` 保持 `False`。
+
+  为什么要分开：很多工具会往 stderr 打大量警告（Ruby/Python 运行时的告警、
+  amass 每个数据源的错误、whatweb 的弃用提示，几十个目标就够 64 KiB）。
+  旧实现用同一段"读满就杀"的逻辑处理两者，于是工具跑到一半被自己人打死、
+  后半段结果全丢，而报告写着"output exceeded 33554432 bytes"——
+  真实原因是 64 KiB stderr，两个数字差了三个数量级，读到的人根本查不下去。
+- **边读边计数**，不能"先收集完再判大小"——一个吐 2 GB 的坏二进制会先把内存吃光。
+- 截断的行一律丢弃（半行 JSON 解析出垃圾比丢掉更糟）。
 
 ### 5.3 环境净化
 
@@ -278,8 +299,12 @@ class BaseAdapter:
 | Route | 打不打目标 | 谁看得见我们 | 工具 |
 |---|---|---|---|
 | `passive` | **一个包都不打**。只查第三方数据库/证书日志/搜索引擎 | 只有第三方 API 运营方 | subfinder, amass(-passive), assetfinder, findomain, gau, theHarvester, SpiderFoot |
-| `dns` | 只打 DNS：查询目标**权威 NS** | 目标域的 DNS 运营方能看到我们的递归解析器出口 IP | dnsx, tlsx |
-| `active` | TCP/UDP 直连目标主机 | 目标的 WAF / IDS / 运维看得一清二楚 | httpx, naabu, nmap, whatweb, wafw00f, katana, gowitness, nuclei, subjack, sn1per |
+| `dns` | 只打 DNS：查询目标**权威 NS** | 目标域的 DNS 运营方能看到我们的递归解析器出口 IP | dnsx |
+| `active` | TCP/UDP 直连目标主机 | 目标的 WAF / IDS / 运维看得一清二楚 | httpx, naabu, nmap, whatweb, wafw00f, katana, gowitness, nuclei, subjack, sn1per, **tlsx** |
+
+`tlsx` 在 1.1.3 从 `dns` 挪到了 `active`：它对 443 做 TCP + TLS 握手，不是一次 DNS
+查询。分类写错的那一版里，它在 `ADAPTER_ROUTE=passive` 下也会向目标发起连接 ——
+一个"零暴露"配置实际会打目标，这比缺一个功能严重得多。
 
 对外是三个开关：路线、主动总闸、授权范围。
 
@@ -296,6 +321,12 @@ ADAPTER_ACTIVE_SCOPE=allowlist  # 默认：只打授权清单里的域（判定�
 `dns` 档归到"主动路线"里，但**默认随 passive 一起跑**——因为它的噪声是"一次 DNS 查询"，
 而收益是"证书 SAN 反推出的隐藏子域"，性价比极高。想彻底静默就设
 `ADAPTER_ROUTE=passive` 并 `ADAPTER_DNS_TOOLS=`（空）。
+
+> 1.1.4 之前这句话是假的：`ADAPTER_DNS_TOOLS` 定义了、CLI 会写、文档写了，但
+> **没有任何代码读它** —— 照这个配方做完，`dnsx` 每次扫描照样把已发现的名字拿去查
+> 对方的权威 NS，而且没有提示。现在它真的过滤 DNS 档（`registry._dns_allowlist()`），
+> 并且空值在这里是"全禁用"（与另外两条白名单不同：DNS 档属于 passive 路线，
+> 没有别的关法，而"留空 = 静默"正是这个开关存在的理由）。
 
 ---
 
@@ -332,6 +363,17 @@ ADAPTER_ACTIVE_SCOPE=allowlist  # 默认：只打授权清单里的域（判定�
 - 若适配器实际产出为 0 而内置源没跑，`augment_passive` 会把 `degraded` 置回 `true`
   并写明原因——**绝不假装扫完了**（DESIGN.md §5 的同一原则）。
 
+**`degraded` 的两个方向都曾经判错（1.1.4）**，现在各有一条规则与一组测试：
+
+1. **清掉它**需要"适配器真的带回了新主机"，判据是"适配器候选 ∩ 相对入参的新增"非空，
+   **不是**"合并后的清单非空"。后者包含入参里既有的子域，于是 `dnsx` 这种只会回显
+   喂进去名字的 DNS 档适配器，能把"骨干源全挂"洗成"已被接住"，还多一条 `ok=True`
+   的假贡献行 —— 覆盖没有任何改善，报告却说没事了。
+2. **置上它**需要覆盖度真的不可知：内置源被替换、没有任何适配器贡献主机、最终清单为空。
+   这时返回 `degraded=true` + 一条写明"空清单不等于没有子域"的 note。
+   判据优先看 `SourceHealth` 里那条 `builtin-subdomains … replaced by adapter`
+   记录，而不是只看配置开关 —— 开关打开但适配器没就绪时内置源照跑，按配置判断会反向撒谎。
+
 ---
 
 ## 9. 工具矩阵
@@ -349,7 +391,7 @@ docstring 记录了该工具的全部坑（那些坑比这张表长得多，也�
 | theHarvester | osint | passive | 85 | `-d -b crtsh,certspotter,otx,urlscan,hackertarget -f <workdir>/harvest -l -q` | `<prefix>.json` 文件 | 可选 |
 | spiderfoot | osint | passive | 50 | `[python] sf.py -s -t DOMAIN_NAME -u passive -o json -q`；`SPIDERFOOT_DATA` 隔离 | stdout（逗号单独成行的数组） | 可选 |
 | dnsx | dns | dns | 90 | `-l -json -or -a -aaaa -cname -resp -silent`（**`-or` 必须**） | stdout JSONL | 不 |
-| tlsx | tls | dns | 80 | `-l -json -san -cn -c -timeout`（**不加 `-cert`**） | stdout JSONL（`port` 是字符串） | 不 |
+| tlsx | tls | active | 80 | `-l -json -san -cn -c -timeout`（**不加 `-cert`**） | stdout JSONL（`port` 是字符串） | 不 |
 | httpx | http | active | 90 | `-l -json -td -title -status-code -web-server -cdn -rl`（**不开 `-tls-grab`/`-ss`**） | stdout JSONL | 不 |
 | naabu | port | passive→active | 90 | 默认 `-passive`（Shodan InternetDB，零包）；主动模式 `-top-ports -rate -exclude-cdn` | stdout JSONL | 不 |
 | nmap | port | active | 70 | `-sV --version-light -T2 -Pn --open --max-rate --host-timeout -oX`；Windows 加 `-sT` | XML 文件 | 不 |
@@ -663,6 +705,13 @@ Windows 上装的是 `.cmd` 垫片（实测 `CreateProcess` 能直接执行 `.cm
 - **RFC 保留域永远放行**：`.test` / `.example` / `.invalid` / `.localhost`
   （RFC 2606 / 6761）不受清单影响。它们不属于任何人，拿来冒烟测试最安全。
 - **清单为空 = 谁都不许**（保留域除外）。漏配的方向必须是"打不出去"，不能是"全都放行"。
+- **同名条目按"最晚到期"合并（1.1.4）**：``test.corp.com:2026-01-01,test.corp.com``
+  以前按"先到先得"去重 —— 判**未授权**。而现场排障最自然的动作正是
+  ``--authorize test.corp.com``（追加到清单末尾），于是"我明明刚授权了却一个工具都不跑"，
+  只能从 reasons 里的 ``expired:`` 自己看出来。现在同 target 取更晚的那条
+  （无到期日 = 永久 = 最晚），结果与书写顺序无关；两条**都**写了日期时只取较晚的，
+  绝不会把"过期"洗成"永久" —— 只有真的写了一条无止期的，才算永久授权。
+  网段条目按规范化后的网段同样合并。
 - **策略值写错会回落到最安全档**：`ADAPTER_ACTIVE_SCOPE=allow-list` 这种拼写不会被
   当成 `any`，而是回落成 `allowlist`。宽松永远不能是打字错误的结果。
 - 被拒绝时的理由串会指路（原样出现在 `enrichment.sources[].reason` 里）：
@@ -751,9 +800,28 @@ reconifyx scan example.com --scope off
 （`--revoke test.corp.com` 会吃掉 `test.corp.com:2026-12-31`）—— "撤销了却还在打"
 是最坏的一种意外。永久撤销请从配置里删掉那一行。
 
+**撤到空也是真的撤掉（1.1.4）**：``--revoke`` 掉最后一条时，代码会显式写
+``ADAPTER_ACTIVE_ALLOWLIST=none``。以前草稿为空就**不写**环境变量，于是 `.env` 里的旧
+清单原样保留 —— 用户撤了唯一的授权，下一次扫描照样打那个域，而报告还写着"在授权范围内"。
+也不能写空串：空值会被 ``env_ignore_empty`` 当成"没填"，退回**出厂清单**（测试靶），
+用户看到的允许列表不是他以为的那份。``none`` 与另外两条工具白名单是同一套约定。
+
 两个参数在同一批里给时，操作的是**同一份草稿**（授权 → 撤销），而不是"先写环境变量
 再回读"：环境变量在最后才写入，回读只会读到旧值，那样 `--authorize X --revoke X`
 会互相看不见。
+
+**这三个开关不受 `--no-adapters` 影响（1.1.4 修）**：`--authorize` / `--revoke` /
+`--scope` 管的是"允不允许向这个目标发主动包"，而 1.1.3 起这道闸覆盖**全部**出网通道
+（外部工具 + 自研探活 + TLS 握手 + 接管正文抓取）。旧代码把它们写在适配层的 `else`
+分支里，于是
+
+```bash
+reconifyx scan corp.example.com --no-adapters --scope off
+```
+
+会把 `--scope off` **静默丢掉**：外部工具确实不跑了，但自研探活照样往目标打，
+报告还写着"允许主动扫描"。一个安全开关被同一条命令里另一个无关的开关默默关掉，
+是最坏的一类失败 —— 现在 `--no-adapters` 只关外部工具，授权策略照常生效。
 
 它们只解决"目标落在范围内"。除此之外仍需：路线允许主动、工具真的装好、不触发 root /
 API key 闸（闸门顺序见 18.7）。

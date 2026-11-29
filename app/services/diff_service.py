@@ -47,11 +47,23 @@ def _clamp(values: Set[str]) -> List[str]:
 
 
 def compute_diff(
-    domain: str, previous: Optional[Dict[str, Any]], current: Dict[str, Any]
+    domain: str,
+    previous: Optional[Dict[str, Any]],
+    current: Dict[str, Any],
+    baseline_skipped_degraded: bool = False,
 ) -> ScanDiff:
-    """对比两次快照。``current`` 是本次快照,``previous`` 是上一次(可缺省)。"""
+    """对比两次快照。``current`` 是本次快照,``previous`` 是上一次(可缺省)。
+
+    ``baseline_skipped_degraded`` 只是**如实转述**:调用方发现紧邻的上一次是降级
+    跑并跳过了它,把这件事告诉读者。本函数不自己判断,因为"跳过"发生在选基线
+    的那一刻,不在集合运算里 —— 只有调用方知道那条被跳过的记录存在。
+    """
     if not previous:
-        return ScanDiff(domain=domain, baseline=True)
+        return ScanDiff(
+            domain=domain,
+            baseline=True,
+            baseline_skipped_degraded=baseline_skipped_degraded,
+        )
 
     cur_sub = _as_set(current, "subdomains")
     cur_live = _as_set(current, "live_urls")
@@ -84,6 +96,7 @@ def compute_diff(
     return ScanDiff(
         domain=domain,
         baseline=False,
+        baseline_skipped_degraded=baseline_skipped_degraded,
         weakness_known=weakness_known,
         compared_to_job_id=previous.get("job_id") or None,
         compared_at=_iso(previous.get("finished_at")),

@@ -145,3 +145,60 @@ def test_unknown_word_is_a_usage_error_not_desktop_mode(monkeypatch, capsys):
     err = capsys.readouterr().err
     assert "unknown command" in err
     assert "diff" in err  # 错误信息要能告诉用户有哪些子命令
+
+
+def test_desktop_mode_honours_the_configured_port(monkeypatch):
+    """双击 exe 也必须用 `.env` 里的 PORT(1.1.4)。
+
+    以前桌面模式把端口写死成 8000-8003,而 `reconifyx serve` 子命令认配置 ——
+    同一个程序两条启动路径给出两个不同的地址。运维为防火墙/反代把端口配成 9000,
+    双击 exe 却起在 8000,而横幅上那一行是他唯一的线索。
+    """
+    monkeypatch.setenv("PORT", "9000")
+    from app.core import config as config_module
+
+    config_module.get_settings.cache_clear()
+
+    captured = {}
+
+    class _FakeSock:
+        def getsockname(self):
+            return ("127.0.0.1", captured["ports"][0])
+
+    def fake_pick_socket(host, ports):
+        captured["host"] = host
+        captured["ports"] = list(ports)
+        return _FakeSock()
+
+    monkeypatch.setattr(launcher, "pick_socket", fake_pick_socket)
+
+    class _Stop(Exception):
+        pass
+
+    def fake_server_run(**_kwargs):
+        raise _Stop  # 不要真的起服务:拿到参数就退出
+
+    import sys
+    import types
+
+    fake_uvicorn = types.ModuleType("uvicorn")
+    fake_uvicorn.Config = lambda *a, **k: types.SimpleNamespace()
+    fake_uvicorn.Server = lambda cfg: types.SimpleNamespace(run=fake_server_run)
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+
+    try:
+        launcher.serve(open_browser=False)
+    except _Stop:
+        pass
+    finally:
+        config_module.get_settings.cache_clear()
+
+    # 配置里的端口排在最前,旧的首选端口作为退让保留在后面
+    assert captured["ports"][0] == 9000
+    assert 8000 in captured["ports"]
+    assert captured["host"] == "127.0.0.1"
+
+
+def test_port_order_dedupes_and_keeps_order():
+    assert launcher._port_order(8000, (8000, 8001)) == [8000, 8001]
+    assert launcher._port_order(9000, (8000, 9000, 8001)) == [9000, 8000, 8001]

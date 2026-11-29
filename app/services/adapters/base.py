@@ -195,7 +195,14 @@ class AdapterResult(BaseModel):
     source_path: Optional[str] = Field(None, description="实际调用的二进制绝对路径")
     argv: List[str] = Field(default_factory=list, description="实际命令行(不含任何 key)")
     stderr_tail: str = Field("", description="stderr 末段,给'为什么失败'提供线索")
-    truncated: bool = Field(False, description="输出触发大小上限被截断")
+    #: 只表示 **stdout 触发 ADAPTER_MAX_OUTPUT_BYTES**。stderr 有自己的 64 KiB
+    #: 诊断预算,超了不算"输出超标"(见 stderr_truncated) —— 把两者混在一起,
+    #: 报告就会把"工具话多"说成"工具吐了 32 MiB",而那句话会让人去查一个不存在的
+    #: 内存问题。
+    truncated: bool = Field(False, description="stdout 触发 ADAPTER_MAX_OUTPUT_BYTES 被截断")
+    stderr_truncated: bool = Field(
+        False, description="stderr 触发 64 KiB 诊断预算(只丢 stderr 尾部,进程未被杀)"
+    )
     notes: List[str] = Field(default_factory=list, description="人读补充说明")
 
     @property
@@ -237,9 +244,19 @@ class AdapterResult(BaseModel):
         argv: Optional[Sequence[str]] = None,
         duration_ms: int = 0,
         truncated: bool = False,
+        stderr_truncated: bool = False,
         tool_version: Optional[str] = None,
         source_path: Optional[str] = None,
+        results: Optional[List[AdapterObservation]] = None,
+        notes: Optional[List[str]] = None,
     ) -> "AdapterResult":
+        """构造一条"跑了但没跑好"的结果。
+
+        `results` / `notes` 是给**超时抢救**用的:进程确实没跑完(`ok=False`、
+        `degraded=True`),但它被杀之前已经吐出来的记录仍然是有效证据,不该跟着
+        进程一起被丢掉 —— `parsers` 里那几处"容忍截断"的逻辑全是为这个场景写的。
+        """
+        salvaged = list(results or [])
         return cls(
             source_name=source_name,
             capability=capability,
@@ -248,12 +265,16 @@ class AdapterResult(BaseModel):
             skipped=False,
             degraded=True,
             degraded_reason=reason,
+            results=salvaged,
+            records=len(salvaged),
             stderr_tail=(stderr_tail or "")[-2048:],
             argv=list(argv or []),
             duration_ms=duration_ms,
             truncated=truncated,
+            stderr_truncated=stderr_truncated,
             tool_version=tool_version,
             source_path=source_path,
+            notes=list(notes or []),
         )
 
 
@@ -513,6 +534,9 @@ class BaseAdapter:
                 max_bytes=max_bytes,
                 cwd=workdir,
                 env_extra=self._env_extra(),
+                # .env 里的 ADAPTER_BIN_DIR 只存在于 Settings,不在 os.environ 里;
+                # 不传下去的话,子进程 PATH 少一段(见 runner._build_env 的说明)。
+                settings=self._settings,
             )
 
             # ---- 5) 收集输出(写文件的工具在这里读回来) ----
@@ -525,19 +549,47 @@ class BaseAdapter:
                     stderr_tail=cmd.stderr,
                     argv=argv,
                     duration_ms=elapsed(),
+                    truncated=cmd.truncated,
+                    stderr_truncated=cmd.stderr_truncated,
                     tool_version=info.version,
                     source_path=info.path,
                 )
 
+            # ---- 6) 解析 ----
+            # 注意顺序:**先解析,再判超时**。超时不等于"什么都没有拿到":nmap 被
+            # 超时杀掉时 XML 没有 `</nmaprun>`,whatweb 的 JSON 数组没有结尾 ——
+            # `parsers` 里专门为这两种形态写了抢救逻辑,但我们以前在超时就
+            # `return failed_result(...)` 了,那些逻辑成了永不可达的死代码。
+            parse_error: Optional[str] = None
+            try:
+                observations = self._parse(output, target, options) or []
+            except Exception as exc:  # noqa: BLE001 - 畸形输出不该拖垮扫描
+                observations = []
+                parse_error = f"failed to parse output: {type(exc).__name__}: {exc}"
+
+            observations = [o.clamp() for o in observations if o and o.host]
+
             if cmd.timed_out:
+                # 保持 ok=False(工具确实没跑完,不能当成功源),但把已经产出的记录
+                # 带回去 —— 这些记录与被杀掉的进程无关,它们已经在内存里了。
+                notes = []
+                if observations:
+                    notes.append(
+                        f"timed out after {timeout:g}s; kept {len(observations)} "
+                        "record(s) already produced"
+                    )
                 return AdapterResult.failed_result(
                     **base_kwargs,
                     reason=f"timed out after {timeout:g}s",
-                    stderr_tail=cmd.stderr,
+                    stderr_tail=cmd.stderr or output[:2048],
                     argv=argv,
                     duration_ms=elapsed(),
+                    truncated=cmd.truncated,
+                    stderr_truncated=cmd.stderr_truncated,
                     tool_version=info.version,
                     source_path=info.path,
+                    results=observations,
+                    notes=notes,
                 )
             if cmd.error:
                 return AdapterResult.failed_result(
@@ -546,26 +598,23 @@ class BaseAdapter:
                     stderr_tail=cmd.stderr,
                     argv=argv,
                     duration_ms=elapsed(),
+                    truncated=cmd.truncated,
+                    stderr_truncated=cmd.stderr_truncated,
                     tool_version=info.version,
                     source_path=info.path,
                 )
-
-            # ---- 6) 解析 ----
-            try:
-                observations = self._parse(output, target, options) or []
-            except Exception as exc:  # noqa: BLE001 - 畸形输出不该拖垮扫描
+            if parse_error is not None:
                 return AdapterResult.failed_result(
                     **base_kwargs,
-                    reason=f"failed to parse output: {type(exc).__name__}: {exc}",
+                    reason=parse_error,
                     stderr_tail=cmd.stderr or output[:2048],
                     argv=argv,
                     duration_ms=elapsed(),
                     truncated=cmd.truncated,
+                    stderr_truncated=cmd.stderr_truncated,
                     tool_version=info.version,
                     source_path=info.path,
                 )
-
-            observations = [o.clamp() for o in observations if o and o.host]
 
             # ---- 7) 组装 ----
             # 退出码非 0 但有产出(some tools 用 1 表示 "no results"):接受产出,
@@ -574,7 +623,14 @@ class BaseAdapter:
             if cmd.returncode not in (0, None) and observations:
                 notes.append(f"exit code {cmd.returncode} but parsed {len(observations)} records")
             if cmd.truncated:
-                notes.append(f"output exceeded {max_bytes} bytes; tail dropped")
+                notes.append(f"stdout exceeded {max_bytes} bytes; tail dropped")
+            if cmd.stderr_truncated:
+                # 说清楚这是 **stderr**:它不影响产出,只影响"为什么失败"的线索量。
+                # 以前这里会把 64 KiB stderr 写成 32 MiB stdout 超标,把人引向内存问题。
+                notes.append(
+                    "stderr exceeded its 64 KiB diagnostic budget; only the first part "
+                    "is kept (the tool itself was not killed)"
+                )
 
             degraded = False
             reason = None
@@ -602,6 +658,7 @@ class BaseAdapter:
                 argv=argv,
                 stderr_tail=(cmd.stderr or "")[-2048:],
                 truncated=cmd.truncated,
+                stderr_truncated=cmd.stderr_truncated,
                 notes=notes,
             )
         finally:

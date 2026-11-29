@@ -19,7 +19,11 @@
 // ==================== 常量 ====================
 
 const POLL_INTERVAL_MS = 1200;
-const MAX_POLLS = 900;
+// 轮询上限 × 间隔 = 多久之后放弃等待。1500 × 1.2s = 30 分钟:Ultra + 外部工具
+// (nmap 单适配器就可能 300s)在大域名上跑半小时是正常的,而旧上限只有 18 分钟 ——
+// 一场还没结束的正常扫描会被判成"超时",用户除了重扫别无办法(还会白打一遍上游)。
+// 即便真的超过,现在的报错也会把 job_id 交出去,让用户能回来接着看。
+const MAX_POLLS = 1500;
 const THEME_KEY = 'reconifyx.theme';
 const KEY_STORE = 'reconifyx.apiKey';
 
@@ -507,7 +511,12 @@ async function pollJob(jobId) {
     statusLine(`扫描中… ${job.status}（已等待 ${Math.round((i * POLL_INTERVAL_MS) / 1000)}s）`, 'loading');
     await sleep(POLL_INTERVAL_MS);
   }
-  throw new Error('等待超时：任务仍未完成,请稍后重试或查看后端日志');
+  // 上限到了但任务还在跑:后台没有"总墙钟上限",Ultra + 外部工具跑半小时是正常的。
+  // 所以这里不能只说"超时了" —— 必须把 job_id 交出去,用户才能回来接着看。
+  // 以前这句只有"请稍后重试或查看后端日志",等于让人从头再扫一次(还会白打上游)。
+  throw new Error(
+    `等待超时：任务仍在后台运行（job_id ${jobId}）。稍后可访问 /scan/${jobId} 查看结果,不必重新扫描`,
+  );
 }
 
 // ==================== 渲染:头部 ====================
@@ -1286,6 +1295,18 @@ function panelDiff() {
         'div',
         'empty',
         '上次的快照是旧版本写的（没有证据强度），这次的「消失」无法区分真消失与源侧抖动。'
+      )
+    );
+  }
+
+  // 紧邻的上一次是降级跑、被跳过了。不说破的话,"新增 4"会被读成
+  // "自上一条记录以来新增 4",而中间那一次其实没被当作参照。
+  if (diff.baseline_skipped_degraded === true) {
+    box.append(
+      el(
+        'div',
+        'empty',
+        '紧邻的上一次扫描是降级跑（骨干源失败），已跳过；本次基线取自更早的一次健康扫描。'
       )
     );
   }

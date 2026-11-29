@@ -57,6 +57,13 @@
    配置,"临时加一条然后忘了"是它最可能的失败方式 —— 到期日把"记得删"变成机器的事。
    日期当天仍然有效(含当天),次日起失效。
 
+   **同名条目按"最晚到期"合并**(与书写顺序无关)。这一条不是美化:CLI 的
+   `--authorize` 是把新条目**追加到清单末尾**的,所以排障时最常见的动作 ——
+   ".env 里留了一条过期授权,现场再授权一次" —— 恰好把新条目录在后面。按"先到先得"
+   去重会让它被过期条目吞掉,用户看到"我明明授权了却不生效",而这正是把 `scope`
+   改成 `any` 的那条路。安全方向必须同时守住:只有用户真的写了**无到期日**的那一条,
+   才允许永久有效;两条都写了日期时取较晚的一条,绝不因为去重把"过期"变成"永久"。
+
 2. **网段** `10.0.0.0/24`
    有实验室网段的人如果只能一条条列 IP,他最终一定会把策略改成 `any`。
    **一个严格到没法用的控制等于没有控制**,而且它是被"太麻烦"逼开的 ——
@@ -97,6 +104,10 @@ DEFAULT_TEST_TARGETS = (
 )
 
 _ENTRY_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+
+#: 这些字面量表示"清单显式清空",不是笔误,因此不进 ``rejected``。
+#: `--revoke` 撤掉最后一条授权时写的就是 ``none``(见 cli._apply_adapter_overrides)。
+_EMPTY_TOKENS = frozenset({"none", "off", "disabled"})
 
 #: 条目末尾的 ``:YYYY-MM-DD``(有效期)。刻意要求完整日期:
 #: ``example.com:8443`` 里的 8443 是端口,不能被误读成"到期年份 8443"。
@@ -188,12 +199,30 @@ def _split_expiry(item: str) -> tuple:
         return match.group("host"), None, True
 
 
+def _prefer_later(current: AllowEntry, candidate: AllowEntry) -> AllowEntry:
+    """两条同名授权取"到期更晚"的那条。无到期日(永久)视为最晚。
+
+    安全方向是这条规则的全部重点:只有用户**真的写了**没有到期日的那一条,才允许
+    永久有效。两条都写了日期时取较晚的 —— 绝不能因为去重就把一条过期授权变成永久,
+    那等于"删掉一行日期就悄悄放开了整个生命周期"。
+    """
+    if current.expires is None:
+        return current
+    if candidate.expires is None:
+        return candidate
+    return candidate if candidate.expires > current.expires else current
+
+
 def _parse(raw: Any) -> tuple:
     """解析清单,返回 (有效条目, 被丢弃的原文)。
 
     宁可丢掉一条看不懂的条目,也不要让它变成"意外放行了整个互联网":
     曾被写进配置的 `*` / `.` / `https://` 都会被这里剔掉。但**剔掉不等于装作没发生**:
     原文会进第二个返回值,由 ``summary()`` 暴露给人和 API。
+
+    同名条目不做"先到先得"跳过,而是按 `_prefer_later()` 合并成一条。顺序仍按首次
+    出现的位置保留(用户写的顺序在 CLI / API 里还有意义),但同一 target 的**生效
+    到期日**与书写顺序无关。
     """
     if raw is None:
         return [], []
@@ -202,12 +231,18 @@ def _parse(raw: Any) -> tuple:
     else:
         items = re.split(r"[,;\s]+", str(raw))
 
-    entries: List[AllowEntry] = []
+    by_key: Dict[Tuple[str, str], AllowEntry] = {}
     rejected: List[str] = []
-    seen = set()
     for original in items:
         text = (original or "").strip()
         if not text:
+            continue
+        # 字面量 none / off / disabled = "显式清空",与另外两条工具白名单同一套约定。
+        # 为什么需要它:`--revoke` 撤掉最后一条授权时必须写一个**非空**的值
+        # (空串会被 config 的 env_ignore_empty 当成"没填",退回出厂清单),而这个
+        # 值不该在报告的 `rejected` 里显示成"一条看不懂的条目" —— 它不是笔误,
+        # 是用户明确的意图:一条都不授权。
+        if text.lower() in _EMPTY_TOKENS:
             continue
         host_part, expires, bad_date = _split_expiry(text)
         if bad_date:
@@ -229,25 +264,24 @@ def _parse(raw: Any) -> tuple:
             continue
         if network is not None:
             # 显示成规范化写法(10.0.0.5/24 → 10.0.0.0/24)
-            key = str(network)
-            if key in seen:
-                continue
-            seen.add(key)
-            entries.append(AllowEntry(target=key, expires=expires, network=network))
-            continue
-
-        host = normalize_target(host_part)
-        if not host or host in seen:
+            target = str(network)
+            key: Tuple[str, str] = ("network", target)
+            entry = AllowEntry(target=target, expires=expires, network=network)
+        else:
+            host = normalize_target(host_part)
             if not host:
                 rejected.append(text)
-            continue
-        if _as_ip(host) is None:
-            if "." not in host or not _ENTRY_RE.match(host):
-                rejected.append(text)
                 continue
-        seen.add(host)
-        entries.append(AllowEntry(target=host, expires=expires))
-    return entries, rejected
+            if _as_ip(host) is None:
+                if "." not in host or not _ENTRY_RE.match(host):
+                    rejected.append(text)
+                    continue
+            key = ("host", host)
+            entry = AllowEntry(target=host, expires=expires)
+
+        existing = by_key.get(key)
+        by_key[key] = entry if existing is None else _prefer_later(existing, entry)
+    return list(by_key.values()), rejected
 
 
 def parse_allowlist(raw: Any) -> List[str]:

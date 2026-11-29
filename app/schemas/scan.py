@@ -504,6 +504,15 @@ class ProScanData(ScanData):
         None,
         description="覆盖情况人读说明(英文,含探活上限 cap 与实际覆盖数);完整/截断均给出",
     )
+    active_scope: Optional["ActiveScopeSummary"] = Field(
+        None,
+        description=(
+            "本次扫描的主动授权结论(模式 / 是否授权 / 依据 / 有效期)。"
+            "**它必须挂在扫描结果上,而不是只挂在适配层账本里**(1.1.4):"
+            "适配层关闭时(enrichment 为 None)报告就没有任何授权记录了 —— "
+            "而那恰恰是最需要说清「这一轮有没有被允许向目标发包」的场合。"
+        ),
+    )
     email_audit: EmailSecurityReport = Field(..., description="全域邮件伪造风险审计报告")
 
 
@@ -609,6 +618,14 @@ class ScanDiff(BaseModel):
     baseline: bool = Field(True, description="True=无历史基线,new_* 字段不可视为新增")
     compared_to_job_id: Optional[str] = None
     compared_at: Optional[str] = None
+    baseline_skipped_degraded: bool = Field(
+        False,
+        description=(
+            "True=紧邻的上一次扫描是降级跑,已被跳过,基线取自更早的一次健康扫描。"
+            "读者必须知道这一点:否则「新增 4」会被理解成「自上一条记录以来新增 4」,"
+            "而实际上中间那一次根本没被当作参照。"
+        ),
+    )
     new_subdomains: List[str] = Field(
         default_factory=list, description="本次新增的子域名(已被至少两个源佐证)"
     )

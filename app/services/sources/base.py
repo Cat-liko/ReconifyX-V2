@@ -60,6 +60,13 @@ def parse_retry_after(value: Any) -> Optional[int]:
     RFC 7231 允许两种格式:秒数(`600`)与 HTTP 日期(`Wed, 21 Oct 2026 07:28:00 GMT`)。
     两种都得认 —— 只认秒数的话,遇到用日期格式的服务就等于没读到,冷却会退化成
     "用默认值",而默认值可能比上游要求的短得多。
+
+    日期一律按 **UTC** 解释。`parsedate_to_datetime()` 对 ``-0000``(RFC 5322 表示
+    "时区未知",语义就是 UTC)和完全没有时区的写法都返回 **naive** datetime;
+    早期实现拿它去减 ``datetime.now()``(**本机时间**),于是 UTC+13 的主机会把
+    "上游要求的一小时后"算成负数、被夹成 0(冷却退化成 60 秒下限),UTC-11 的主机
+    则把它放大到 6 小时上限 —— 同一个响应头在不同时区的机器上得出完全不同的冷却。
+    naive 就补上 UTC 时区再与 UTC now 相减,结果与主机时区无关。
     """
     if value is None:
         return None
@@ -78,7 +85,9 @@ def parse_retry_after(value: Any) -> Optional[int]:
         return None
     import datetime as _dt
 
-    now = _dt.datetime.now(when.tzinfo) if when.tzinfo else _dt.datetime.now()
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    now = _dt.datetime.now(_dt.timezone.utc)
     return max(0, int((when - now).total_seconds()))
 
 

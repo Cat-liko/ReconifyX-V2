@@ -3,6 +3,147 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.4] - 2026-11-29
+
+**把"看起来在工作"和"真的在工作"分开**。这一版没有新功能，是对四条链路做了一次
+系统性审计后的修补：配置、监控闭环、授权开关、适配层。共同点是**失败时不报错** ——
+不崩、不卡、不抛异常，只是安静地给出错误结论。对一台要交给计划任务长期跑的安全
+工具来说，这一类比崩溃危险得多，因为没有人会去看一个退出码为 0 的进程。
+
+最要紧的六条：
+
+1. **降级跑被当成基线**：一次上游全挂的扫描把空清单写成快照，下一次健康扫描拿它
+   当基线，于是"什么都没变"的一天被报出"新增 12 个子域"，`--fail-on-new` 返回 **3**。
+   项目自己的规则是"不完整的数据不该用来判断变化"，这条规则对「当前结果」生效了，
+   对「基线」没有。
+2. **配置写错不会报错**：`PROBE_CONCURRENCY_CAP=0` 让 `asyncio.Semaphore(0)` 永远
+   等不到令牌，整次扫描**永久卡在 running**；`PROBE_TIMEOUT_SECONDS=0` 让每个目标
+   立刻超时，报告读起来像"这个域没有活的服务器"；`JOB_TTL_SECONDS=0` 让每次轮询都
+   404。三者都有"业务正常"的假象。
+3. **限流把只读轮询也算成扫描配额**：WebUI 批量模式并发轮询 N 个 job，
+   `BATCH_MAX_DOMAINS=20` 就是约 1000 次/分钟，是默认 240/分钟的四倍，于是十几个
+   明明在后台跑成功的扫描,表格里显示"失败：rate limit exceeded"。
+4. **`--revoke` 撤到空时静默失效**：不写环境变量 → `.env` 里的旧清单原样保留 →
+   "我把唯一的目标撤权了"变成"还在打它"，而报告里还写着"在授权范围内"。
+5. **超时或 stderr 超限会丢掉已经拿到的结果**：工具往 stderr 打超过 64 KiB（Ruby 告警、
+   amass 每个源的报错、whatweb 弃用提示，几十个目标就够）会被自己的 `drain()` 杀掉，
+   后半段结果全丢，报告还写着"output exceeded 33554432 bytes"；而工具超时后
+   `parsers` 里专门写的截断抢救逻辑成了死代码，一次跑了一半的 nmap/whatweb 报告 0 个资产。
+6. **`ADAPTER_DNS_TOOLS` 没有任何代码读取**：文档给出的"零 DNS 静默"配方
+   （`ADAPTER_ROUTE=passive` + `ADAPTER_DNS_TOOLS=` 空）照做之后 `dnsx` 照跑，
+   一个要求"不留任何触碰"的评估会静默不成立。
+
+### Added
+
+- **配置启动自检**（`config._check_settings`）：并发数 / 超时 / 上限 / `PORT` / `JOB_TTL`
+  都有下界；坏值直接拒绝启动并指明是哪一项、该是什么范围，退出码 2。
+  静默夹到 1 也不行 —— 那会把一次 5 分钟的扫描变成 8 小时，用户同样不知道为什么。
+- **`.env` 拼错键告警**：`extra="ignore"` 会让 `APIKEY=xxx` 这类拼写静默失效。
+  安全项尤其危险：运维以为鉴权开着，实际 `API_KEY` 为空。启动时逐条指出"这些键不会生效"。
+- **`DiffOutcome`**（`monitor_service.diff_latest` 的返回值）：把"0 条可用 / 1 条可用 /
+  跳过 N 条降级"三种状态和"历史库开没开 / 打开成功没"一起交给调用方。
+- **`ScanDiff.baseline_skipped_degraded`**：紧邻的上次是降级跑、已被跳过时置位。
+  CLI 与 WebUI 都会提示 —— 否则「新增 4」会被理解成"自上一条记录以来新增 4"。
+- **`HistoryStore.previous(healthy_only=)` / `snapshots(healthy_only=)`**：选基线时跳过降级快照。
+- **`NET.address_family()`**：按系统解析结果选 `AF_INET` / `AF_INET6`。
+
+### Changed
+
+- **限流只管"真会干活"的调用**：`requires_guard`（鉴权）与 `requires_rate_limit`（扣令牌）
+  拆成两个判断。只读轮询 / 导出 / 历史列表不再扣令牌，`POST /scan`、`/dns`、`/debug/scan` 照扣。
+  鉴权一点没放宽 —— 能读到资产清单和能让你去扫一个域名，是两件不同的坏事。
+- **`/metrics` 的 `path` 标签改成路由模板**：原始 URL path 由客户端完全控制，
+  随机路径能无限新建时间序列（而 `/metrics` 既不免鉴权也不限流）。另加每指标
+  500 条序列的兜底上限。
+- **缓存计数改成绝对赋值**：`cache.stats()` 本身就是累计值，用 `inc()` 叠加等于
+  每抓一次 `/metrics` 再把历史总量加一遍 —— 计数器变成"抓取次数 × 真实事件数"。
+- **后台刷新加最小间隔（120s）**：降级快照以 `fresh_ttl=0` 存、永远判 STALE，
+  只有并发去重时**每一次**读请求都会再拉起一次全量刷新 —— 轮询一个降级域名等于不停重扫上游。
+- **Basic 与 Pro 合流到同一个 single-flight**：Basic 走 `_pipeline_sf["basic"]`、
+  Pro 走 `_discovery_sf`，同时来一个 Basic 和一个 Pro 会让发现层跑两遍
+  （crt.sh + CertSpotter + 15 个源全部翻倍，其中几个有每日配额）。
+- **降级结果不再覆盖"略旧但完整"的 STALE 快照**：12 小时~7 天窗口里的旧快照仍然是完整的，
+  "优先返回旧的完整数据"正是 stale 机制存在的理由。
+- **`previous(healthy_only=True)` 也用在 `/scan/{id}/diff`**：WebUI 与 CLI 语义一致。
+- **桌面模式（双击 exe）遵守 `.env` 的 `PORT` 与 `HOST`**：以前写死 `8000-8003` + `127.0.0.1`，
+  而 `reconifyx serve` 子命令认配置 —— 同一个程序两条启动路径给出两个不同的地址。
+- **报告（markdown）补上"主动扫描授权"与"主动探活"两行**：JSON 里有、CLI 打印了、
+  WebUI 显示了，导出的报告漏了。一份"授权闸拦掉了探活"的报告，"存活主机 0" 会被读成
+  "这个域没有活的服务器"。
+- **WebUI 轮询上限 18 分钟 → 30 分钟**，超时提示改为交出 job_id：Ultra + 外部工具
+  跑半小时是正常的，以前一场没结束的正常扫描会被判成"超时"，用户除了重扫别无办法。
+
+### Fixed
+
+- **`--revoke` 撤到空**：显式写 `none`（与 `ADAPTER_PASSIVE_TOOLS` 同一套约定）。
+  写空串不行 —— 空值会被 `env_ignore_empty` 当成"没填"，退回出厂测试靶清单。
+- **`--no-adapters` 不再吞掉 `--no-sources`**：后者管的是 12 个被动冗余源，
+  与适配层无关，被写在 `else` 分支里导致一起给时静默失效。
+- **`--no-adapters` 也不再吞掉 `--scope` / `--authorize` / `--revoke`**：这三个管的是
+  "允不允许向目标发主动包"，而 1.1.3 起这道闸覆盖**全部**出网通道（外部工具 + 自研探活
+  + TLS + 接管正文抓取）。旧行为下 `scan corp.com --no-adapters --scope off` 会把
+  `--scope off` 静默丢掉：外部工具不跑了，自研探活照样打目标，报告还写着"允许主动扫描"。
+- **授权结论挂到扫描结果上（`ProScanData.active_scope`）**：以前只在适配层账本
+  （`EnrichmentReport.active_scope`）里，而适配层关闭时它是 `None` —— 于是
+  `--no-adapters` 跑出来的报告**一条授权记录都没有**，而"存活主机 0"既可以读成
+  "没有活主机"，也可以读成"本来就不许探"。报告里同时补上"未授权原因"。
+- **`--json -` 旁边再导文件时 stdout 保持纯净**："已写出 + 路径"改走 stderr，
+  否则 `scan x --json - --md r.md | jq .` 会因尾部多了几行而失败。
+- **默认落盘失败 = 失败**：以前只 warn 再退出 0，计划任务拿到"报告写好了、没有变化"，
+  而磁盘上什么都没有（`-o` 指向已有文件 / `NUL` / exe 放在只读目录都会触发）。
+- **同一秒完成的两次扫描不再互相覆盖**：文件名时间戳只精确到秒，后一次会静默覆盖
+  前一次的报告且两次都退出 0。现在冲突时插入 8 位十六进制后缀（仍符合保留期正则）。
+- **`--fail-on-new` 在历史库不可用时返回使用错误（2）**：没有基线时这个判断永远不可能发生，
+  而退出码是 0 —— 调度器视角"判不了"和"没有变化"完全同码。
+- **`diff --fail-on-new` 无基线时返回 1**：不再把"判不了"当成"没有变化"。
+- **`diff_latest()` 的默认 plan 归一化成小写**：写库存 `basic`、默认参数是 `Basic`，
+  走默认参数调用一条也查不到，`diff` 永远说"还没有扫描记录"。
+- **`ADAPTER_DNS_TOOLS` 真正生效**：与另外两个白名单同一语义（未设置 = 不限，`none`/空 = 全禁）。
+- **授权清单同名条目按"最晚到期"合并**：`test.corp.com:2026-01-01,test.corp.com` 以前
+  判未授权（先到先得），而现场 `--authorize` 是追加到末尾 —— "我明明刚授权了却一个工具都不跑"。
+  结果与书写顺序无关，且不会把"过期"变成"永久"（只有真的写了无到期那一条才永久）。
+- **删除型 `Set-Cookie` 不再被算成不安全**：每个登出接口都会有 `session=; Max-Age=0`，
+  浏览器拿到只会删掉它，Secure/HttpOnly/SameSite 没有意义 —— 纯误报，还会把真正的会话
+  cookie 问题埋掉。
+- **`*.json.tmp` 纳入保留期清理**：原子写残留（进程在 write 与 rename 之间被杀、
+  Windows 上目标被占用）以前既不删也不计数，`res/` 只增不减。
+- **`HistoryStore.close()` 与 `record()` 的竞态**：判空在锁外、`_ready` 从不清除，
+  关停瞬间完成的那行历史被静默丢掉（`record()` 不抛也不打日志），下一次 `diff` 说"首次记录"。
+- **`parse_retry_after` 的时区错误**：naive 的 HTTP-date（RFC 语义是 UTC）被拿去和
+  **本地** now 相减，UTC+13 的主机上"未来 3600 秒"算成 0 → 冷却退化成 60 秒；西侧时区会被放大到 6h。
+- **内置骨干源（crt.sh / CertSpotter / FOFA）的 429 冷却只写不读**：`_split_cooling` 只过滤
+  12 个冗余源，三个内置源永远不在名单里。最容易被匿名限流的三个源，冷却状态机是空转的。
+- **冷却读取侧加上限与有限性检查**：写入侧有 `min(..., max_cooldown)`，读取侧没有 ——
+  时钟前跳或手改出远期 `until` 会让源被静默跳过数月；`until` 是 `Infinity` 时
+  `_human_seconds` 抛 `OverflowError`，**每次 Basic 扫描都直接失败**（而 `state.py` 的契约
+  是"状态文件坏了就当没有"）。
+- **`discover()` 被取消时泄露冗余源任务**：它们不属于任何 gather，在 `httpx` 客户端
+  关闭后继续发请求（`Cannot send a request, as the client has been closed`）。
+- **冷却状态读写挪出事件循环**：Windows 上单次 `note_rate_limit` 约 15-25ms，
+  6 个源同时 429 会把 loop 阻塞 200ms 以上，期间轮询 / `/metrics` / `/healthz` 全部停摆。
+- **`ADAPTER_DNS_TOOLS` / theHarvester 的 IP 证据 / `merge_subdomains` 被调用两次** 见上。
+- **适配层 `degraded` 两个方向都判错**：`dnsx` 只回显喂进去的名字却能"抢救"掉冷启动失败
+  （一条新证据都没有），而"替换内置源 + 适配器 0 产出"这种真该降级的情况反而不降级。
+- **`HEAD` 请求不再返回 405**：`curl -I` 与大量 uptime 监控用 HEAD 探活，
+  `/healthz` 返回 405 会让一个健康的进程被判成不可用。
+- **`serve --host ::1` 能起来了**：`try_bind` 写死 `AF_INET`，bind IPv6 地址必然失败，
+  还被报成"端口已被占用"。
+- **`HOST=`（空白）不再绑到 `0.0.0.0`**：`socket.bind(("", port))` 等于 INADDR_ANY，
+  一个"清空配置"的动作会把会主动探测别人域名的服务开到整个局域网。
+- **`PORT=` / `HISTORY_ENABLED=` 等空值不再让 `--help` 崩掉**：`env_ignore_empty=True`。
+- **`API_KEY` 含非 ASCII 时启动即拒绝**：HTTP 头按 latin-1 解码，UTF-8 的中文 key
+  客户端与服务端永远对不上；旧代码还会让 `hmac.compare_digest` 抛 TypeError，
+  于是**每一个**受保护端点返回 500，而 `/healthz` 正常（服务看着活着但 API 全坏）。
+
+### 升级注意
+
+- `API_KEY` 现在必须是 ASCII。已配了中文 key 的部署会在启动时被拒绝并给出提示
+  （这类部署此前本来就无法通过 HTTP 鉴权）。
+- `ADAPTER_DNS_TOOLS` 从"装饰性配置"变成真开关。若你在 `.env` 里把它设成空值或 `none`
+  而实际依赖 `dnsx` 的结果，请改回不设置。
+- 授权清单里同名的多条现在按最晚到期生效：以前"过期条目 + 无到期条目"会判未授权，现在判授权。
+- `reconifyx diff --fail-on-new` 在没有基线时返回 1（以前返回 0）。
+
 ## [1.1.3] - 2026-11-29
 
 **让"说过的话"变成真的**：这一版没有加新功能，修的是三处"文档说了、行为没做到"的

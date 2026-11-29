@@ -128,3 +128,45 @@ async def test_unwritable_path_disables_instead_of_raising(tmp_path):
     assert store.enabled is False
     await store.record(snapshot("job-1", 1.0, []))
     assert await store.stats() == {"scans": 0, "domains": 0}
+
+
+async def test_close_clears_ready_and_later_writes_are_noops(tmp_path):
+    """关库之后 `record()` 必须是明确的 no-op,而不是"看起来成功"。
+
+    1.1.4 修的两个问题:`_conn is None` 的判断在锁外(close 正好插进那个窗口,
+    那行历史就被静默丢掉 —— record() 不抛也不打日志),以及 `_ready` 从不置回
+    False(于是关库后每个调用都"看起来还在",实际全部落空)。真实触发点是服务
+    关停:lifespan 先关库,而刚跑完的扫描任务还在写历史 —— 结果 JSON 落盘了、
+    历史行没了,下一次 diff 显示"首次记录"。
+    """
+    store = await _store(tmp_path)
+    await store.record(snapshot("job-1", 100.0, ["a.x.com"]))
+    assert store.ready is True
+
+    await store.close()
+
+    # 就绪位跟着连接一起落下,调用方据此知道"历史不再可用"
+    assert store.ready is False
+    # 关库后写入:不抛、不写、不假装成功
+    await store.record(snapshot("job-2", 200.0, ["a.x.com", "b.x.com"]))
+    assert await store.previous("example.com", "basic", "job-9") is None
+    assert await store.stats() == {"scans": 0, "domains": 0}
+
+
+async def test_healthy_only_skips_degraded_snapshots(tmp_path):
+    """降级快照不能当基线 —— 这是 --fail-on-new 假警报的根因。"""
+    store = await _store(tmp_path)
+    await store.record(snapshot("good", 100.0, ["a.x.com"]))
+    bad = snapshot("bad", 200.0, [])
+    bad["degraded"] = True
+    await store.record(bad)
+
+    # 不看健康度:最近那条就是降级记录
+    any_prev = await store.previous("example.com", "basic", "now")
+    assert any_prev is not None and any_prev["job_id"] == "bad"
+    # 只看健康:跳过它,基线回到更早那次健康扫描
+    healthy = await store.previous("example.com", "basic", "now", healthy_only=True)
+    assert healthy is not None and healthy["job_id"] == "good"
+    # snapshots 同理 —— `reconifyx diff` 走的就是这条
+    rows = await store.snapshots("example.com", "basic", limit=5, healthy_only=True)
+    assert [row["job_id"] for row in rows] == ["good"]

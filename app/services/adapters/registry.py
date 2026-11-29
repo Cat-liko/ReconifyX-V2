@@ -15,6 +15,12 @@
    - `ADAPTER_PASSIVE_TOOLS=subfinder,amass` → 只跑这两个;**点名了却缺失要在
      notes 里明确告知**,因为那是配置错误,不是"没装就跳过"。
    这两种语义混在一起,用户永远搞不清"为什么我的 amass 没跑"。
+
+   第三条白名单 `ADAPTER_DNS_TOOLS` 单独管 DNS 档(目前只有 dnsx),它必须真的生效:
+   DNS 档默认随 passive 一起跑,`ADAPTER_ROUTE=passive` 并不能把它关掉 ——
+   用户想"零 DNS 静默"时唯一的旋钮就是它。以前这个字段没有任何代码读取,
+   文档承诺的"`ADAPTER_DNS_TOOLS=`(空)即彻底静默"因此是个空开关。
+   **它的空值语义与另外两条白名单不同**:空 = 一个都不跑,理由见 `_dns_allowlist()`。
 """
 
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
@@ -98,6 +104,35 @@ def _allowlist(settings: Any, bucket: str) -> Optional[Set[str]]:
     return parse_tool_list(getattr(settings, field, None))
 
 
+def _dns_allowlist(settings: Any) -> Optional[Set[str]]:
+    """`ADAPTER_DNS_TOOLS` → DNS 档的白名单。
+
+    返回 None 表示"不限制",空集合表示"一个都不跑"。
+
+    **为什么空串在这里是"全禁用",而另外两条白名单的空串是 auto**
+    ----------------------------------------------------------
+    这是本文件唯一一处刻意的不对称,原因有三条:
+
+      1. `docs/ADAPTERS.md` §7 与 `.env.example` 都明写:想彻底静默就设
+         `ADAPTER_DNS_TOOLS=`(空)。照另外两条的语义,空串等于没配,用户会以为
+         自己关掉了 DNS,其实一次没关 —— "看起来生效了、其实没有"的安全控制
+         比没有更糟。
+      2. DNS 档没有别的出口:它属于 passive 路线,`ADAPTER_ROUTE=passive` 不会
+         过滤它,`ADAPTER_PASSIVE_TOOLS` 又会连带把 subfinder/amass 一起关掉。
+         空串是用户表达"只关 DNS"的唯一方式。
+      3. 字段默认值是 `auto`,写成空只可能是有意为之 —— 不存在"手滑清空"的常见路径。
+
+    未设置(字段不存在 / 为 None)仍然 = 不限制,这样直接构造的轻量配置对象
+    (测试、脚本)不会被意外全关。
+    """
+    raw = getattr(settings, "ADAPTER_DNS_TOOLS", None)
+    if raw is None:
+        return None
+    if not str(raw).strip():
+        return set()
+    return parse_tool_list(raw)
+
+
 def _denylist(settings: Any) -> Set[str]:
     return parse_tool_list(getattr(settings, "ADAPTER_DISABLED_TOOLS", "")) or set()
 
@@ -112,13 +147,15 @@ def select(
     """挑出本次该跑的适配器。
 
     过滤链(顺序即优先级):
-        ADAPTERS_ENABLED → ADAPTER_ROUTE → plans → 白名单 → 黑名单 → capability/routes
+        ADAPTERS_ENABLED → ADAPTER_ROUTE → plans → 白名单(passive/active) →
+        DNS 白名单 → 黑名单 → capability/routes
     """
     if not getattr(settings, "ADAPTERS_ENABLED", True):
         return []
 
     mode = str(getattr(settings, "ADAPTER_ROUTE", "passive") or "passive")
     disabled = _denylist(settings)
+    dns_allow = _dns_allowlist(settings)
     route_filter = set(routes) if routes is not None else None
 
     out: List[BaseAdapter] = []
@@ -137,6 +174,12 @@ def select(
         allow = _allowlist(settings, _bucket(adapter.route))
         if allow is not None and adapter.name not in allow:
             continue
+
+        # DNS 档单独再过一道 `ADAPTER_DNS_TOOLS`。它与 passive 白名单是"且"关系:
+        # 想让 dnsx 跑,两边都得放行 —— 否则"零 DNS 静默"会被 passive 白名单绕开。
+        if adapter.route is Route.DNS and dns_allow is not None:
+            if adapter.name not in dns_allow:
+                continue
 
         if not adapter.is_available():
             continue

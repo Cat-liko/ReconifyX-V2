@@ -14,6 +14,20 @@
 本模块用 `asyncio.create_subprocess_exec` + **边读边计数**,读满上限立即 kill,
 超时也 kill 整棵进程树。两条 stream 并发读取,避免经典的单 pipe 死锁。
 
+stdout 与 stderr 的超限处理**必须不一样**
+--------------------------------------------
+两个上限的用途完全不同,把它们塞进同一段"读满就杀"的逻辑会造成两类事故:
+
+  - **stdout 超限 = 工具失控**。32 MiB 的 stdout 说明这个二进制不干正事(或者被
+    目标喂了畸形响应),继续读下去只会吃光内存。这里继续 kill,行为刻意保留。
+  - **stderr 超限 = 只是话多**。64 KiB 的用途仅仅是"留够解释失败的部分" ——
+    Ruby/Python 运行时告警、amass 每个数据源报一行错、whatweb 的弃用提示,
+    都能轻松超过它。为此杀掉进程等于"话多的工具永远跑不完",而且后半段结果全丢。
+
+所以 stderr 超限只**继续读取并丢弃**,绝不杀进程。丢弃时必须继续读:管道写满会让
+子进程阻塞在 write 上,最后仍然变成超时 —— 那比一开始就杀更糟(同样是 0 结果,
+却要多等一个完整超时)。
+
 环境变量白名单
 --------------
 外部工具是第三方代码。全量继承环境意味着本进程里任何 `AWS_SECRET_ACCESS_KEY` /
@@ -129,14 +143,23 @@ _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 @dataclass
 class CommandResult:
-    """一次子进程调用的结果。**不含**任何解码后的业务判断。"""
+    """一次子进程调用的结果。**不含**任何解码后的业务判断。
+
+    `truncated` 与 `stderr_truncated` 刻意分成两个字段,因为它们对"结果是否可信"
+    的含义相反:stdout 被截断意味着**产出丢了**(工具还在吐东西就被我们杀了),
+    而 stderr 被截断只是"失败的线索没留全",产出一条不少。合成一个布尔值的话,
+    报告里就会出现"64 KiB stderr 被写成 32 MiB stdout 超标"这种与事实不符的说明。
+    """
 
     argv: List[str]
     returncode: Optional[int] = None
     stdout: str = ""
     stderr: str = ""
     timed_out: bool = False
+    #: stdout 触发 `max_bytes` 上限(工具失控,读到这里就 kill 了)
     truncated: bool = False
+    #: stderr 触发 64 KiB 诊断预算(只丢 stderr 的尾部,进程没被杀)
+    stderr_truncated: bool = False
     duration_ms: int = 0
     error: Optional[str] = None
 
@@ -144,17 +167,26 @@ class CommandResult:
 class _Buffers:
     """读缓冲。可变对象,超时被取消时仍能取回已读到的部分。"""
 
-    __slots__ = ("stdout", "stderr", "truncated", "hit_cap")
+    __slots__ = ("stdout", "stderr", "stdout_truncated", "stderr_truncated")
 
     def __init__(self) -> None:
         self.stdout = bytearray()
         self.stderr = bytearray()
-        self.truncated = False
-        self.hit_cap = False
+        self.stdout_truncated = False
+        self.stderr_truncated = False
 
 
-def _build_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """组装子进程环境:白名单继承 + 恒定项 + 调用方追加(API key 在这里进)。"""
+def _build_env(
+    extra: Optional[Dict[str, str]] = None, settings: Any = None
+) -> Dict[str, str]:
+    """组装子进程环境:白名单继承 + 恒定项 + 调用方追加(API key 在这里进)。
+
+    `ADAPTER_BIN_DIR` 有两个来源,必须都认:从 shell 里 export 的(在 `os.environ`),
+    以及写进 `.env` 的(只存在于 Settings,不会进 `os.environ`)。只读前者的话,
+    "把便携版工具解到某个目录、再写进 .env"这个最自然的用法对**子进程**无效 ——
+    用户自己的 PATH 看着没问题,但工具内部再 spawn 子工具(amass → 各种解析器、
+    sn1per → nmap)时就找不到它们,表现为"这个工具跑一半就没数据了"。
+    """
     env: Dict[str, str] = {}
     source = os.environ
     for key in _ENV_WHITELIST + _PROXY_VARS + _KEY_ENV_NAMES:
@@ -164,9 +196,15 @@ def _build_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env.update(_CONST_ENV)
 
     # ADAPTER_BIN_DIR 前置到 PATH:用户把便携版工具解到某个目录时,不需要改系统 PATH
-    extra_path = (source.get("ADAPTER_BIN_DIR") or "").strip()
-    if extra_path:
-        env["PATH"] = extra_path + os.pathsep + env.get("PATH", "")
+    bin_dirs: List[str] = []
+    for candidate in (
+        (source.get("ADAPTER_BIN_DIR") or "").strip(),
+        str(getattr(settings, "ADAPTER_BIN_DIR", "") or "").strip() if settings else "",
+    ):
+        if candidate and candidate not in bin_dirs:
+            bin_dirs.append(candidate)
+    if bin_dirs:
+        env["PATH"] = os.pathsep.join([*bin_dirs, env.get("PATH", "")])
 
     for key, value in (extra or {}).items():
         if value:
@@ -275,32 +313,41 @@ async def _kill_tree(proc: asyncio.subprocess.Process) -> None:
 async def _pump(proc: asyncio.subprocess.Process, buf: _Buffers, max_bytes: int) -> None:
     """并发读 stdout / stderr,边读边计数。
 
-    任一 stream 读满上限 → **立即置标记并 kill**,让另一条 stream 尽快 EOF。
-    不这么做的话:被截断的那条不再读、子进程写不进去而阻塞、另一条永远等不到 EOF,
-    整体只能靠超时收场 —— 而超时会把已经读到的好数据一起丢掉。
+    两条 stream 的"读满"动作**刻意不同**(见模块 docstring 里 stdout/stderr 分工一节):
+
+      - stdout 读满 → **立即置标记并 kill**,让另一条 stream 尽快 EOF。
+        不这么做的话:被截断的那条不再读、子进程写不进去而阻塞、另一条永远等不到
+        EOF,整体只能靠超时收场 —— 而超时会把已经读到的好数据一起丢掉。
+      - stderr 读满 → 只置标记,**继续读并丢弃**。stderr 只是"解释为什么失败",
+        话多的工具(Ruby/Python 告警、amass 每个源一行报错)不该因此被自己人杀掉;
+        而且必须继续读,否则管道写满会让子进程卡在 write 上,最后仍然超时。
     """
 
-    async def drain(stream: Any, store: bytearray, limit: int) -> None:
+    async def drain(stream: Any, store: bytearray, limit: int, *, kill_on_overflow: bool) -> None:
         while True:
             chunk = await stream.read(_READ_CHUNK)
             if not chunk:
                 return
             room = limit - len(store)
             if room <= 0:
-                buf.truncated = True
-                buf.hit_cap = True
-                await _kill_tree(proc)
-                return
+                if kill_on_overflow:
+                    buf.stdout_truncated = True
+                    await _kill_tree(proc)
+                    return
+                # stderr:丢掉这一段,接着读 —— 活着比留全更重要
+                buf.stderr_truncated = True
+                continue
             store.extend(chunk[:room])
             if len(chunk) > room:
-                buf.truncated = True
-                buf.hit_cap = True
-                await _kill_tree(proc)
-                return
+                if kill_on_overflow:
+                    buf.stdout_truncated = True
+                    await _kill_tree(proc)
+                    return
+                buf.stderr_truncated = True
 
     await asyncio.gather(
-        drain(proc.stdout, buf.stdout, max_bytes),
-        drain(proc.stderr, buf.stderr, _STDERR_MAX_BYTES),
+        drain(proc.stdout, buf.stdout, max_bytes, kill_on_overflow=True),
+        drain(proc.stderr, buf.stderr, _STDERR_MAX_BYTES, kill_on_overflow=False),
     )
 
 
@@ -325,11 +372,16 @@ async def execute(
     max_bytes: int,
     cwd: Optional[str] = None,
     env_extra: Optional[Dict[str, str]] = None,
+    settings: Any = None,
 ) -> CommandResult:
     """执行一个外部命令。**永不抛异常**,所有问题都落在返回值里。
 
     这是整个适配层唯一的外部命令出口 —— 测试只需要 mock 这一个函数,就能让任意
     适配器在离线下"跑起来"(见 docs/ADAPTERS.md §15)。
+
+    `settings` 只用来补齐 `ADAPTER_BIN_DIR`(写进 `.env` 的那一份不会出现在
+    `os.environ` 里)。传 None 时行为与旧版完全一致,`locate` 的版本探测就是这样
+    调用的 —— 探测不需要子进程再找别的工具。
     """
     argv_list = [str(a) for a in argv]
     started = time.perf_counter()
@@ -348,7 +400,7 @@ async def execute(
         proc = await asyncio.create_subprocess_exec(
             *argv_list,
             cwd=cwd or None,
-            env=_build_env(env_extra),
+            env=_build_env(env_extra, settings),
             **_spawn_kwargs(),
         )
     except FileNotFoundError:
@@ -393,7 +445,8 @@ async def execute(
             returncode=proc.returncode,
             stdout=_decode(bytes(buf.stdout)),
             stderr=_decode(bytes(buf.stderr)),
-            truncated=buf.truncated,
+            truncated=buf.stdout_truncated,
+            stderr_truncated=buf.stderr_truncated,
             duration_ms=elapsed(),
             error=f"execution failed: {type(exc).__name__}: {exc}",
         )
@@ -404,7 +457,8 @@ async def execute(
         stdout=_decode(bytes(buf.stdout)),
         stderr=_decode(bytes(buf.stderr)),
         timed_out=timed_out,
-        truncated=buf.truncated,
+        truncated=buf.stdout_truncated,
+        stderr_truncated=buf.stderr_truncated,
         duration_ms=elapsed(),
     )
     if timed_out and not result.stdout and not result.stderr:

@@ -27,8 +27,10 @@ from typing import List, Optional, Sequence
 # 端口占用的实现放在 app/core/net.py:CLI 的 `serve` 与桌面模式共用同一套
 # "先 bind 成功、再把同一个 socket 交给 uvicorn" 的逻辑,避免两边行为不一致
 # (一边没有 check-then-bind 竞态、另一边有,是这次修 bug 时发现的)。
-from app.core.net import PREFERRED_PORTS, pick_socket
+from app.core.net import PREFERRED_PORTS, address_family, pick_socket
 
+#: 桌面模式的兜底监听地址。真正的地址取自 ``settings.HOST`` —— 这个常量只在
+#: 拿设置失败时用得上(见 serve 里的注释)。
 HOST = "127.0.0.1"
 
 #: 顶层选项:必须原样透传,不能补 ``serve`` 前缀(argparse 的子命令解析器不认识它们)
@@ -66,46 +68,63 @@ def cli_subcommands() -> frozenset:
     return frozenset()
 
 
-def _open_browser_when_ready(port: int, timeout: float = 20.0) -> None:
+def _open_browser_when_ready(host: str, port: int, timeout: float = 20.0) -> None:
     """等端口真的能连上再开浏览器,而不是睡固定时长赌它已经起来了。"""
+    family = address_family(host)
     deadline = time.time() + timeout
     while time.time() < deadline:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe = socket.socket(family, socket.SOCK_STREAM)
         try:
             probe.settimeout(0.5)
-            if probe.connect_ex((HOST, port)) == 0:
-                webbrowser.open(f"http://{HOST}:{port}/", new=1)
+            if probe.connect_ex((host, port)) == 0:
+                webbrowser.open(f"http://{host}:{port}/", new=1)
                 return
         finally:
             probe.close()
         time.sleep(0.15)
 
 
+def _port_order(configured: int, fallback: Sequence[int]) -> List[int]:
+    """配置里的端口排最前,再依次退让到 8000-8003。去重但保持顺序。"""
+    ordered: List[int] = []
+    for value in (configured, *fallback):
+        if value and value not in ordered:
+            ordered.append(value)
+    return ordered
+
+
 def serve(open_browser: bool = True, ports: Sequence[int] = PREFERRED_PORTS) -> int:
-    """起服务(阻塞直到 Ctrl+C)。返回进程退出码。"""
+    """起服务(阻塞直到 Ctrl+C)。返回进程退出码。
+
+    监听地址与端口都取自配置(1.1.4):以前桌面模式把 ``HOST`` 和四个首选端口
+    写死在代码里,于是 ``.env`` 里配了 ``PORT=9000`` 的部署,双击 exe 仍然起在
+    8000 —— 而 ``reconifyx serve`` 子命令是认这个配置的。同一个程序两条启动路径
+    给出两个不同的地址,是最难排的一类问题(防火墙放行的是 9000,你却在查 8000)。
+    """
     import uvicorn
 
     from app.core.config import get_settings
     from app.main import app
 
     settings = get_settings()
-    sock = pick_socket(HOST, ports)
+    host = (settings.HOST or HOST).strip() or HOST
+    sock = pick_socket(host, _port_order(settings.PORT, ports))
     port = sock.getsockname()[1]
 
     print()
     print(f"  {settings.PROJECT_NAME} v{settings.VERSION}")
-    print(f"  本地地址: http://{HOST}:{port}/")
+    print(f"  本地地址: http://{host}:{port}/")
     print(f"  数据目录: {settings.RESULT_DIR}/")
     print("  停止服务: Ctrl+C")
     print()
 
     if open_browser:
         threading.Thread(
-            target=_open_browser_when_ready, args=(port,), daemon=True
+            target=_open_browser_when_ready, args=(host, port), daemon=True
         ).start()
 
     config = uvicorn.Config(
-        app, host=HOST, port=port, log_level=settings.LOG_LEVEL, access_log=False
+        app, host=host, port=port, log_level=settings.LOG_LEVEL, access_log=False
     )
     server = uvicorn.Server(config)
     server.run(sockets=[sock])

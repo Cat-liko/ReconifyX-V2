@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -221,12 +222,15 @@ def test_malformed_cooldown_entry_does_not_disable_everything(tmp_path):
         PASSIVE_STATE_PATH=str(tmp_path / "state.json"),
     )
     path = Path(settings.PASSIVE_STATE_PATH)
+    # 好条目必须落在正常范围内:写入侧永远夹在 PASSIVE_COOLDOWN_MAX_SECONDS 以内,
+    # 所以"1e12 这种远期值"现在被读侧判定为坏数据(见 state._remaining_seconds)。
+    good_until = time.time() + 600
     path.write_text(
         json.dumps(
             {
                 "version": 1,
                 "sources": {
-                    "otx": {"until": 1e12, "seconds": 600, "reason": "ok"},
+                    "otx": {"until": good_until, "seconds": 600, "reason": "ok"},
                     "broken": {"until": "tomorrow", "seconds": 600},
                 },
             }

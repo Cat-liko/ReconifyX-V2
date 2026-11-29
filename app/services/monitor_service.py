@@ -25,7 +25,7 @@ CLI 没有 job。而"变化监控"这件事在运维现场就是**一条计划�
 import logging
 import time
 import uuid
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Sequence
 
 from app.core import history as history_module
 from app.services import diff_service
@@ -88,13 +88,22 @@ async def scan_with_baseline(
     owns_store = store is None
     store = store if store is not None else await open_store(settings)
     history_on = bool(getattr(store, "enabled", False))
+    history_ready = bool(getattr(store, "ready", False))
     previous: Optional[Dict[str, Any]] = None
+    baseline_skipped_degraded = False
     try:
         # 先在写之前取基线。虽然 `previous()` 会按 job_id 排除本次,
         # 但"读旧、写新"这个顺序没有歧义,以后改查询也不用担心。
-        previous = await store.previous(
-            domain_key, plan_norm, job_id, before=finished
-        )
+        latest = await store.previous(domain_key, plan_norm, job_id, before=finished)
+        if latest is not None and latest.get("degraded"):
+            # 上一次是**降级**跑:它不能当基线(见下面那段长注释),往前找最近一次
+            # 健康的。找不到就当作"还没有基线",而不是拿残缺数据硬比。
+            baseline_skipped_degraded = True
+            previous = await store.previous(
+                domain_key, plan_norm, job_id, before=finished, healthy_only=True
+            )
+        else:
+            previous = latest
         await store.record(snapshot)
     except Exception:  # noqa: BLE001 - 历史是增强,不能影响扫描本身
         logger.warning("failed to record baseline for %s", domain_key, exc_info=True)
@@ -102,7 +111,9 @@ async def scan_with_baseline(
         if owns_store:
             await store.close()
 
-    diff = diff_service.compute_diff(domain_key, previous, snapshot)
+    diff = diff_service.compute_diff(
+        domain_key, previous, snapshot, baseline_skipped_degraded=baseline_skipped_degraded
+    )
 
     return {
         "domain": domain_key,
@@ -115,6 +126,7 @@ async def scan_with_baseline(
         "previous": previous,
         "diff": diff,
         "history_enabled": history_on,
+        "history_ready": history_ready,
         "started_at": started,
         "finished_at": finished,
     }
@@ -154,25 +166,58 @@ def has_new_assets(diff: Any) -> bool:
     )
 
 
+class DiffOutcome(NamedTuple):
+    """``diff_latest()`` 的结果。字段比元组多,所以给名字而不是下标。
+
+    前两个字段就是"有没有可比的东西"的三态来源,后两个字段让调用方能区分
+    "历史库关着"和"历史库开着但一条记录都没有" —— 这两种下一步动作完全不同。
+    """
+
+    diff: Optional[Any]
+    usable: int          # 可用的健康快照数(0/1/2)
+    degraded_skipped: int  # 最近两条里有几条是降级跑(已跳过)
+    history_enabled: bool  # 历史功能开没开
+    history_ready: bool    # 库到底打开成功了没(目录只读/路径错时会 False)
+
+
 async def diff_latest(
-    domain: str, plan: str = "Basic", *, settings: Any = None
-) -> Tuple[Optional[Any], int]:
+    domain: str, plan: str = "basic", *, settings: Any = None
+) -> DiffOutcome:
     """不算扫描:直接拿库里最近两次快照做差异(供 `reconifyx diff`)。
 
-    返回 ``(diff, 现有快照数)``。快照数用于区分两种"没有差异":
-    「从来没跑过」(0)和「只跑过一次,还没有基线」(1)—— 这两种的下一步动作
-    完全不同(去跑一次 vs 再跑一次),所以必须分开告诉用户。
+    三态必须分开告诉用户,因为下一步动作完全不同:
+      - ``usable == 0``:"从来没跑过 / 跑过但历史没开",去跑一次;
+      - ``usable == 1``:"只有一次,还没有基线",再跑一次;
+      - ``degraded_skipped > 0``:最近有几次是降级跑,不能拿来比。
+
+    ``plan`` 在这里**必须归一化成小写**(1.1.4 修的):写库的时候存的是
+    `basic`/`pro`/`ultra`(scan_domain 会 `.lower()`),而这个函数的默认参数以前
+    写的是展示名 `Basic`。走默认参数调用就一条也查不到,`diff` 永远说
+    "还没有扫描记录",而库里明明有两条。CLI 之所以没暴露,是因为 argparse 的
+    choices 是小写并显式传参 —— 任何库调用方都会踩。
     """
     from app.main import settings as api_settings
 
     settings = settings or api_settings
+    plan_norm = (plan or "basic").strip().lower()
     store = await open_store(settings)
     try:
-        rows = await store.snapshots(domain, plan, limit=2)
+        enabled = bool(getattr(store, "enabled", False))
+        ready = bool(getattr(store, "ready", False))
+        rows = await store.snapshots(domain, plan_norm, limit=2, healthy_only=True)
+        # 再取一次不限健康度的:只为告诉用户"我跳过了几条",不是拿来比较的
+        recent = await store.snapshots(domain, plan_norm, limit=2)
     finally:
         await store.close()
 
+    degraded_skipped = sum(1 for row in recent if row.get("degraded"))
     if len(rows) < 2:
-        return None, len(rows)
+        return DiffOutcome(None, len(rows), degraded_skipped, enabled, ready)
     current, previous = rows[0], rows[1]
-    return diff_service.compute_diff(domain, previous, current), len(rows)
+    return DiffOutcome(
+        diff_service.compute_diff(domain, previous, current),
+        len(rows),
+        degraded_skipped,
+        enabled,
+        ready,
+    )

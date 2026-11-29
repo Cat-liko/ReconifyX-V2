@@ -28,6 +28,22 @@ from app.services.adapters.parsers import clean_host
 
 _IPV4_PARTS = 4
 
+#: 一条观测最多能从 `detail` 里并出多少个 IP 资产。
+#:
+#: 外部工具的输出是**不可信输入**:一个坏掉的聚合器完全可能把几万个 IP 塞进
+#: detail,而每个 IP 都会变成一条资产、进报告、进 diff。theHarvester 自己就限 50 条,
+#: 这里留一倍余量。
+_DETAIL_IPS_MAX = 64
+
+#: `detail` 里可能装 IP 列表的键。
+#:
+#: 为什么是一张表而不是一个键:同一个概念在不同适配器里叫法不同(`ips` / `ip` /
+#: `addresses`),而 theHarvester 用自己的前缀 `theharvester_ips`(避免与通用键混淆)。
+#: 合并层必须把这些都覆盖到,否则"host 是本域、IP 装在 detail 里"这类观测会被
+#: **静默丢光** —— 而 theHarvester 最核心的增量(邮件服务器 / 回源 IP)正好长这样,
+#: 报告里却仍然记着 `count=5`,那是"计数器说谎"。
+_DETAIL_IP_KEYS = ("ips", "ip", "theharvester_ips", "addresses", "resolved_ips")
+
 
 def is_ip(value: str) -> bool:
     """粗略但够用的 IP 判定（不做位运算，只判形状）。"""
@@ -193,6 +209,11 @@ class EnrichmentAccumulator:
             if is_ip(host):
                 self._merge_asset(host, hostnames=(), ports=observation.ports,
                                   products=observation.products)
+            else:
+                # host 不是 IP,但这条观测是按 IP 分类的 —— IP 只可能装在 detail 里
+                # (theHarvester 就是这样:host=主域、kind="ip"、IP 在 detail)。
+                # 以前这里直接 return,于是"最核心的增量"在报告里没有任何落点。
+                self._merge_detail_ips(observation)
             return
 
         # ---- 主机名：先过归属 + 语法 + 深度 ----
@@ -240,6 +261,44 @@ class EnrichmentAccumulator:
         hint = self._takeover_hint(observation, source)
         if hint is not None:
             self.takeover_hints.setdefault(host, []).append(hint)
+
+    def _merge_detail_ips(self, observation: AdapterObservation) -> None:
+        """把 `detail` 里的 IP 列表并成 IP 资产。
+
+        为什么不把 `observation.host`(那个主域)挂成这些 IP 的 hostname:
+        theHarvester 的 `ips` 来自证书日志 / OTX / URLScan 等第三方,是"和这个域
+        一起出现过"的地址,不等于"这个域解析到它"。共享主机、CDN、历史解析都会让它
+        对不上。本层的既有立场是"先到先得,不猜"(见 merge_assets)—— 把不确定写成
+        事实比少一条关联危险得多。所以只落 IP,不编造 FQDN↔IP 关系。
+
+        同理,这条观测上的端口 / 指纹也不并到这些 IP 上:一组 IP 配一组端口时,
+        谁对谁没有答案,均摊到每个 IP 上是纯粹的捏造。
+        """
+        candidates: List[str] = []
+        if observation.ip:
+            candidates.append(str(observation.ip))
+        detail = observation.detail or {}
+        for key in _DETAIL_IP_KEYS:
+            raw = detail.get(key)
+            if raw is None:
+                continue
+            values = raw if isinstance(raw, (list, tuple, set)) else [raw]
+            for item in values:
+                if isinstance(item, (dict, list, tuple, set)):
+                    continue
+                text = str(item).strip()
+                if text:
+                    candidates.append(text)
+
+        for value in candidates:
+            ip = value.strip().strip("[]").lower()
+            if not is_ip(ip):
+                continue
+            if ip not in self.extra_assets and len(self.extra_assets) >= _DETAIL_IPS_MAX:
+                # 上限只约束"新增",已在表里的 IP 仍然允许合并 —— 否则同一个 IP 的
+                # 后续信息会因为一条无关的畸形观测被丢掉。
+                break
+            self._merge_asset(ip, hostnames=(), ports=(), products=())
 
     def _takeover_hint(
         self, observation: AdapterObservation, source: str

@@ -24,9 +24,31 @@ from typing import Optional, Sequence
 PREFERRED_PORTS = (8000, 8001, 8002, 8003)
 
 
+def address_family(host: str) -> int:
+    """这个 host 该用哪个地址族 bind。
+
+    为什么要问系统而不是判断字符串里有几个冒号:``localhost`` 在不同机器上解析成
+    IPv4 或 IPv6 都可能,``::1`` 只能走 IPv6。上一版写死 ``AF_INET``,于是
+    ``reconifyx serve --host ::1``(CLI 自己把它列为受支持的 loopback)永远 bind
+    失败,还被报成"端口已被占用" —— 一个纯 IPv6 回环服务被说成端口冲突,排查方向
+    完全被带歪。这里优先 IPv4(保持既有行为),解析不出 IPv4 才用 IPv6。
+    """
+    try:
+        infos = socket.getaddrinfo(host or None, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return socket.AF_INET
+    families = {info[0] for info in infos}
+    if socket.AF_INET in families:
+        return socket.AF_INET
+    if socket.AF_INET6 in families:
+        return socket.AF_INET6
+    return socket.AF_INET
+
+
 def try_bind(host: str, port: int) -> Optional[socket.socket]:
     """尝试占住一个 socket。成功返回已 listen 的 socket,失败返回 None。"""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    family = address_family(host)
+    sock = socket.socket(family, socket.SOCK_STREAM)
     try:
         sock.bind((host, port))
         sock.listen(128)

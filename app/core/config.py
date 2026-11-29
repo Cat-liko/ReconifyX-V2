@@ -1,7 +1,9 @@
 import sys
 from functools import lru_cache
 from pathlib import Path
+from typing import List, Tuple
 
+from pydantic import ValidationError, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +32,67 @@ def base_dir() -> Path:
 
 BASE_DIR = base_dir()
 
+#: 必须 >= 1 的整数项。为什么要有这张表(1.1.4):
+#:
+#: 这些值一旦是 0,代码不会报错,而是走进一个**看起来在正常工作**的分支 —— 这是最坏的
+#: 一种配置错误。三个具体例子:
+#:
+#:   - ``PROBE_CONCURRENCY_CAP=0`` → ``asyncio.Semaphore(0)`` → 每个探活任务的
+#:     ``async with sem`` 永远等不到令牌 → 整次扫描**永久卡在 running**,超时机制
+#:     也救不了(它管的是网络,不管信号量),用户只能看着进度条不动;
+#:   - ``PROBE_TIMEOUT_SECONDS=0`` → 每个目标"立刻超时" → ``total_live=0``,
+#:     报告读起来像"这个域没有活的服务器";
+#:   - ``JOB_TTL_SECONDS=0`` → job 刚写完就过期 → 每次轮询都 404,界面提示
+#:     "任务不存在或已过期",但后台其实扫完了。
+#:
+#: 三者都不抛异常、都有"业务正常"的假象。所以宁可启动时**拒绝启动**并把哪一项写错
+#: 直接说出来 —— 静默夹到 1 也不行:那会把一次 5 分钟的扫描变成 8 小时,用户同样
+#: 不知道为什么。
+_POSITIVE_INTS: Tuple[str, ...] = (
+    "PORT",
+    "RATE_LIMIT_PER_MINUTE",
+    "RATE_LIMIT_BURST",
+    "BATCH_MAX_DOMAINS",
+    "CACHE_MAXSIZE",
+    "SOURCE_MAX_BYTES",
+    "PROBE_CONCURRENCY_CAP",
+    "PROBE_TLS_MAX_TARGETS",
+    "AUDIT_CONCURRENCY_CAP",
+    "TAKEOVER_CONCURRENCY_CAP",
+    "JOB_STORE_MAXSIZE",
+    "HISTORY_MAX_SCANS_PER_DOMAIN",
+    "ADAPTER_MAX_CONCURRENCY",
+    "ADAPTER_MAX_TARGETS",
+    "ADAPTER_DNS_MEMORY_RETAIN_DAYS",
+    "NAABU_TOP_PORTS",
+    "NMAP_MAX_TARGETS",
+    "WHATWEB_MAX_TARGETS",
+    "WAFW00F_MAX_TARGETS",
+    "GOWITNESS_MAX_TARGETS",
+    "GAU_MAX_URLS",
+    "KATANA_DEPTH",
+)
+
+#: 必须 > 0 的浮点项(0 会让每一次探测/查询立刻超时,表现为"目标全灭")
+_POSITIVE_FLOATS: Tuple[str, ...] = (
+    "SOURCE_TIMEOUT_SECONDS",
+    "PROBE_TIMEOUT_SECONDS",
+    "PROBE_OVERALL_TIMEOUT_SECONDS",
+    "DNS_TIMEOUT_SECONDS",
+    "SUBDOMAIN_DNS_TIMEOUT_SECONDS",
+    "TAKEOVER_DNS_TIMEOUT_SECONDS",
+    "TLS_TIMEOUT_SECONDS",
+    "ADAPTER_TIMEOUT_SECONDS",
+)
+
+#: 这几项允许 0,但 0 有明确含义,不能当错误处理:
+#:   - ``RESULT_MAX_FILES=0``  = 不清理结果目录(见 export_service.prune_results)
+#:   - ``CACHE_TTL_SECONDS=0`` = 不用新鲜缓存,每次都现拉
+#:   - ``ADAPTER_PROBE_TTL_SECONDS=0`` = 每次都重新探测工具可用性
+_ZERO_MEANS_SOMETHING = frozenset(
+    {"RESULT_MAX_FILES", "CACHE_TTL_SECONDS", "ADAPTER_PROBE_TTL_SECONDS"}
+)
+
 
 class Settings(BaseSettings):
     """全局配置。所有敏感项从环境变量 / .env 读取,严禁硬编码在业务逻辑中。"""
@@ -38,11 +101,19 @@ class Settings(BaseSettings):
         env_file=str(BASE_DIR / ".env"),
         env_file_encoding="utf-8",
         extra="ignore",
+        # 空值等于"没填"(1.1.4)。
+        #
+        # ``PORT=`` / ``HISTORY_ENABLED=`` 这种"把值清空,想回到默认"的写法在运维
+        # 里太常见了。但 pydantic 会把空串当成"给了个空值"去做类型转换,于是
+        # ``int("")`` 直接抛 ValidationError —— 而且这个异常发生在 import 期,
+        # 连 ``reconifyx --help`` 都跑不出来,用户看到的是一段 pydantic 堆栈。
+        # 打开这个开关后,空值退回字段默认值,行为符合直觉。
+        env_ignore_empty=True,
     )
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.3"
+    VERSION: str = "1.1.4"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -338,6 +409,11 @@ class Settings(BaseSettings):
     # 写成逗号清单(如 `subfinder,amass`)则只跑这几个 —— 此时"点名了却没装"会在
     # notes 里明确告知,因为那是配置错误而不是"没装就跳过"。
     ADAPTER_PASSIVE_TOOLS: str = "auto"
+    # DNS 档白名单(dnsx 只有一个成员)。1.1.4 之前它**没有任何代码读取** ——
+    # 文档给出的"零 DNS 静默"配方(route=passive + 这里留空)照做之后 dnsx 照跑。
+    # 现在它与另外两条同语义,只有一个例外:空值在这里表示**全禁用**。
+    # 理由是 DNS 档属于 passive 路线、没有别的关法,而文档承诺的核心用法正是
+    # "把它留空就彻底静默"(见 docs/ADAPTERS.md 与 .env.example)。
     ADAPTER_DNS_TOOLS: str = "auto"
     ADAPTER_ACTIVE_TOOLS: str = "auto"
     # 黑名单(优先级高于白名单)。临时关掉某个爱出问题的工具时用。
@@ -475,7 +551,167 @@ class Settings(BaseSettings):
     CHAOS_KEY: str = ""
     HUNTER_API_KEY: str = ""
 
+    # ==================== 配置自检 ====================
+
+    @model_validator(mode="after")
+    def _check_settings(self) -> "Settings":
+        """把"配置写错了但程序看起来在正常工作"的情况挡在启动前。
+
+        这个校验器只拒绝**明确坏掉**的值:0 或负数的并发数/超时/上限。它们全部
+        有同一个特征 —— 不会抛异常,只会让结果变空或让进程卡住,而现象与"目标
+        就是没有资产"无法区分。与其让运维对着一个空报告查两小时,不如启动时就
+        说清楚是哪一项、应该是什么范围。
+        """
+        problems: List[str] = []
+        for name in _POSITIVE_INTS:
+            value = getattr(self, name)
+            if value < 1:
+                problems.append(f"{name}={value}(要求 >= 1 的整数)")
+        for name in _POSITIVE_FLOATS:
+            value = getattr(self, name)
+            if not value > 0:  # 同时挡住 0、负数与 NaN
+                problems.append(f"{name}={value}(要求 > 0 的秒数)")
+        if not 1 <= self.PORT <= 65535:
+            problems.append(f"PORT={self.PORT}(合法范围 1-65535)")
+        if self.JOB_TTL_SECONDS < _MIN_JOB_TTL_SECONDS:
+            problems.append(
+                f"JOB_TTL_SECONDS={self.JOB_TTL_SECONDS}"
+                f"(要求 >= {_MIN_JOB_TTL_SECONDS};再小的话客户端还没轮询到 job 就被回收了)"
+            )
+        if self.API_KEY:
+            # 为什么必须 ASCII:HTTP 头在服务端是按 latin-1 解码的,一个 UTF-8 的
+            # 中文 key 经过客户端编码、服务端解码之后**永远**与原值对不上。
+            # 更糟的是旧代码用 hmac.compare_digest 比两个 str,碰到非 ASCII 直接抛
+            # TypeError → 每一个受保护端点都 500(健康检查不走鉴权,所以服务看着是活的)。
+            # 与其让用户对着"服务活着但 API 全 500"排查,不如启动时直说。
+            try:
+                self.API_KEY.encode("ascii")
+            except UnicodeEncodeError:
+                problems.append(
+                    "API_KEY(必须只含 ASCII:HTTP 头按 latin-1 解码,"
+                    "非 ASCII 的 key 客户端与服务端永远对不上;请改用随机十六进制)"
+                )
+        if problems:
+            raise ValueError(
+                "invalid settings:\n  - " + "\n  - ".join(problems)
+            )
+
+        # HOST 只写空白 = 想用默认值。这里必须显式兜回回环地址:
+        # socket.bind(("", port)) 等价于 INADDR_ANY,一个"清空配置"的动作会把
+        # 一个会主动探测别人域名的服务开到整个局域网,而横幅上只显示 http://:8000/。
+        self.HOST = (self.HOST or "").strip() or "127.0.0.1"
+        return self
+
+
+#: job 最短保留时间。客户端 1.2s 轮询一次,低于这个数量级等于"永远查不到结果"。
+_MIN_JOB_TTL_SECONDS = 10
+
+
+def _safe_stderr(text: str) -> None:
+    """往 stderr 写一句中文,写不进去也不许抛异常。
+
+    配置文件是在 **import 期**被读的,那一刻 `ensure_safe_streams()` 可能还没跑过
+    (模块导入发生在 CLI 入口之前)。英文 Windows 的 cp437 stderr 编不出中文,
+    直接 write 会抛 UnicodeEncodeError —— 一个"提醒你配置写错了"的提示把进程打死,
+    比原本的错误还糟。编不出来就退化成 ASCII 转义,意思仍然读得懂。
+    """
+    stream = sys.stderr
+    if stream is None:  # pythonw / 已分离的控制台
+        return
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        stream.write(text.encode("ascii", "backslashreplace").decode("ascii"))
+    except (ValueError, OSError):
+        pass
+
+
+def _env_file_keys() -> List[str]:
+    """读出 .env 里出现的键名(只取键,不需要值)。
+
+    .env 可能不存在 —— 那是完全正常的部署形态(全用环境变量),返回空表。
+    """
+    path = BASE_DIR / ".env"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    keys: List[str] = []
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text or text.startswith("#") or "=" not in text:
+            continue
+        key = text.split("=", 1)[0].strip()
+        if key.startswith("export "):
+            key = key[len("export ") :].strip()
+        if key:
+            keys.append(key)
+    return keys
+
+
+def _warn_unknown_env_keys() -> List[str]:
+    """指出 .env 里那些"写了但没有任何代码读"的键,返回它们的名字。
+
+    为什么值得单独做一件事:``extra="ignore"`` 让拼错的键**静默失效**。而这里的
+    键名都长得很像,``APIKEY`` / ``API_KEY_`` / ``PROBE_CONCURENCY_CAP`` 少一个
+    字母就整项不生效。安全相关的几个尤其危险:运维以为鉴权开着(写了
+    ``APIKEY=xxx``),实际 ``API_KEY`` 为空 —— 服务对局域网完全敞开,而且从任何
+    界面都看不出来。
+    """
+    known = set(Settings.model_fields)
+    unknown = [key for key in _env_file_keys() if key.isupper() and key not in known]
+    if not unknown:
+        return []
+    _safe_stderr(
+        "warning: .env 里有未被识别的配置项(拼错了?这些键不会生效): "
+        + ", ".join(sorted(set(unknown)))
+        + "\n"
+    )
+    return unknown
+
+
+def _explain_invalid_settings(exc: Exception) -> None:
+    """把 pydantic 的 ValidationError 翻译成一段能直接照做的中文说明。
+
+    默认的 pydantic 输出有 30 多行,包含 model 名、字段定位、``input_value=...``
+    和文档链接 —— 对一个双击 exe 的用户来说那只是一片红色堆栈。这里只留下
+    "哪一项、应该是什么"那句,其余装饰全部去掉。
+    """
+    problems: List[str] = []
+    others: List[str] = []
+    for raw in str(exc).splitlines():
+        line = raw.strip()
+        if not line or "For further information visit" in line:
+            continue
+        # pydantic 会在 message 后面追加 " [type=value_error, input_value={...}]"
+        line = line.split(" [type=", 1)[0].rstrip()
+        if "validation error for" in line:
+            continue
+        if line.startswith("- "):
+            problems.append("  " + line)
+        else:
+            others.append("  " + line)
+
+    # 本模块的校验器给出的问题列表最有用(带"要求是什么");没有它才退回 pydantic
+    # 的逐字段说明(比如 PORT=abc 这种类型错误,我们的校验器根本没机会跑)。
+    detail = "\n".join(problems or others) or str(exc)
+
+    _safe_stderr("配置有误,已停止启动:\n" + detail + "\n")
+    _safe_stderr(f"请检查 {BASE_DIR / '.env'} 或对应的环境变量。\n")
+
 
 @lru_cache
 def get_settings() -> Settings:
-    return Settings()
+    """读配置。配置非法时**不带着坏值继续跑**,而是说清楚哪里错、退出。
+
+    退出码用 2(用法/配置错误),和 CLI 的约定一致:0=正常,1=出错,2=用法错误。
+    这里刻意让进程直接退出而不是抛异常穿透到 FastAPI —— 一个并发数为 0 的进程
+    即使起来了也只会卡住,晚失败不如早失败。
+    """
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        _explain_invalid_settings(exc)
+        raise SystemExit(2) from None
+    _warn_unknown_env_keys()
+    return settings

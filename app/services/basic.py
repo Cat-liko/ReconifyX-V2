@@ -21,8 +21,9 @@
 import asyncio
 import json
 import logging
+import math
 import re
-from typing import Dict, List, Set, Tuple
+from typing import Any, Dict, List, Set, Tuple
 
 import httpx
 
@@ -32,7 +33,7 @@ from app.core.publicsuffix import embedded_registrable_domain
 from app.schemas.scan import AssetRecord, SourceHealth
 from app.services import sources as passive_sources
 from app.services.sources import state as source_state
-from app.services.sources.base import SourceResult
+from app.services.sources.base import SourceResult, rate_limited
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +101,12 @@ async def _fetch_crtsh(client: httpx.AsyncClient, domain: str, s: Settings) -> _
                 params={"q": f"%.{domain}", "output": "json", "deduplicate": "Y"},
                 timeout=s.SOURCE_TIMEOUT_SECONDS,
             )
+            # 429 不是瞬时故障:重试只会让上游更烦,而且重试完 detail 会变成
+            # `failed after retries: HTTPStatusError` —— 既看不出是限流,也进不了
+            # 冷却(冷却判据只认 `rate-limited` / `retry_after`)。所以单独收口,
+            # 并把上游在 Retry-After 里写的秒数带出去。
+            if resp.status_code == 429:
+                return rate_limited(r, resp)
             resp.raise_for_status()
             # 超大响应(大域名动辄数十 MB)不是瞬时故障,重试也不会变小:
             # 直接判该源失败并如实上报,避免把畸形/超大 JSON 读进解析器。
@@ -143,9 +150,12 @@ async def _fetch_certspotter(client: httpx.AsyncClient, domain: str, s: Settings
             headers=headers or None,
             timeout=s.SOURCE_TIMEOUT_SECONDS,
         )
-        # 429 = 匿名限额用尽,如实标记而非静默吞掉
+        # 429 = 匿名限额用尽,如实标记而非静默吞掉。
+        # 必须走 rate_limited 而不是 finalize:上游通常在 Retry-After 里写明要等多久,
+        # finalize 会把那个数字丢掉,冷却只能退化成默认值(900s)—— 上游要求一小时的
+        # 场合我们每 15 分钟又会去敲一次门,这正是冷却机制要消灭的行为。
         if resp.status_code == 429:
-            return r.finalize(ok=False, detail="rate-limited (429)")
+            return rate_limited(r, resp)
         resp.raise_for_status()
         for issuance in resp.json() or []:
             for raw in issuance.get("dns_names", []) or []:
@@ -340,7 +350,13 @@ def _single_source_fqdns(
 
 def _human_seconds(seconds: float) -> str:
     """把剩余秒数说成人话。给报告读的不是机器,`3120s` 需要心算。"""
-    total = int(max(0, seconds))
+    value = float(seconds or 0)
+    if not math.isfinite(value):
+        # `int(inf)` 会抛 OverflowError。读取侧已经夹过非有限值(见
+        # state._remaining_seconds),这里是最后一道保险:报告文案永远不该
+        # 成为一次扫描失败的原因。
+        value = 0.0
+    total = int(max(0, value))
     if total < 90:
         return f"{total}s"
     if total < 5400:
@@ -348,21 +364,63 @@ def _human_seconds(seconds: float) -> str:
     return f"{round(total / 3600, 1)}h"
 
 
+class _BuiltinSource:
+    """内置源的调度载体:名字 + 取数协程函数。
+
+    为什么需要它:冷却过滤只认 `.name`,调度只要一个可调用的 `fetch`;
+    内置源原本是三个裸函数,没有名字可查。包一层之后,内置源与 12 个冗余源
+    在 `_split_cooling` 看来是同一个形状,冷却规则只有一份实现。
+    """
+
+    __slots__ = ("name", "fetch")
+
+    def __init__(self, name: str, fetch: Any):
+        self.name = name
+        self.fetch = fetch
+
+
+def _builtin_fetchers() -> List[_BuiltinSource]:
+    """三个内置源:crt.sh / CertSpotter / FOFA。
+
+    名字必须与 `SourceHealth.name` / 冷却状态文件的 key 一致 —— 冷却读写都只认它。
+
+    为什么用函数在**调用时**取模块全局,而不是模块级常量:测试普遍
+    `monkeypatch.setattr(basic, "_fetch_crtsh", ...)` 来打桩,常量会把这些函数对象
+    在 import 时就钉死,那些桩全部失效,单元测试就会开始向真实上游发请求。
+    """
+    return [
+        _BuiltinSource("crt.sh", _fetch_crtsh),
+        _BuiltinSource("certspotter", _fetch_certspotter),
+        _BuiltinSource("fofa", _fetch_fofa),
+    ]
+
+
 def _split_cooling(
-    sources: List, settings: Settings
+    sources: List, info: Dict[str, Dict[str, Any]]
 ) -> Tuple[List, List[Tuple[str, float, str]]]:
-    """把"还在 429 冷却期"的源摘出来。
+    """把"还在 429 冷却期"的源摘出来,返回 ``(能跑的源, [(名字, 剩余秒, 原因)])``。
+
+    内置三源(`_BuiltinSource`)与 12 个冗余源(`PassiveSource`)都传进来 ——
+    它们唯一的共同语言就是 `.name`,而这正是冷却状态文件的 key。
+
+    为什么内置源也要过这里(1.1.4 修的缺陷):以前只过滤 `select_sources()` 返回的
+    冗余源,而 crt.sh / CertSpotter / FOFA 由 `discover` 直接 `create_task`,
+    永远不经过这道闸 —— 于是它们的 429 被**写进**状态文件,下一次扫描**照样发请求**,
+    冷却只写不读。仓库 `data/source_state.json` 里那条真实运行留下的 `certspotter`
+    记录就是这么来的。
 
     为什么要真跳过而不是"照跑但记一笔":冷却期的意义就是**不发请求**。
     照跑等于没做这件事 —— 上游看到的还是一个每十分钟敲一次门的客户端。
     """
     ready: List = []
     cooling: List[Tuple[str, float, str]] = []
-    info = source_state.describe(settings)
     for src in sources:
         name = str(getattr(src, "name", ""))
         record = info.get(name) or {}
-        remaining = float(record.get("seconds") or 0)
+        try:
+            remaining = float(record.get("seconds") or 0)
+        except (TypeError, ValueError):
+            remaining = 0.0
         if remaining > 0:
             cooling.append((name, remaining, str(record.get("reason") or "")))
         else:
@@ -370,24 +428,69 @@ def _split_cooling(
     return ready, cooling
 
 
-def _record_rate_limits(results: List[SourceResult], settings: Settings) -> None:
-    """把本次遇到的 429 / 额度耗尽写进冷却状态。
+async def _cooling_snapshot(settings: Settings) -> Dict[str, Dict[str, Any]]:
+    """读一次冷却状态,并把读盘挪出事件循环。
+
+    两个理由:
+      1. `state.describe()` → `state.load()` → `path.read_text()` 是同步 IO。挂在
+         事件循环上时,一次 Basic 开头的这一下会挡住所有并发请求(`/scan/{id}`
+         轮询、`/metrics`、`/healthz` 全在排队)。`main._save_result` 早就把写结果
+         挪进 `asyncio.to_thread`,这里与它保持一致。
+      2. 读失败不能拖垮扫描:坏文件、权限不足都只该表现为"没有任何源在冷却"
+         (与 `state.py` 的契约一致)。
+    """
+    try:
+        return await asyncio.to_thread(source_state.describe, settings)
+    except Exception:  # noqa: BLE001 - 冷却状态读不出来最多是少跳过几个源
+        logger.debug("failed to read source cooldown state", exc_info=True)
+        return {}
+
+
+async def _record_rate_limits(results: List[SourceResult], settings: Settings) -> None:
+    """把本次遇到的 429 / 额度耗尽写进冷却状态(一次扫描只落一次盘)。
 
     判据是"detail 说了限流" **或** "源自己给了 retry_after"。后者是给那些限流不体现在
     状态码上的源留的口子:hackertarget 额度用完时回的是 **200 + 一行自然语言**,
     如果只看 429,它会每轮扫描都被重试一遍(实测同一天连续三轮都是同一句
     `quota exceeded`)。
+
+    为什么合并成一批:每次落盘都是"读 + mkstemp + os.replace",Windows 上单次
+    15-25ms。6 个源同时被限流时逐个写会把事件循环整段堵住(实测 219ms 里
+    `/scan/{id}`、`/metrics`、`/healthz` 全部停摆),与 `history.py` /
+    `main._save_result` 刻意把落盘挪出 loop 的做法正好相反。批量写 + to_thread 之后,
+    被限流的源数只影响一次线程里的小循环,不再影响事件循环。
     """
+    entries: List[Tuple[str, Any, str]] = []
     for res in results:
         detail = str(getattr(res.health, "detail", "") or "")
         if not (detail.startswith("rate-limited") or getattr(res, "retry_after", None)):
             continue
-        try:
-            source_state.note_rate_limit(
-                settings, res.health.name, res.retry_after, reason=detail
-            )
-        except Exception:  # noqa: BLE001 - 记冷却失败不许影响扫描结果
-            logger.debug("failed to record cooldown for %s", res.health.name, exc_info=True)
+        entries.append(
+            (str(res.health.name), getattr(res, "retry_after", None), detail)
+        )
+    if not entries:
+        return
+    try:
+        await asyncio.to_thread(source_state.note_rate_limits, settings, entries)
+    except Exception:  # noqa: BLE001 - 记冷却失败不许影响扫描结果
+        logger.debug("failed to record cooldowns", exc_info=True)
+
+
+async def _cancel_tasks(tasks: List["asyncio.Task"]) -> None:
+    """取消并**等完**一批任务。
+
+    `t.cancel()` 只是请求取消。不等它真正结束,`async with httpx.AsyncClient` 就会
+    在随后的 `__aexit__` 里 `aclose()` 客户端,而任务还在里面跑 —— 取消于是变成
+    "在已关闭的客户端上继续发请求"(实测报 `RuntimeError: Cannot send a request,
+    as the client has been closed.`,只在 `-X debug` 下才看得到)。
+
+    先全部 cancel 再统一 gather:逐个 cancel+await 会让取消退化成串行等待,
+    最坏要等 12 个源各自响应一次取消。
+    """
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _await_extra(
@@ -458,6 +561,19 @@ async def discover(
     返回 (去重升序 FQDN 列表, 轻量资产清单, degraded, 各源健康明细, 单源证据子域)。
     degraded=True 表示所有"骨干"证书透明度源均失败,结果可能不完整。
 
+    ``degraded`` 与 429 冷却的边界
+    -----------------------------
+    冷却中的源在 health 里是 ``skipped``(不是失败),但它同样没有为这次结果供数据。
+    骨干只有一半在冷却时 ``degraded`` 仍是 False(另一半还在,覆盖不残缺);
+    两个骨干源**都在**冷却里时 ``degraded`` 会是 True —— 那不是"标成失败",
+    而是"这份清单可能严重缺失"这个信号本身成立,与"骨干源真的挂了"需要的处置一样。
+
+    ``429 冷却``(1.1.2 引入,1.1.4 覆盖内置源)
+    ----
+    内置的 crt.sh / CertSpotter / FOFA 与 12 个冗余源遵循同一条规则:还在冷却期就
+    **不发请求**,并以 ``skipped: cooling down for …`` 出现在报告里。此前只过滤冗余源,
+    内置源的 429 只写不读 —— 冷却记录攒在状态文件里,下一次扫描照样敲门。
+
     ``skip_backbone_sources``(1.1.0 新增,默认 False = 行为与 1.0 完全一致)
     ---------------------------------------------------------------------
     为 True 时跳过 crt.sh / CertSpotter / FOFA 三个内置源。调用方是
@@ -478,49 +594,54 @@ async def discover(
     """
     domain = _clean_host(domain)
 
-    # 冗余源只在"内置骨干真的在自己供数据"时才跑。被适配器替换时整层跳过,
-    # 因为那种配置的诉求是"少发请求、少暴露",不该再补 12 个第三方。
-    extra_sources: List = []
-    missing_sources: List[Tuple[str, str]] = []
-    cooling_sources: List[Tuple[str, float, str]] = []
-    if not skip_backbone_sources:
-        extra_sources, missing_sources = passive_sources.select_sources(settings)
-        # 还在 429 冷却期的源直接不跑(见 app/services/sources/state.py):
-        # 上游说过"等一会儿再来",照跑等于没听见。
-        extra_sources, cooling_sources = _split_cooling(extra_sources, settings)
+    if skip_backbone_sources:
+        # 内置源被适配器替换:不建立任何出站请求,也不补跑冗余源(那种配置的诉求
+        # 是"少发请求、少暴露"),直接返回"空但非降级"的结果,由调用方的
+        # augment_passive 决定 degraded 的最终取值。
+        return [], [], False, [
+            SourceHealth(
+                name="builtin-subdomains",
+                ok=False,
+                count=0,
+                detail="skipped: replaced by adapter",
+            )
+        ], []
+
+    extra_candidates, missing_sources = passive_sources.select_sources(settings)
+    # 内置三源与冗余源共用**同一份**冷却快照:一次读盘,而且读在线程里
+    # (见 _cooling_snapshot)。内置源也必须过这道闸 —— 它们以前只写不读。
+    cooling_info = await _cooling_snapshot(settings)
+    legacy_sources, legacy_cooling = _split_cooling(_builtin_fetchers(), cooling_info)
+    extra_sources, extra_cooling = _split_cooling(extra_candidates, cooling_info)
+    # 冷却中的源要在报告里"看得见"(见下面的 health 组装):用户明明配了它,
+    # 这次却没数据 —— 只写日志的话,他会以为这个源坏了,然后关掉整层冗余。
+    cooling_sources: List[Tuple[str, float, str]] = legacy_cooling + extra_cooling
 
     headers = {"User-Agent": "ReconifyX/0.1 (+asm-discovery)"}
     async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
         # 所有源立即并发开跑,等各自跑完(单条超时由 SOURCE_TIMEOUT_SECONDS 约束)。
         # gather(return_exceptions=True) 让单源异常不拖垮整体,结果里的 Exception 由下游兜底。
-        legacy_tasks = []
+        legacy_tasks: List[asyncio.Task] = []
         extra_tasks: Dict[asyncio.Task, object] = {}
-        if not skip_backbone_sources:
+        results: List[Any] = []
+        try:
             legacy_tasks = [
-                asyncio.create_task(_fetch_crtsh(client, domain, settings)),
-                asyncio.create_task(_fetch_certspotter(client, domain, settings)),
-                asyncio.create_task(_fetch_fofa(client, domain, settings)),
+                asyncio.create_task(src.fetch(client, domain, settings))
+                for src in legacy_sources
             ]
             # 冗余源:与骨干同一批并发(create_task 立刻调度),墙钟受最慢的那个约束,
             # 整组另有一道共享预算(见 _await_extra)。
             for extra in extra_sources:
                 extra_tasks[asyncio.create_task(extra.fetch(client, domain, settings))] = extra
-        if not legacy_tasks and not extra_tasks:
-            # 内置源被适配器替换:不建立任何出站请求,直接返回"空但非降级"的结果,
-            # 由调用方的 augment_passive 决定 degraded 的最终取值。
-            return [], [], False, [
-                SourceHealth(
-                    name="builtin-subdomains",
-                    ok=False,
-                    count=0,
-                    detail="skipped: replaced by adapter",
-                )
-            ], []
-        # 先起冗余源(已在上面 create_task),再等骨干:两者本来就是同时在飞。
-        results = list(
-            await asyncio.gather(*legacy_tasks, return_exceptions=True) if legacy_tasks else []
-        )
-        results.extend(await _await_extra(extra_tasks, settings))
+            # 先起冗余源(已在上面 create_task),再等骨干:两者本来就是同时在飞。
+            if legacy_tasks:
+                results = list(await asyncio.gather(*legacy_tasks, return_exceptions=True))
+            results.extend(await _await_extra(extra_tasks, settings))
+        finally:
+            # 取消 / 中途异常时,extra_tasks 不属于任何 gather 的所有权:不在客户端
+            # 关闭之前收尾,它们会在 `async with` 退出、`aclose()` 之后继续发请求。
+            # 必须在 `async with` 的**内部**收尾,顺序才对。
+            await _cancel_tasks(legacy_tasks + list(extra_tasks))
 
     # 主干 fqdn(证书透明度 + 被动DNS,数据干净)与 FOFA fqdn 分开收集:
     # 正常路径子域名列表只用干净源;FOFA 的子域名仅在主干全空时兜底顶上,
@@ -632,6 +753,7 @@ async def discover(
         )
 
     # 本次遇到的 429 要跨运行记住,否则下一次扫描还是照样敲门。
-    _record_rate_limits(source_results, settings)
+    # 一次扫描无论几个源被限流都只落一次盘,且写在线程里(见 _record_rate_limits)。
+    await _record_rate_limits(source_results, settings)
 
     return clean_fqdns, assets, degraded, health, single_source

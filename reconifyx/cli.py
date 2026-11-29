@@ -24,6 +24,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
+from uuid import uuid4
 
 from app.core.console import ensure_safe_streams
 
@@ -102,10 +103,37 @@ def _fmt_wait(seconds: Any) -> str:
     return f"{left / 3600:.1f}h"
 
 
-def _section(title: str, p: _Painter) -> None:
-    print()
-    print(p(title, "bold", "cyan"))
-    print(p("─" * 60, "dim"))
+def _section(title: str, p: _Painter, stream: Any = None) -> None:
+    """打印一个小节标题。``stream`` 默认 stdout;给 stderr 时用于"stdout 已被
+    机器可读内容占用"的场合(见 _do_scan 里的「已写出」段)。"""
+    out = stream if stream is not None else sys.stdout
+    print(file=out)
+    print(p(title, "bold", "cyan"), file=out)
+    print(p("─" * 60, "dim"), file=out)
+
+
+def _unique_report_path(path: Path, payload: Dict[str, Any]) -> Path:
+    """报告文件名已被占用时,插入 job_id 短码,绝不覆盖已有报告。
+
+    为什么必须做:``suggested_filename`` 的时间戳只精确到秒
+    (``domain_plan_YYYYmmdd_HHMMSS.json``),而两个计划任务重叠、或脚本失败后
+    立刻重跑,完全可能在同一秒收尾。后一次会静默覆盖前一次,**两次退出码都是 0**。
+    报告是审计证据,被覆盖等于丢失,而且丢的是"出事前那一刻"的那一份。
+
+    正常情况(同一秒只有一次)不改变文件名,保持可读性。
+    """
+    if not path.exists():
+        return path
+    # 后缀必须是 8 位十六进制:export_service.prune_results 只认
+    # `..._YYYYmmdd_HHMMSS_<8位hex>.json` 这种命名,别的形状不会被保留期清理,
+    # 于是会在 res/ 里越积越多。
+    suffix = str(payload.get("job_id") or "").replace("cli-", "")[:8]
+    if not re.fullmatch(r"[0-9a-f]{8}", suffix):
+        suffix = uuid4().hex[:8]
+    candidate = path.with_name(f"{path.stem}_{suffix}{path.suffix}")
+    while candidate.exists():
+        candidate = path.with_name(f"{path.stem}_{uuid4().hex[:8]}{path.suffix}")
+    return candidate
 
 
 def _kv(label: str, value: Any, p: _Painter, level: Optional[str] = None) -> None:
@@ -281,6 +309,16 @@ def _print_diff(diff: Any, p: _Painter, history_enabled: bool = True) -> None:
     compared = getattr(diff, "compared_to_job_id", None) or "-"
     when = getattr(diff, "compared_at", None) or "-"
     print("  " + p(f"对比对象 {compared} @ {when}", "dim"))
+    if getattr(diff, "baseline_skipped_degraded", False):
+        # 不加这句,"新增 4" 会被理解成"自上一条记录以来新增 4"。而实际上紧邻的
+        # 上一次是降级跑、被跳过了,基线取自更早的一次 —— 中间那段时间没被参照。
+        print(
+            "  "
+            + p(
+                "注:紧邻的上一次扫描是降级跑,已跳过;本次基线取自更早的一次健康扫描",
+                "yellow",
+            )
+        )
     if not getattr(diff, "weakness_known", True):
         print(
             "  "
@@ -446,6 +484,18 @@ def _apply_adapter_overrides(args: argparse.Namespace) -> None:
     from app.core.config import get_settings
 
     pairs: List[tuple] = []
+
+    # `--no-sources` 与"外部工具适配层"是两个不同的东西(1.1.4 修的):它管的是
+    # 12 个被动冗余源(PASSIVE_EXTRA_SOURCES),与 ADAPTERS_ENABLED 无关。
+    # 以前它被写在 `--no-adapters` 的 else 分支里,于是
+    # `--no-adapters --no-sources` 一起给时,**后者被静默丢掉** —— 用户照着帮助
+    # 文本想"输出与 1.0 一致、收窄暴露面",实际仍在向 12 个第三方源发请求,
+    # 而且没有任何提示。所以它必须留在 if 之外。
+    if getattr(args, "no_sources", False):
+        # 只保留 1.0 的三个源。这是"我只想要原来那份结果"时的开关,
+        # 也是排查"是不是某个新源把脏数据带进来了"的第一招。
+        pairs.append(("PASSIVE_EXTRA_SOURCES", "none"))
+
     if getattr(args, "no_adapters", False):
         pairs.append(("ADAPTERS_ENABLED", "false"))
     else:
@@ -466,52 +516,67 @@ def _apply_adapter_overrides(args: argparse.Namespace) -> None:
                 pairs.append((field, tools))
         if getattr(args, "no_memory", False):
             pairs.append(("ADAPTER_DNS_MEMORY_ENABLED", "false"))
-        if getattr(args, "no_sources", False):
-            # 只保留 1.0 的三个源。这是"我只想要原来那份结果"时的开关,
-            # 也是排查"是不是某个新源把脏数据带进来了"的第一招。
-            pairs.append(("PASSIVE_EXTRA_SOURCES", "none"))
 
-        # ---- 主动扫描的授权范围 ----
-        # --authorize / --revoke / --scope 都写进环境变量,而不是另开一套内存里的真值:
-        # 环境变量是唯一真值来源,报告里记录的也是最终生效的那份清单。
-        #
-        # 增删都在**同一份草稿**上做,而不是"先 --authorize 再读环境变量 --revoke":
-        # 环境变量在最后才写入,中途回读只会读到旧值,两个参数同时给时会互相看不见。
-        authorize = getattr(args, "authorize", None)
-        revoke = getattr(args, "revoke", None)
-        scope_choice = getattr(args, "scope", None)
-        if authorize or revoke:
-            from app.services.adapters import scope as adapter_scope
+    # ---- 主动扫描的授权范围 ----
+    # 这一段**必须留在 `if no_adapters` 之外**(1.1.4 修的)。
+    #
+    # 它管的是"允不允许向这个目标发主动包",而 1.1.3 起这道闸覆盖**全部**出网通道:
+    # 外部工具适配器 + 自研探活(HTTP)+ TLS 握手 + 接管正文抓取。也就是说
+    # `reconifyx scan corp.example.com --no-adapters --scope off`
+    # 的合理预期是"一个主动包都不发",而旧代码把它写在适配层的 else 分支里 ——
+    # 于是 --scope off 被静默丢掉,自研探活照样往目标打,报告还写着"允许主动扫描"。
+    # 一个安全开关在同一条命令里被另一个无关的开关默默关掉,是最坏的一类失败。
+    #
+    # --authorize / --revoke / --scope 都写进环境变量,而不是另开一套内存里的真值:
+    # 环境变量是唯一真值来源,报告里记录的也是最终生效的那份清单。
+    #
+    # 增删都在**同一份草稿**上做,而不是"先 --authorize 再读环境变量 --revoke":
+    # 环境变量在最后才写入,中途回读只会读到旧值,两个参数同时给时会互相看不见。
+    authorize = getattr(args, "authorize", None)
+    revoke = getattr(args, "revoke", None)
+    scope_choice = getattr(args, "scope", None)
+    if authorize or revoke:
+        from app.services.adapters import scope as adapter_scope
 
-            current = str(get_settings().ADAPTER_ACTIVE_ALLOWLIST or "")
-            draft = [item for item in re.split(r"[,;\s]+", current) if item.strip()]
-            for chunk in authorize or []:
-                draft.extend(
-                    part.strip()
-                    for part in str(chunk).replace(";", ",").split(",")
-                    if part.strip()
-                )
-            if revoke:
-                # 撤销要能吃掉限时写法:用户写 --revoke test.corp.com 时,
-                # 清单里那条 `test.corp.com:2026-12-31` 也必须一起消失,
-                # 否则"撤销了却还在打"是最坏的一种意外。
-                dropped = set()
-                for chunk in revoke:
-                    dropped.update(adapter_scope.parse_allowlist(chunk))
-                draft = [
-                    item
-                    for item in draft
-                    if not (set(adapter_scope.parse_allowlist(item)) & dropped)
-                ]
-            if draft:
-                pairs.append(("ADAPTER_ACTIVE_ALLOWLIST", ",".join(draft)))
-            if authorize:
-                # 授权了却不打开主动,等于白授权 —— 用户显然是想打这个域,替他打开。
-                pairs.append(("ADAPTER_ACTIVE_ENABLED", "true"))
-                if not getattr(args, "route", None):
-                    pairs.append(("ADAPTER_ROUTE", "both"))
-        if scope_choice:
-            pairs.append(("ADAPTER_ACTIVE_SCOPE", scope_choice))
+        current = str(get_settings().ADAPTER_ACTIVE_ALLOWLIST or "")
+        draft = [item for item in re.split(r"[,;\s]+", current) if item.strip()]
+        for chunk in authorize or []:
+            draft.extend(
+                part.strip()
+                for part in str(chunk).replace(";", ",").split(",")
+                if part.strip()
+            )
+        if revoke:
+            # 撤销要能吃掉限时写法:用户写 --revoke test.corp.com 时,
+            # 清单里那条 `test.corp.com:2026-12-31` 也必须一起消失,
+            # 否则"撤销了却还在打"是最坏的一种意外。
+            dropped = set()
+            for chunk in revoke:
+                dropped.update(adapter_scope.parse_allowlist(chunk))
+            draft = [
+                item
+                for item in draft
+                if not (set(adapter_scope.parse_allowlist(item)) & dropped)
+            ]
+        if draft:
+            pairs.append(("ADAPTER_ACTIVE_ALLOWLIST", ",".join(draft)))
+        elif revoke:
+            # 撤到空 == 一条都不授权。这里必须**显式**写一个值(1.1.4):
+            #   1) 不写的话环境变量保持 .env 里的旧值 —— 用户撤了唯一的授权,
+            #      下一次扫描照样打那个域,而报告里还写着"在授权范围内";
+            #   2) 写空字符串也不行:空值会被 config 的 env_ignore_empty 当成
+            #      "没填",于是退回**出厂清单**(scanme.nmap.org 等测试靶),
+            #      用户看到的允许列表不是他以为的那份。
+            # `none` 与 ADAPTER_PASSIVE_TOOLS / ADAPTER_ACTIVE_TOOLS 是同一套
+            # 约定:字面量 none = 显式清空。
+            pairs.append(("ADAPTER_ACTIVE_ALLOWLIST", "none"))
+        if authorize:
+            # 授权了却不打开主动,等于白授权 —— 用户显然是想打这个域,替他打开。
+            pairs.append(("ADAPTER_ACTIVE_ENABLED", "true"))
+            if not getattr(args, "route", None):
+                pairs.append(("ADAPTER_ROUTE", "both"))
+    if scope_choice:
+        pairs.append(("ADAPTER_ACTIVE_SCOPE", scope_choice))
 
     for key, value in pairs:
         os.environ[key] = str(value)
@@ -769,6 +834,9 @@ def _do_scan(args: argparse.Namespace) -> int:
 
     # ---- 导出 ----
     written: List[Path] = []
+    # 默认落盘(没指定任何导出格式时的 "写一份 json 到结果目录")是否失败。
+    # 单独记一个标志的原因见下面那段的注释。
+    default_save_failed = False
     out_dir = Path(args.outdir or settings.RESULT_DIR)
     requests = {
         "json": args.json,
@@ -785,7 +853,9 @@ def _do_scan(args: argparse.Namespace) -> int:
             continue
         path = Path(target)
         if path.is_dir():
-            path = path / export_service.suggested_filename(payload, fmt)
+            path = _unique_report_path(
+                path / export_service.suggested_filename(payload, fmt), payload
+            )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
@@ -797,22 +867,54 @@ def _do_scan(args: argparse.Namespace) -> int:
     # 没指定任何导出时,默认落一份 json 到结果目录(与 API 行为一致)
     if not any(v is not None for v in requests.values()) and not args.no_save:
         content, _mime, _ext = export_service.render("json", payload)
-        path = out_dir / export_service.suggested_filename(payload, "json")
+        path = _unique_report_path(
+            out_dir / export_service.suggested_filename(payload, "json"), payload
+        )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content, encoding="utf-8")
             written.append(path)
         except OSError as exc:
-            print(f"warning: cannot write {path}: {exc}", file=sys.stderr)
+            # 这里以前只 warn 然后照样退出 0(1.1.4 修)。
+            #
+            # 默认落盘是**承诺过**的行为("结果会保存在 res/"),而它是用户这次运行
+            # 唯一拿到的产物(显式导出失败早就返 EXIT_ERROR 了)。写不进去还回 0,
+            # 计划任务与 CI 拿到的是"报告写好了、没有变化",而磁盘上什么都没有 ——
+            # 三种真实触发路径都验证过:-o 指到已有文件、-o NUL、exe 放在只读目录。
+            # 宁可失败得响,也不要"成功"得空。
+            print(f"error: cannot write {path}: {exc}", file=sys.stderr)
+            default_save_failed = True
         # 只在**默认结果目录**里做保留期清理。用户自己用 -o 指的目录不碰:
         # 那里可能是他的归档盘,清理规则不该由一个安全扫描工具替他决定。
         if not args.outdir:
             export_service.prune_results(out_dir, settings.RESULT_MAX_FILES)
 
     if written and not args.quiet:
-        _section("已写出", p)
+        # stdout 上是机器可读内容时,"已写出"这类人类文案必须走 stderr:
+        # 否则 `reconifyx scan x --json - --md report.md | jq .` 会因为尾部多了
+        # 一段"已写出 + 路径"而解析失败。CLI 自己在上文承诺了 stdout 只放数据。
+        stream = sys.stderr if to_stdout else sys.stdout
+        _section("已写出", p, stream=stream)
         for path in written:
-            print("  " + str(path))
+            print("  " + str(path), file=stream)
+
+    if default_save_failed:
+        return EXIT_ERROR
+
+    if getattr(args, "fail_on_new", False) and not (
+        outcome.get("history_enabled", False) and outcome.get("history_ready", False)
+    ):
+        # --fail-on-new 的全部意义是"和上次比有没有新增"。历史库没启用、或者
+        # 打开了却没能初始化(目录只读、路径写错)时,这个比较永远不可能发生,
+        # 而退出码会是 0 —— 对调度器来说,"判不了"和"没有变化"完全同码,
+        # 监控可以绿一整年。用法/环境错误就用退出码说出来。
+        print(
+            "error: --fail-on-new needs a working history DB to compare against, "
+            "but history is disabled or could not be opened "
+            "(check HISTORY_ENABLED / HISTORY_DB_PATH)",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
 
     if degraded and not args.allow_degraded:
         # 数据不可信时不要静默返回 0:CI 里这应该是一次失败
@@ -851,22 +953,59 @@ def _do_diff(args: argparse.Namespace) -> int:
         return EXIT_USAGE
 
     try:
-        diff, count = asyncio.run(
+        outcome = asyncio.run(
             monitor_service.diff_latest(domain_key, args.plan)
         )
     except Exception as exc:  # noqa: BLE001 - CLI 边界
         print(f"error: cannot read history: {type(exc).__name__}: {exc}", file=sys.stderr)
         return EXIT_ERROR
 
+    diff = outcome.diff
     if diff is None:
         # 三种"没有差异"的下一步完全不同,所以必须分开说 —— 只回一句
         # "没有变化"会让用户以为跑过了,其实一次都没跑。
-        if count == 0:
+        if not outcome.history_enabled:
+            print(
+                "历史库已关闭(HISTORY_ENABLED=false),`diff` 没有可读的基线。",
+                file=sys.stderr,
+            )
+            print(
+                f"打开它再扫一次:{domain_key} 的历史才会被记录",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE if getattr(args, "fail_on_new", False) else EXIT_OK
+        if not outcome.history_ready:
+            # 开着但没打开成功(目录只读 / 路径写错 / 磁盘满)。说清楚是哪一步,
+            # 否则用户会以为是"没扫过"。
+            print(
+                "历史库打不开(检查 HISTORY_DB_PATH 是否可写),`diff` 没有可读的基线。",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE if getattr(args, "fail_on_new", False) else EXIT_OK
+        if outcome.usable == 0:
             print(f"{domain_key}({args.plan})还没有扫描记录。", file=sys.stderr)
             print(f"先跑一次让它有基线:reconifyx scan {domain_key} -p {args.plan}", file=sys.stderr)
         else:
-            print(f"{domain_key}({args.plan})只有 1 次记录,还没有可对比的基线。", file=sys.stderr)
+            print(f"{domain_key}({args.plan})只有 1 次可用记录,还没有可对比的基线。", file=sys.stderr)
             print(f"再跑一次就可以对比:reconifyx scan {domain_key} -p {args.plan}", file=sys.stderr)
+        if outcome.degraded_skipped:
+            # 有记录、但都是降级跑 —— 这和"只跑过一次"是两件事,不能混成一句。
+            # 用户看到"只有 1 次可用记录"会以为自己只跑过一次,其实跑了三次。
+            print(
+                f"注意:最近 {outcome.degraded_skipped} 次扫描是降级跑(骨干源失败),"
+                "已跳过它们 —— 残缺数据不能当基线。",
+                file=sys.stderr,
+            )
+        if getattr(args, "fail_on_new", False):
+            # --fail-on-new 问的是"有没有新增"。没有基线时答案是**判不了**,
+            # 而退出码 0 的含义是"判过了,没有新增"。两者混成同一个码,
+            # 一个敲错的域名就能让计划任务永远绿着 —— 监控最坏的失效方式。
+            print(
+                "error: 没有可用基线,--fail-on-new 无法判断有没有新增"
+                "(不会把「判不了」当成「没有变化」)",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
         return EXIT_OK
 
     if args.json:
@@ -1172,7 +1311,10 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--no-adapters",
         action="store_true",
-        help="完全关闭外部工具适配层(输出与 1.0 一致)",
+        help=(
+            "只关外部工具适配层(输出与 1.0 一致);自研探活照常,"
+            "要连主动发包一起停请加 --scope off"
+        ),
     )
     scan.add_argument(
         "--no-sources",

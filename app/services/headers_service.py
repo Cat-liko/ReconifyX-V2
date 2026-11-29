@@ -18,6 +18,8 @@
   Info    = 纵深防御建议 / 信息披露,不构成直接攻击面。
 """
 
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Dict, List, Mapping, Optional, Sequence
 
 from app.core.config import Settings
@@ -77,6 +79,47 @@ def _cookie_flags(cookie: str) -> Dict[str, bool]:
         "httponly": "httponly" in flags,
         "samesite": "samesite" in flags,
     }
+
+
+def _clears_cookie(cookie: str) -> bool:
+    """这条 Set-Cookie 是不是"删除一个 cookie"的指令?
+
+    判据(RFC 6265):``Max-Age`` <= 0,或 ``Expires`` 已经过去。真实写法就是
+    ``session=; Max-Age=0; Path=/``(登出接口的标配)。
+
+    为什么必须跳过(1.1.4):这种响应的唯一作用是让浏览器把那个 cookie 删掉,
+    它既不会被保存、也不会被回传,所以 Secure / HttpOnly / SameSite 全都没有
+    意义。把它算成"不安全的 cookie"是纯粹的误报 —— 而每个带登出的站点都会有它,
+    于是一个域名下扫出十几条 COOKIE_NO_SECURE,把真正的会话 cookie 问题埋掉。
+    误报的成本不是"多看一眼",是"整个类别被忽略"。
+    """
+    max_age: Optional[int] = None
+    expires: Optional[datetime] = None
+    for segment in cookie.split(";")[1:]:
+        if "=" not in segment:
+            continue
+        key, value = segment.split("=", 1)
+        key = key.strip().lower()
+        value = value.strip()
+        if key == "max-age":
+            try:
+                max_age = int(value)
+            except (TypeError, ValueError):
+                continue
+        elif key == "expires":
+            try:
+                parsed = parsedate_to_datetime(value)
+            except (TypeError, ValueError):
+                continue
+            if parsed is not None and parsed.tzinfo is None:
+                # 无时区的 Expires 按 UTC 解释才是 RFC 语义,不能拿本地时间直接比
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            expires = parsed
+    if max_age is not None and max_age <= 0:
+        return True
+    if expires is not None and expires <= datetime.now(timezone.utc):
+        return True
+    return False
 
 
 def _grade(score: int) -> str:
@@ -233,6 +276,10 @@ def analyze(
         insecure_httponly = 0
         missing_samesite = 0
         for cookie in set_cookies:
+            if _clears_cookie(cookie):
+                # 删除型 Set-Cookie 不会被保存、也不会被回传,属性没有意义。
+                # 不跳过的话,每个站点的登出接口都会贡献 2-3 条误报。
+                continue
             flags = _cookie_flags(cookie)
             if is_https and not flags["secure"]:
                 insecure_secure += 1

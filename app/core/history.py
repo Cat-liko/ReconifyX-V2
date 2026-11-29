@@ -147,6 +147,10 @@ class HistoryStore:
                 self._conn.close()
             finally:
                 self._conn = None
+                # 就绪位必须跟着连接一起落下(1.1.4)。以前只置 `_conn = None`,
+                # `_ready` 永远是 True,于是 close() 之后 record()/previous() 看起来
+                # "库还在",实际每一步都静默落空。
+                self._ready = False
 
     # ---------------- 写入 ----------------
 
@@ -162,9 +166,17 @@ class HistoryStore:
     def _record_sync(self, snapshot: Dict[str, Any]) -> None:
         domain = str(snapshot.get("domain") or "")
         plan = str(snapshot.get("plan") or "")
-        if not domain or not plan or self._conn is None:
+        if not domain or not plan:
             return
+        # 判空必须在**锁内**(1.1.4)。放在锁外的话,check 与 execute 之间存在窗口:
+        # close() 正好在这个窗口里把 _conn 置 None,于是这行历史被静默丢掉
+        # (record() 不抛、不打日志),或者撞 AttributeError 被记成一条 warning。
+        # 真实触发点是服务关停:lifespan 的 finally 先关库,而刚跑完的扫描任务
+        # 还在 _finalize_completed 里写历史 —— 结果 JSON 落盘了、历史行没了,
+        # 下一次 diff 显示"首次记录",当天的变化监控静默失效。
         with self._lock:
+            if self._conn is None:
+                return
             self._conn.execute(
                 "INSERT INTO scans (domain, plan, job_id, finished_at, risk_score,"
                 " degraded, total_found, total_live, snapshot)"
@@ -198,6 +210,7 @@ class HistoryStore:
         plan: str,
         exclude_job_id: str,
         before: Optional[float] = None,
+        healthy_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """取该 (domain, plan) 上一次**不同于本次**的完整快照(差异对比的基线)。
 
@@ -205,12 +218,18 @@ class HistoryStore:
         对历史里某一次旧任务调 `/scan/{id}/diff` 时,按 `finished_at DESC` 取到的
         是**未来**的那次扫描,新增/消失的方向会整体倒置 —— 看起来"多了一个主机",
         其实是它后来消失了。
+
+        ``healthy_only`` 跳过降级快照(1.1.4)。为什么这是必须的:一次上游全挂的
+        扫描会把它自己(几乎空白的结果)写成最新快照;下一次正常扫描拿它当基线,
+        所有资产都成了"新增" —— ``--fail-on-new`` 于是对**什么都没变**的一天
+        返回 3。项目自己写的规则是"不完整的数据不该用来判断变化",这条规则对
+        「当前结果」生效了,对「基线」也必须生效。
         """
         if not (self._enabled and self._ready):
             return None
         try:
             return await asyncio.to_thread(
-                self._previous_sync, domain, plan, exclude_job_id, before
+                self._previous_sync, domain, plan, exclude_job_id, before, healthy_only
             )
         except Exception:  # noqa: BLE001
             logger.warning("failed to read previous scan", exc_info=True)
@@ -222,6 +241,7 @@ class HistoryStore:
         plan: str,
         exclude_job_id: str,
         before: Optional[float] = None,
+        healthy_only: bool = False,
     ) -> Optional[Dict[str, Any]]:
         if self._conn is None:
             return None
@@ -230,6 +250,8 @@ class HistoryStore:
         if before is not None:
             sql += " AND finished_at < ?"
             params.append(float(before))
+        if healthy_only:
+            sql += " AND degraded = 0"
         sql += " ORDER BY finished_at DESC, id DESC LIMIT 1"
         with self._lock:
             row = self._conn.execute(sql, tuple(params)).fetchone()
@@ -254,7 +276,7 @@ class HistoryStore:
             return []
 
     async def snapshots(
-        self, domain: str, plan: str, limit: int = 2
+        self, domain: str, plan: str, limit: int = 2, healthy_only: bool = False
     ) -> List[Dict[str, Any]]:
         """取最近 N 次扫描的**完整快照**,按时间倒序。
 
@@ -262,23 +284,32 @@ class HistoryStore:
         对比上一次";而这条是"我没有刚跑完的结果,只想看最近两次之间发生了什么"——
         `reconifyx diff <domain>` 用的就是它,这样**不必重新扫描**也能看变化,
         也就不会因为"随手查一下"而多打一轮上游。
+
+        ``healthy_only`` 只取非降级快照(1.1.4):降级那次要么缺一大半资产、要么
+        是空清单,拿它做任何一侧的对比都会得到"全新增"或"全消失"这种假结论。
         """
         if not (self._enabled and self._ready):
             return []
         try:
-            return await asyncio.to_thread(self._snapshots_sync, domain, plan, limit)
+            return await asyncio.to_thread(
+                self._snapshots_sync, domain, plan, limit, healthy_only
+            )
         except Exception:  # noqa: BLE001
             logger.warning("failed to read scan snapshots", exc_info=True)
             return []
 
-    def _snapshots_sync(self, domain: str, plan: str, limit: int) -> List[Dict[str, Any]]:
+    def _snapshots_sync(
+        self, domain: str, plan: str, limit: int, healthy_only: bool = False
+    ) -> List[Dict[str, Any]]:
         if self._conn is None:
             return []
+        sql = "SELECT snapshot FROM scans WHERE domain=? AND plan=?"
+        if healthy_only:
+            sql += " AND degraded = 0"
+        sql += " ORDER BY finished_at DESC, id DESC LIMIT ?"
         with self._lock:
             rows = self._conn.execute(
-                "SELECT snapshot FROM scans WHERE domain=? AND plan=?"
-                " ORDER BY finished_at DESC, id DESC LIMIT ?",
-                (domain, plan, max(1, min(limit, 50))),
+                sql, (domain, plan, max(1, min(limit, 50)))
             ).fetchall()
         out: List[Dict[str, Any]] = []
         for row in rows:

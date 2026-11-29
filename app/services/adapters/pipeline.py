@@ -90,11 +90,17 @@ def _route_mode(settings: Any) -> str:
     return str(getattr(settings, "ADAPTER_ROUTE", "passive") or "passive").strip().lower()
 
 
-def _active_scope(domain: str, settings: Any) -> ActiveScopeSummary:
+def active_scope_summary(domain: str, settings: Any) -> ActiveScopeSummary:
     """主动授权结论 —— 每次都记,不管这次有没有真的跑主动工具。
 
     理由:用户看 Basic 报告时就应该知道"这个域现在允许被主动扫吗"。
     等他在 Ultra 阶段发现"怎么什么主动工具都没跑"再回头查配置,已经晚了。
+
+    1.1.4 起它是**公开函数**,因为同一个结论有两个宿主:适配层账本
+    (`EnrichmentReport.active_scope`)和扫描结果(`ProScanData.active_scope`)。
+    后者是必须的 —— 适配层关闭时账本是 `None`,而那份报告恰恰最需要说明
+    "这一轮到底有没有被允许向目标发包"。两处共用一个构造器,就不会出现
+    "报告里的授权结论和适配层账本里不一样"这种最难查的分歧。
     """
     payload = scope.summary(settings, domain)
     return ActiveScopeSummary(
@@ -114,7 +120,7 @@ def _active_scope(domain: str, settings: Any) -> ActiveScopeSummary:
 def _report(settings: Any, domain: str = "") -> EnrichmentReport:
     report = EnrichmentReport(enabled=True, route=_route_mode(settings))
     if domain:
-        report.active_scope = _active_scope(domain, settings)
+        report.active_scope = active_scope_summary(domain, settings)
     return report
 
 
@@ -147,6 +153,38 @@ def _options(domain: str, settings: Any, *, band: str, targets: Sequence[str]) -
         deep=band == "ultra",
         max_targets=int(getattr(settings, "ADAPTER_MAX_TARGETS", 2000) or 2000),
         rate_limit=int(getattr(settings, "ADAPTER_ACTIVE_RATE_LIMIT", 50) or 50),
+    )
+
+
+def _builtin_was_replaced(
+    sources: Sequence[Any], settings: Any = None, adapters: Sequence[BaseAdapter] = ()
+) -> bool:
+    """内置子域源这次是不是**真的**被适配器替换掉了?
+
+    首选判据是 `basic.discover` / `main._run_discovery` 写进 sources 的那条
+    `builtin-subdomains` 记录,而**不是** `ADAPTER_REPLACE_BUILTIN_SUBDOMAINS` 配置项。
+    两者会分叉:开关打开但没有任何适配器通过就绪探测时,内置源照常跑 —— 这时若只按
+    配置判断,就会把"内置源跑过但真没找到东西"说成"替换导致清单为空",那同样是一种
+    撒谎,只不过方向相反。
+
+    第二个判据只处理一种边角:调用方**一条源健康明细都没给**(直接调
+    `augment_passive` 的测试/脚本就是这样)。这时没有证据可看,只能靠"开关打开 +
+    本阶段确实选中了 passive 子域名适配器"来推断 —— 否则这条兜底在那种调用里永远
+    不生效,而"绝不假装扫完了"要守的正是那种调用。
+    """
+    records = list(sources or [])
+    for source in records:
+        if str(getattr(source, "name", "") or "") != "builtin-subdomains":
+            continue
+        if "replaced by adapter" in str(getattr(source, "detail", "") or ""):
+            return True
+    if records:
+        return False
+    if not getattr(settings, "ADAPTER_REPLACE_BUILTIN_SUBDOMAINS", False):
+        return False
+    return any(
+        adapter.route is Route.PASSIVE and adapter.capability is Capability.SUBDOMAIN
+        for adapter in adapters or ()
     )
 
 
@@ -249,6 +287,8 @@ async def augment_passive(
         adapters = _select(settings, band="basic", caps=_PASSIVE_CAPS)
         options = _options(domain, settings, band="basic", targets=subdomains or [domain])
         results = await _run_adapters(adapters, domain, options, settings)
+        # 内置源被替换的证据在 sources 里,其次看"没有源明细 + 开关打开"的调用形态
+        builtin_replaced = _builtin_was_replaced(sources, settings, adapters)
 
         accumulator = merge.EnrichmentAccumulator(domain, settings)
         for result in results:
@@ -277,18 +317,20 @@ async def augment_passive(
                 store = None
 
         cap = int(getattr(settings, "ADAPTER_MAX_NEW_SUBDOMAINS", 5000) or 5000)
+        # 适配器新增 + 记忆召回**合并成一次**。
+        # 以前是两次 merge_subdomains:第一次把适配器结果按 cap 截到 N 条,第二次又把
+        # 召回结果按 cap 截到 N 条 —— 真正的封顶值是 2×cap,一个"成本上限"开关给出
+        # 两倍的量就是没上限。合成一次之后,cap 才是"本轮最多往清单里加多少条"。
+        known_input = set(subdomains or [])
+        extra_hosts: Set[str] = set(accumulator.subdomains) | recalled_hosts
         merged_subs, added, truncated = merge.merge_subdomains(
-            subdomains, accumulator.subdomains, cap=cap
+            subdomains, extra_hosts, cap=cap
         )
-        # 召回:只在"在线源没给出"时才补 —— 已经是子域的不用再算一次
-        missing = sorted(recalled_hosts - set(merged_subs))
-        recalled_count = 0
-        if missing:
-            merged_subs, recalled_count, recalled_truncated = merge.merge_subdomains(
-                merged_subs, missing, cap=cap
-            )
-            truncated = truncated or recalled_truncated
-            added += recalled_count
+        # 分开记账。`added` 是"相对入参的新增总数",里面既有适配器的新主机,也有记忆
+        # 召回 —— 后者是我们自己的旧数据,拿它给外部工具记功等于伪造证据(见下方
+        # degraded 的抢救条件)。
+        adapter_added = len(set(accumulator.subdomains) & (set(merged_subs) - known_input))
+        recalled_count = max(0, added - adapter_added)
 
         merged_assets, assets_added = merge.merge_assets(assets, list(accumulator.extra_assets.values()))
 
@@ -306,7 +348,7 @@ async def augment_passive(
 
         phase = _Phase(
             results=results,
-            subdomains_added=added - recalled_count if added >= recalled_count else added,
+            subdomains_added=adapter_added,
             assets_added=assets_added,
             truncated=truncated,
             memory=memory_summary,
@@ -339,19 +381,45 @@ async def augment_passive(
                 )
         report.note = "; ".join(note_bits)
 
-        # ---- degraded:适配器接住了内置源的缺口,就不该再报 degraded ----
-        if degraded and merged_subs:
+        # ---- degraded:适配器接住了内置源的缺口,才允许清掉这个信号 ----
+        # 条件必须是"**新增**了主机"而不是"清单非空"。
+        #   - `merged_subs` 包含入参里既有的子域,而 dnsx 这类 DNS 档适配器只会回显
+        #     喂进去的名字(不做字典爆破,不产新名) —— 用 merged_subs 判断,一个只
+        #     回显 2 个既有名字的 dnsx 就能把 degraded 从 true 改成 false,还多一条
+        #     `ok=True` 的假贡献行。那是"假抢救":覆盖没有任何改善,报告却说没事了。
+        #   - `degraded` 只能被 `ok=True` 的适配器清掉。超时的适配器即使抢救回几条
+        #     记录(见 base.run 的超时抢救),仍然是 `ok=False + degraded=True` —— 它没跑完,
+        #     不能拿它当"覆盖已经接住"的证据。
+        if degraded and adapter_added > 0:
             healthy = [r for r in results if r.ok and not r.degraded]
             if healthy:
                 names = ", ".join(r.source_name for r in healthy[:4])
                 degraded = False
                 note = (
                     f"built-in discovery sources failed; {names} supplied "
-                    f"{len(merged_subs)} host(s)"
+                    f"{adapter_added} new host(s)"
                 )
                 report.note = _append_note(report.note, note)
                 sources = list(sources or [])
-                sources.append(_source_health("adapters", True, len(merged_subs), note))
+                sources.append(_source_health("adapters", True, adapter_added, note))
+
+        # ---- 内置源被替换、适配器却一条新主机都没给:绝不假装扫完了 ----
+        # docs/ADAPTERS.md §8 明写了这条兜底,代码里一直没有。少了它,"subfinder 跑通
+        # 但 0 结果 + crt.sh/CertSpotter 被跳过"会输出 `subdomains=[]` 且
+        # `degraded=false` —— 读报告的人只会得出"这个域没有子域"这个错误结论。
+        #
+        # 文案用英文:enrichment.note 里其余每一条都是英文,而这个字段会被原样贴进
+        # 报告摘要(CLI 与 WebUI 都不翻译)。同一个字段里混两种语言,比选错一种更糟。
+        # 关键信息是"空清单 ≠ 没有子域",这句必须在。
+        if builtin_replaced and adapter_added == 0 and not merged_subs:
+            degraded = True
+            report.degraded = True
+            report.note = _append_note(
+                report.note,
+                "built-in subdomain sources were replaced by adapters, but no adapter "
+                "returned a single host; an empty list here does NOT mean the domain has "
+                "no subdomains — coverage this round is unknown, not zero",
+            )
 
         return report, merged_subs, merged_assets, sources, degraded
     except Exception:  # noqa: BLE001 - 适配层永不拖垮管线
@@ -392,7 +460,7 @@ async def augment_active(
     """
     if not getattr(settings, "ADAPTERS_ENABLED", True):
         if report is not None:
-            report.active_scope = _active_scope(domain, settings)
+            report.active_scope = active_scope_summary(domain, settings)
         return report, subdomains, assets, live_assets, sources, degraded
 
     # 授权结论必须**当场重算**,不能沿用 Basic 那一份。
@@ -402,7 +470,7 @@ async def augment_active(
     # 它必须等于本轮真实的判定,而不是几小时前那次的判定。
     # 放在"没装任何外部工具就早退"之前,因为这件事与装没装工具无关。
     if report is not None:
-        report.active_scope = _active_scope(domain, settings)
+        report.active_scope = active_scope_summary(domain, settings)
 
     try:
         adapters = _select(settings, band=band, caps=_ACTIVE_CAPS)

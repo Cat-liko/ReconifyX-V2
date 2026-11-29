@@ -199,6 +199,38 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         lines.append("- **数据来源**: 缓存命中(非本次新算)")
     if payload.get("degraded"):
         lines.append("- **⚠️ 数据完整性**: 骨干数据源降级,结果可能不完整")
+    # ---- 主动扫描的授权与覆盖度(1.1.4)----
+    #
+    # 这两行以前只存在于 JSON 和 WebUI 里,报告(md)漏了。后果非常具体:一份
+    # "授权闸拦掉了探活"的报告,"存活主机"一栏是 0,读报告的人得出的结论是
+    # "这个域没有活的服务器" —— 而真相是"按策略一个包都没发"。同一件事在
+    # 不同输出面上说了不同的话,是这份文档里反复出现的同一类错误。
+    #
+    # 授权结论有两个可能的落点(1.1.4 起):扫描结果根上的 `active_scope`
+    # (Pro/Ultra 一定有,与适配层是否启用无关),以及适配层账本里的同名字段
+    # (1.1.3 及更早的结果只有这一处)。先读根,再退回账本 —— 老结果照样能出报告。
+    enrichment = result.get("enrichment") or {}
+    scope = (
+        result.get("active_scope")
+        or (enrichment.get("active_scope") if isinstance(enrichment, dict) else None)
+        or {}
+    )
+    if scope:
+        line = f"- **主动扫描授权**: 模式 `{scope.get('mode') or '?'}`"
+        authorized = scope.get("authorized")
+        if authorized is not None:
+            line += " · 本域" + ("已授权" if authorized else "**未授权**")
+        if scope.get("target"):
+            line += f"(判定目标 `{scope['target']}`)"
+        lines.append(line)
+        # 未授权时 note 里是"为什么没放行"(不在清单里 / 条目过期 / 策略 off)。
+        # 只给一个"未授权"而不给依据,读者除了猜没有别的办法。
+        if authorized is False and scope.get("note"):
+            lines.append(f"- **未授权原因**: {_md_cell(scope['note'])}")
+    probe_note = result.get("probe_note")
+    if probe_note:
+        # 探活覆盖度:全量探测 / 被 cap 截断 / 根本没探,三种都在这句里
+        lines.append(f"- **主动探活**: {_md_cell(probe_note)}")
     lines.append("")
 
     # ---- 概览 ----
@@ -414,13 +446,32 @@ def suggested_filename(payload: Dict[str, Any], fmt: str) -> str:
 #: 而"我删了用户一个文件"是那种无法挽回的错。
 _RESULT_NAME_RE = re.compile(r"_\d{8}_\d{6}(_[0-9a-f]{8})?\.json$")
 
+#: 原子写残留的临时文件后缀(``_write_text_atomic`` 先写 ``*.json.tmp`` 再 replace)。
+_ATOMIC_TMP_SUFFIX = ".tmp"
+
+
+def _is_result_artifact(name: str) -> bool:
+    """这个文件名是不是"本工具写出来的产物"(正式文件或它的原子写临时件)。
+
+    为什么要把 ``.json.tmp`` 也算进来(1.1.4):临时文件是"写完之后、rename 之前
+    进程被杀"或"rename 失败(Windows 上目标文件被查看器占着)"留下的。它长得和
+    正式文件一样只多一个后缀,而上一版的候选集只匹配 ``\\.json$``,于是这些残留
+    **既不会被保留期清掉、也不计入保有量**,res/ 会一直堆积,用户也无从判断哪些
+    是垃圾。它们本来就是本工具造的,由本工具收拾。
+    """
+    if _RESULT_NAME_RE.search(name):
+        return True
+    if name.endswith(_ATOMIC_TMP_SUFFIX):
+        return _RESULT_NAME_RE.search(name[: -len(_ATOMIC_TMP_SUFFIX)]) is not None
+    return False
+
 
 def prune_results(out_dir: Any, keep: int) -> List[Path]:
     """结果目录只保留最近 ``keep`` 个文件,返回被删掉的路径。
 
-    ``keep <= 0`` 表示不清理。只动严格匹配 :data:`_RESULT_NAME_RE` 的普通文件:
-    子目录、用户自己放的文件、临时文件一律不碰。任何一步失败都只是少删一个,
-    绝不抛异常 —— 清理是卫生工作,不是扫描的一部分。
+    ``keep <= 0`` 表示不清理。只动本工具自己写出来的产物(见
+    :func:`_is_result_artifact`):子目录、用户自己放进来的文件一律不碰。
+    任何一步失败都只是少删一个,绝不抛异常 —— 清理是卫生工作,不是扫描的一部分。
     """
     if not keep or keep <= 0:
         return []
@@ -429,7 +480,7 @@ def prune_results(out_dir: Any, keep: int) -> List[Path]:
         candidates = [
             path
             for path in directory.iterdir()
-            if path.is_file() and _RESULT_NAME_RE.search(path.name)
+            if path.is_file() and _is_result_artifact(path.name)
         ]
     except OSError:
         return []

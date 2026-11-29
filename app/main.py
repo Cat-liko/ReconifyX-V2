@@ -41,11 +41,11 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from app.core import cache
 from app.core.config import get_settings
 from app.core.domain import normalize_domain
-from app.core.guards import TokenBucket, api_key_ok, requires_guard
+from app.core.guards import TokenBucket, api_key_ok, requires_guard, requires_rate_limit
 from app.core.history import HistoryStore
 from app.core.jobs import COMPLETED, FAILED, QUEUED, RUNNING, Job, job_store
 from app.core.loop_hygiene import quiet_windows_reset_noise
-from app.core.metrics import METRICS, observe_request, render_text
+from app.core.metrics import METRICS, normalize_path, observe_request, render_text
 from app.core.singleflight import SingleFlight
 from app.schemas.scan import (
     ApiMeta,
@@ -108,6 +108,14 @@ if settings.LOG_LEVEL.upper() != "DEBUG":
 # 注意这与 single-flight 是两道不同的闸:这里是"别开新任务",single-flight 是
 # "开了也合流"。两者叠加才能保证上游只会看到一次请求。
 _refreshing: set[str] = set()
+# 后台刷新冷却:键 → 下次允许拉起刷新的时刻。
+#
+# 只靠 _refreshing 只能挡住"同时",挡不住"接连" —— 一个降级快照是以 fresh_ttl=0
+# 存的,它永远判 STALE,于是**每一次**读请求都会再拉起一次全量刷新。用脚本轮询
+# /debug/scan 就等于持续重扫:crt.sh、CertSpotter、15 个被动源全部重复打一遍,
+# 而这正是 single-flight 当初要解决的问题。加一个最小间隔把"每次"变成"最多这么频繁"。
+_refresh_after: Dict[str, float] = {}
+_REFRESH_MIN_INTERVAL_SECONDS = 120.0
 
 # 后台任务强引用集合。asyncio 文档明确要求保存 create_task 的返回值:事件循环
 # 只持有弱引用,任务在等待 I/O 时可能被 GC 回收,表现成"后台刷新偶发不执行"。
@@ -224,11 +232,16 @@ async def _store_cached(key: str, payload: Any, degraded: bool) -> None:
     降级快照(骨干源全挂)不是没用:它比"接口失败"好,也比"故障期间每个请求都重打
     一遍上游"好。但它不该在 12 小时内被当成权威结果。所以:
       - 用 ``fresh_ttl=0`` 存 → 立刻判 STALE:本次能秒回给用户,同时触发后台刷新;
-      - 若已有 FRESH 的完整快照,不覆盖(拿残缺结果盖掉好数据是纯粹的倒退)。
+      - 若已有一份**完整**快照,不覆盖(拿残缺结果盖掉好数据是纯粹的倒退)。
+
+    1.1.4 把第二句的判断从"只挡 FRESH"扩到"挡 FRESH 与 STALE":12 小时~7 天窗口
+    里的旧快照仍然是完整的,一次上游抖动就把它换成降级数据之后,再也拿不回那一份。
+    而"先返回旧的完整数据"正是 stale 机制存在的全部理由 —— 只保护 FRESH 等于说
+    "我承诺保留好数据,但只在它还很新的时候"。
     """
     if degraded:
-        state, _ = await cache.get_with_state(key)
-        if state == cache.FRESH:
+        _state, existing = await cache.get_with_state(key)
+        if isinstance(existing, tuple) and len(existing) >= 2 and not existing[1]:
             return
         await cache.set(key, payload, fresh_ttl=0)
     else:
@@ -373,6 +386,11 @@ async def _run_pro_discovery(domain_key: str):
         live_assets=live_assets,
         probe_complete=probe_complete,
         probe_note=_probe_coverage_note(len(probe_targets), probe_complete, blocked),
+        # 授权结论挂在**扫描结果**上(1.1.4)。以前只在 EnrichmentReport 里,而适配层
+        # 关闭时 enrichment 是 None —— 于是 `--no-adapters` 跑出来的报告一条授权记录
+        # 都没有。那恰恰是最需要说清"这一轮到底有没有被允许向目标发包"的场合:
+        # 报告里"存活主机 0"既可以读成"没有活主机",也可以读成"本来就不许探"。
+        active_scope=adapter_pipeline.active_scope_summary(domain_key, settings),
         email_audit=email_report,
     )
     data.risk = risk_service.assess(data)
@@ -446,6 +464,7 @@ async def _run_ultra_discovery(domain_key: str):
         live_assets=live_assets,
         probe_complete=probe_complete,
         probe_note=_probe_coverage_note(len(probe_targets), probe_complete, blocked),
+        active_scope=adapter_pipeline.active_scope_summary(domain_key, settings),
         email_audit=email_report,
         takeover=takeover_report,
     )
@@ -464,9 +483,37 @@ def _runner_for(plan_norm: str):
 
 
 async def _run_plan(domain_key: str, plan_norm: str):
-    """带 single-flight 的完整管线执行。同键并发只跑一次。"""
+    """带 single-flight 的完整管线执行。同键并发只跑一次。
+
+    Basic 刻意**不**走 ``_pipeline_sf["basic"]``,而是走 ``_ensure_discovery``:
+    Basic、Pro、Ultra 最终都要先做同一件事(被动发现),但它们原本持有不同的
+    single-flight 实例 —— Basic 在 ``_pipeline_sf["basic"]``,Pro/Ultra 在
+    ``_discovery_sf``。于是"同一域名同时来一个 Basic 和一个 Pro"会让发现层跑
+    两遍:crt.sh、CertSpotter、FOFA 与 15 个被动源全部翻倍,其中几个是有每日
+    配额的,还有几个带 429 冷却 —— 白白消耗额度,并提高被上游限流的概率。
+    这恰恰是 single-flight 存在的目的,所以把发现层收敛到唯一入口。
+    """
+    if plan_norm == "basic":
+        # _ensure_discovery 内部已经做完缓存判断与合流,返回的也是同样的三元组
+        return await _ensure_discovery(domain_key)
     sf = _pipeline_sf.get(plan_norm, _pipeline_sf["basic"])
     return await sf.do(domain_key, lambda: _runner_for(plan_norm)(domain_key))
+
+
+def _maybe_background_refresh(key: str, domain_key: str, plan: str) -> bool:
+    """需要的话拉起一次后台刷新,返回是否真的拉起了。
+
+    两道闸缺一不可:``_refreshing`` 挡"同时"(并发去重),``_refresh_after`` 挡
+    "接连"(最小间隔)。只有前者时,一个以 ``fresh_ttl=0`` 存的降级快照会被**每一次**
+    读请求各拉起一次全量刷新 —— 轮询一个降级域名的脚本,等于不停地重扫上游。
+    """
+    now = time.monotonic()
+    if key in _refreshing or now < _refresh_after.get(key, 0.0):
+        return False
+    _refreshing.add(key)
+    _refresh_after[key] = now + _REFRESH_MIN_INTERVAL_SECONDS
+    _spawn(_background_refresh(domain_key, plan))
+    return True
 
 
 async def _background_refresh(domain_key: str, plan: str = "basic") -> None:
@@ -537,10 +584,8 @@ async def _serve_cached(
 
     if state == cache.STALE and cached is not None:
         data, degraded, sources = cached
-        # 后台刷新去重:同一个键同时只允许一个刷新任务
-        if key not in _refreshing:
-            _refreshing.add(key)
-            _spawn(_background_refresh(domain_key, plan_norm))
+        # 后台刷新去重 + 最小间隔,见 _maybe_background_refresh
+        _maybe_background_refresh(key, domain_key, plan_norm)
         return response_cls(
             info=_info(
                 domain_key, plan_norm, cached=True, degraded=degraded, sources=sources,
@@ -570,6 +615,12 @@ async def _serve_cached(
     # 现拉成功但骨干源全挂:优先返回略旧但完整的 stale 快照
     if degraded:
         stale_cached = await cache.peek_stale(key)
+        # 排除"我们自己刚写进去的那一份":降级快照以 fresh_ttl=0 存,必然判 STALE,
+        # 于是刚刚花整条管线算出来的结果会被描述成"缓存里的旧数据"
+        # (info.cached=true + info.stale=true)。客户端与脚本据此会以为拿到的是旧值,
+        # 反而去怀疑数据过期。本次结果就是本次算的,如实标成 fresh + degraded。
+        if stale_cached is not None and stale_cached[0] is data:
+            stale_cached = None
         if stale_cached is not None:
             s_data, s_degraded, s_sources = stale_cached
             return response_cls(
@@ -882,12 +933,15 @@ async def _guard_middleware(request: Request, call_next):
                 "missing or invalid X-API-Key",
                 headers={"WWW-Authenticate": 'ApiKey realm="reconifyx", header="X-API-Key"'},
             )
-        client = request.client.host if request.client else "unknown"
-        if not _limiter.allow(client):
-            METRICS.inc("reconifyx_rate_limited_total")
-            response = _error(429, "rate limit exceeded, slow down")
-            response.headers["Retry-After"] = str(_limiter.retry_after_seconds(client))
-            return response
+        # 令牌只扣"真会干活"的调用。只读轮询(/scan/{id} 的状态/导出/差异、历史列表)
+        # 不扣:它们不消耗上游配额,却最容易被正常的并发轮询放大成 429。
+        if requires_rate_limit(path, request.method):
+            client = request.client.host if request.client else "unknown"
+            if not _limiter.allow(client):
+                METRICS.inc("reconifyx_rate_limited_total")
+                response = _error(429, "rate limit exceeded, slow down")
+                response.headers["Retry-After"] = str(_limiter.retry_after_seconds(client))
+                return response
 
     response = await call_next(request)
 
@@ -908,7 +962,12 @@ async def _guard_middleware(request: Request, call_next):
     # API 结果里含目标域名与资产信息,不该被浏览器/中间代理缓存
     response.headers.setdefault("Cache-Control", "no-store")
 
-    observe_request(path, response.status_code, time.perf_counter() - started)
+    # 指标标签必须是**路由模板**,不能是原始 URL path:后者由客户端完全控制,
+    # 随机路径能无限新建时间序列,把内存和 /metrics 的渲染时间一起打爆
+    # (而 /metrics 既不免鉴权也不限流)。见 app/core/metrics.normalize_path。
+    route = request.scope.get("route")
+    path_label = getattr(route, "path", None) or normalize_path(path)
+    observe_request(path_label, response.status_code, time.perf_counter() - started)
     return response
 
 
@@ -1018,15 +1077,20 @@ _ADAPTER_PROBE_MIN_INTERVAL = 60.0
 _last_adapter_probe = 0.0
 
 
-def _passive_sources_summary() -> Dict[str, Any]:
-    """被动源的配置状态(纯本地判断,不发请求,可以随便调)。
+def _passive_sources_summary(*, rows: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """被动源的配置状态(纯本地判断,不发请求)。
 
     为什么放在 `/api/adapters` 而不是另开端点:运维要回答的问题只有一个 ——
-    "这个功能现在到底能干什么"。拆成两个端点,他就一定只看其中一个。
+    "这个功能现在到底能干点什么"。拆成两个端点,他就一定只看其中一个。
+
+    ``rows`` 可由调用方预先在**线程里**取好(1.1.4):``describe()`` 会读一次
+    ``source_state.json``,放在请求路径上同步读盘就是"为了显示一串数字而卡住
+    整个事件循环"。调用方用 ``asyncio.to_thread`` 取,这里只做组装。
     """
     from app.services import sources as passive_sources
 
-    rows = passive_sources.describe(settings)
+    if rows is None:
+        rows = passive_sources.describe(settings)
     return {
         "total": len(rows),
         "configured": sum(1 for row in rows if row["configured"]),
@@ -1050,6 +1114,11 @@ async def api_adapters(refresh: bool = Query(False, description="强制重新探
         _last_adapter_probe = time.time()
 
     rows = await adapter_pipeline.adapter_health(settings, force=force)
+    # 被动源的冷却状态存在一个小 JSON 文件里。读它必须在**线程里**做:
+    # 请求路径上同步读盘会把整个事件循环卡住(Windows 上还可能被安全软件扫一遍)。
+    from app.services import sources as passive_sources
+
+    passive_rows = await asyncio.to_thread(passive_sources.describe, settings)
     return {
         "status": "ok",
         "enabled": bool(settings.ADAPTERS_ENABLED),
@@ -1059,7 +1128,7 @@ async def api_adapters(refresh: bool = Query(False, description="强制重新探
         # 主动扫描的授权范围。放在这里是刻意的:前端要能一句话回答
         # "我现在点一下,会不会有包打到别人家的服务器上"。
         "active_scope": adapter_scope.summary(settings),
-        "passive_sources": _passive_sources_summary(),
+        "passive_sources": _passive_sources_summary(rows=passive_rows),
         "replace_builtin": bool(settings.ADAPTER_REPLACE_BUILTIN_SUBDOMAINS),
         "dns_memory_enabled": bool(settings.ADAPTER_DNS_MEMORY_ENABLED),
         "count": len(rows),
@@ -1100,7 +1169,10 @@ async def metrics_endpoint():
     METRICS.gauge("reconifyx_jobs", jobs["total"], state="total")
     METRICS.gauge("reconifyx_cache_entries", await cache.size())
     for state, value in cache.stats().items():
-        METRICS.inc("reconifyx_cache_events_total", value, outcome=state)
+        # 绝对赋值,不是 inc:cache.stats() 返回的就是**进程内累计值**,拿它去叠加
+        # 等于每抓一次 /metrics 就把历史总量再加一遍 —— 计数器变成"抓取次数 ×
+        # 真实事件数",rate()/increase() 全失真,缓存命中率面板永远是错的。
+        METRICS.counter_set("reconifyx_cache_events_total", value, outcome=state)
     for phase, value in _discovery_sf.stats().items():
         METRICS.gauge("reconifyx_singleflight_total", value, scope="discovery", phase=phase)
     METRICS.gauge("reconifyx_history_scans", hist.get("scans", 0))
@@ -1245,7 +1317,7 @@ async def scan_diff(job_id: str):
         degraded=bool(job.degraded),
     )
     previous = await history.previous(
-        job.domain_key, job.plan, job.job_id, before=job.finished_at
+        job.domain_key, job.plan, job.job_id, before=job.finished_at, healthy_only=True
     )
     return diff_service.compute_diff(job.domain_key, previous, current)
 
@@ -1373,6 +1445,22 @@ async def scan_domain(domain: str, plan: str = "Basic"):
 async def plans_alias():
     """兼容别名:部分脚本先探测能力再提交扫描。"""
     return _api_meta()
+
+
+# ---------------- HTTP 语义:让 GET 路由同时接受 HEAD ----------------
+#
+# 为什么要有这一段:``curl -I``、只发 HEAD 的 uptime 监控、以及不少负载均衡的
+# 健康检查全用 HEAD 探活。当前 FastAPI 版本不再给 GET 路由自动补 HEAD,于是
+# ``HEAD /healthz`` 返回 **405** —— 一个"服务好得很"的进程被监控判成不可用,
+# 而 405 看起来还像"这个路由不存在",排查方向完全跑偏(GET /healthz 是 200)。
+#
+# 为什么在这里统一补,而不是给每个端点写 @app.head:后者一定会漏,而且以后每加
+# 一个 GET 端点都得记得加 —— 这是一条会随代码增长而退化的规则。放在所有路由
+# 注册完之后扫一遍,新端点自动生效。
+for _route in app.router.routes:  # pragma: no cover - 纯注册逻辑
+    _methods = getattr(_route, "methods", None)
+    if _methods and "GET" in _methods and "HEAD" not in _methods:
+        _methods.add("HEAD")
 
 
 # 让 `python -m app.main` 也能直接起服务(打包后的 exe 走 launcher.py)

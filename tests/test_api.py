@@ -363,10 +363,25 @@ async def test_api_key_is_enforced_when_configured(monkeypatch):
 
 
 async def test_rate_limit_returns_429(monkeypatch):
+    """限流只管"真会干活"的调用,不管只读轮询(1.1.4 的语义修正)。
+
+    分段原因:以前 GET /scan/{id} 也要扣令牌,于是一次 20 域名的批量扫描
+    (20 路 × 50 次/分钟的并发轮询)就把桶打空,十几个明明跑成功的 job 被
+    前端显示成"失败: rate limit exceeded"。所以这里断言两件事:
+      - 只读轮询再多也不该 429;
+      - 发起扫描(POST)该 429,而且带 Retry-After。
+    """
     monkeypatch.setattr(main, "_limiter", main.TokenBucket(per_minute=60, burst=1))
     async with _client() as c:
-        first = await c.get("/scan/one")
-        second = await c.get("/scan/two")
-    assert first.status_code == 404  # 过了限流,只是 job 不存在
+        # 只读轮询:连续多次都不扣令牌
+        polls = [await c.get("/scan/one"), await c.get("/scan/two")]
+        # POST /scan 才扣:burst=1 → 第一次过、第二次 429。
+        # 刻意用**非法计划**让它走 400 分支:令牌在中间件里就扣掉了,但不会真的
+        # 起一次扫描 —— 单元测试不该碰外网(见 conftest 顶部那条规则)。
+        bad = {"domain": "example.com", "plan": "NoSuchPlan"}
+        first = await c.post("/scan", json=bad)
+        second = await c.post("/scan", json=bad)
+    assert [p.status_code for p in polls] == [404, 404]
+    assert first.status_code == 400
     assert second.status_code == 429
     assert second.headers["Retry-After"].isdigit()

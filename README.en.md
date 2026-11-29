@@ -218,14 +218,28 @@ reconifyx diff corp.example.com --json - | jq '.diff.new_subdomains'
 | Exit code | Meaning |
 |---|---|
 | 0 | OK (including "no changes") |
-| 1 | Error / degraded data sources |
-| 2 | Usage error |
+| 1 | Error / degraded data sources / the default result file could not be written |
+| 2 | Usage error (including "`--fail-on-new` but no usable history DB") |
 | 3 | New assets found (only with `--fail-on-new`) |
 
 Only *new* assets count (new subdomains / live URLs / takeover signals / IPs), and
 single-source evidence never does — otherwise a flaky source would trip the alarm every
 other day and the scheduled task would be switched off within a week. Degraded runs still
 return 1: incomplete data is not a basis for a change verdict.
+
+**"Cannot tell" never reuses 0** (1.1.4). If the history DB is off, or there is no baseline
+yet, then the answer to "did anything change?" is *unknown*, not *no* — and a scheduler
+that treats both as 0 will stay green for a year after somebody typos a domain. So
+`scan --fail-on-new` returns 2 when history is unavailable, and `diff --fail-on-new`
+returns 1 when there is nothing to compare against. A degraded snapshot is never used as
+the baseline (`ScanDiff.baseline_skipped_degraded`), because one upstream hiccup would
+otherwise turn the next healthy run into "12 new subdomains".
+
+Configuration is also checked at startup (1.1.4): a concurrency cap or timeout of `0`
+used to hang a scan forever or make every target "time out" — both look like normal
+output. Such values are now rejected with a message naming the offending key, and `.env`
+keys the program does not recognise are listed instead of being silently ignored
+(`APIKEY=` instead of `API_KEY=` used to mean *no authentication at all*).
 
 `.env`, `data/` and `res/` are anchored to the directory holding the executable, not to
 the current working directory — launching from Task Scheduler (`CWD = System32`) used to

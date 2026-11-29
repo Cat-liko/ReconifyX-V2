@@ -247,7 +247,9 @@ def test_diff_with_a_single_snapshot_explains_the_baseline(patched_scan, capsys)
     err = capsys.readouterr().err
 
     assert code == cli.EXIT_OK
-    assert "只有 1 次记录" in err
+    # "可用"两个字是刻意的:降级跑留下的记录不算可用基线(见 cases 里的降级用例),
+    # 所以不能说"只有 1 次记录" —— 那会让人以为只跑过一次。
+    assert "只有 1 次可用记录" in err
 
 
 # ===========================================================================

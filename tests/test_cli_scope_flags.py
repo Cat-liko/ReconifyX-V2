@@ -128,8 +128,17 @@ def test_no_flags_leaves_the_allowlist_untouched(clean_env):
 
 
 def test_no_adapters_wins_over_authorize(clean_env):
-    """用户明确说 `--no-adapters` 时,别的开关不该把他关掉的东西重新打开。"""
+    """用户明确说 `--no-adapters` 时,适配层必须真的关着。
+
+    注意 1.1.4 改了这条用例的**后半句**:授权清单现在照写。
+    原来这里断言"``--no-adapters`` 下 ``--authorize`` 什么都不写",那反映的是一个
+    意外耦合 —— 授权块被写在了适配层的 else 分支里。而 1.1.3 起这道授权闸覆盖
+    **全部**主动出网(外部工具 + 自研探活 + TLS),于是
+    ``--no-adapters --scope off`` 会把 ``--scope off`` 静默丢掉,自研探活照样打目标。
+    现在的语义是:`--no-adapters` 只关外部工具;"许不许向这个目标发主动包"照常生效。
+    """
     _apply_adapter_overrides(_Args(no_adapters=True, authorize=["test.corp.com"]))
 
     assert os.environ["ADAPTERS_ENABLED"] == "false"
-    assert "ADAPTER_ACTIVE_ALLOWLIST" not in os.environ
+    # 授权照写 —— 它管的不是"装了哪些工具",而是"允不允许向目标发包"
+    assert "test.corp.com" in os.environ["ADAPTER_ACTIVE_ALLOWLIST"]
