@@ -31,13 +31,39 @@ from app.core.net import PREFERRED_PORTS, pick_socket
 
 HOST = "127.0.0.1"
 
-#: 顶层可见的子命令(其余参数一律按 ``serve`` 处理)
-#: 新增子命令时必须同步这里,否则 ``ReconifyX.exe tools`` 会被当成"起服务" ——
-#: 双击 exe 的使用者会看到一个服务启动了,却拿不到他要的那份工具清单。
-CLI_COMMANDS = frozenset({"scan", "dns", "serve", "version", "tools"})
-
 #: 顶层选项:必须原样透传,不能补 ``serve`` 前缀(argparse 的子命令解析器不认识它们)
 TOP_LEVEL_FLAGS = frozenset({"-h", "--help", "--version"})
+
+
+def is_subcommand(name: str) -> bool:
+    """这个名字是不是一个真正的 CLI 子命令?
+
+    这里以前是一份硬编码的 frozenset,注释写着"新增子命令时必须同步这里"。
+    1.1.3 加 `diff` 时果然忘了同步 —— 于是 `ReconifyX.exe diff example.com`
+    被当成"不带子命令" → **起了一个本地服务并打开浏览器**,命令行永远不返回。
+    单元测试全绿(它们测的是 `reconifyx.cli.main`,不经过 launcher),是打包冒烟
+    里的 `diff --help` 那一条把它逮住的。
+
+    所以改成问 argparse 本身:**单一事实来源是 `build_parser()`,不是第二份清单**。
+    靠人记住"要同步"的约定,迟早会再破一次。
+    """
+    return name in cli_subcommands()
+
+
+def cli_subcommands() -> frozenset:
+    """解析器里真实存在的子命令集合(每次现算,故意不做缓存)。
+
+    现算的代价是构造一个 argparse 对象(微秒级),收益是**永远不会与解析器不一致**。
+    缓存它就等于又引入一份可能过期的清单。
+    """
+    import argparse
+
+    from reconifyx.cli import build_parser
+
+    for action in build_parser()._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return frozenset(action.choices)
+    return frozenset()
 
 
 def _open_browser_when_ready(port: int, timeout: float = 20.0) -> None:
@@ -97,14 +123,28 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
 
     # --- 子命令 / 选项:交给 CLI ---
-    if args and (args[0] in CLI_COMMANDS or args[0].startswith("-")):
+    # 真子命令原样透传,裸选项(如 --port 9000)补 serve 前缀,
+    # 空参数才落到下面的桌面模式(双击场景)。
+    if args:
         from reconifyx.cli import main as cli_main
 
-        # 顶层选项(--help/--version)原样透传;裸选项(如 --port 9000)按 serve 处理
-        if args[0] in CLI_COMMANDS or args[0] in TOP_LEVEL_FLAGS:
+        if args[0].startswith("-"):
+            # --help / --version 是顶层选项,不能补 serve;其余裸选项是 serve 的参数
+            forwarded = args if args[0] in TOP_LEVEL_FLAGS else ["serve"] + args
+        elif is_subcommand(args[0]):
             forwarded = args
         else:
-            forwarded = ["serve"] + args
+            # 既不认识的单词、也不是选项:以前这里会**静默起一个服务**。一个拼错的
+            # 子命令变成"双击模式"是最糟的失败方式 —— 用户以为命令在跑,其实在等一个
+            # 永远不会返回的服务器。宁可明确报错。
+            print(
+                f"unknown command: {args[0]}\n"
+                f"可用子命令:{', '.join(cli_subcommands()) or '(见 --help)'}\n"
+                "不带任何参数运行会启动桌面模式(本地服务 + 打开浏览器)。",
+                file=sys.stderr,
+            )
+            return 2
+
         try:
             return cli_main(forwarded)
         except SystemExit as exc:  # argparse 的 --help / --version 走这条路

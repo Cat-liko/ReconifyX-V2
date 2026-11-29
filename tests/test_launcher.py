@@ -86,3 +86,62 @@ def test_subcommand_is_forwarded_verbatim(monkeypatch):
 
     assert launcher.main(["scan", "example.com", "-p", "ultra"]) == 0
     assert captured["argv"] == ["scan", "example.com", "-p", "ultra"]
+
+
+def test_every_cli_subcommand_is_recognized(monkeypatch):
+    """**每一个** argparse 子命令都必须被 launcher 认出来。
+
+    1.1.3 的真事故:launcher 里原先有一份硬编码的子命令清单,加 `diff` 时没同步,
+    于是 `ReconifyX.exe diff example.com` 被当成"双击"(无子命令)→ 起服务 +
+    打开浏览器,命令行永远不返回。单元测试全绿 —— 因为它们测的是
+    `reconifyx.cli.main`,不经过 launcher。
+
+    所以这里不写死清单:直接遍历解析器里真实的子命令,逐个断言"被原样透传"。
+    """
+    import argparse
+
+    from reconifyx.cli import build_parser
+
+    parser = build_parser()
+    names = []
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            names = sorted(action.choices)
+            break
+    assert "diff" in names, "解析器里没有 diff?那 1.1.3 的监控子命令根本没注册"
+
+    captured = {}
+
+    def fake_main(argv=None):
+        captured["argv"] = list(argv or [])
+        return 0
+
+    monkeypatch.setattr("reconifyx.cli.main", fake_main)
+
+    for name in names:
+        captured.clear()
+        assert launcher.is_subcommand(name) is True, name
+        assert launcher.main([name, "--help"]) == 0
+        assert captured["argv"] == [name, "--help"], name
+
+
+def test_unknown_word_is_a_usage_error_not_desktop_mode(monkeypatch, capsys):
+    """拼错的子命令必须是明确的用法错误,不能静默起一个服务。
+
+    1.1.3 之前 `ReconifyX.exe diff example.com`(diff 还没被登记进 launcher)
+    会走桌面模式:起服务 + 打开浏览器 + 命令行永远不返回。用户以为在对比变化,
+    其实在等一个服务器。宁可报错。
+    """
+    called = {"serve": 0}
+
+    def fake_serve(*_args, **_kwargs):
+        called["serve"] += 1
+        return 0
+
+    monkeypatch.setattr(launcher, "serve", fake_serve)
+
+    assert launcher.main(["scna", "example.com"]) == 2
+    assert called["serve"] == 0
+    err = capsys.readouterr().err
+    assert "unknown command" in err
+    assert "diff" in err  # 错误信息要能告诉用户有哪些子命令

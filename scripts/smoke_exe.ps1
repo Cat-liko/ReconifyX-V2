@@ -54,7 +54,8 @@
 
 .NOTES
     退出码：0 = 四条全过；1 = 有断言失败或脚本自身出错（哪一条见输出）。
-    单条命令没有超时：由调用方兜底（CI 的 timeout-minutes；本地 Ctrl+C）。
+    单条命令有 120 秒超时（Invoke-ReconifyX 的 -TimeoutSeconds）：一个"永远不返回"的
+    失效模式必须有明确的结局，而不是占着流水线直到被外层 timeout-minutes 掐掉。
     本文件必须以 UTF-8（无 BOM）保存，仓库里按 .gitattributes 走 LF；因此请用
     PowerShell 7（pwsh）执行 —— Windows PowerShell 5.1 会按 ANSI 读中文，正则里的
     中文会变成乱码，断言必然失败。Makefile 与 CI 用的都是 pwsh。
@@ -91,6 +92,12 @@ $env:PYTHONIOENCODING = "utf-8"
 # 辅助函数
 # ---------------------------------------------------------------------------
 
+function Format-ExitCode($Result) {
+    <# 把"超时"和"退出码 N"分开说：两者的排查方向完全不同。 #>
+    if ($Result.TimedOut) { return "超时（已强制结束）" }
+    return "退出码 $($Result.ExitCode)"
+}
+
 function Write-Step([string]$Text) {
     Write-Host ""
     Write-Host "== $Text ==" -ForegroundColor Cyan
@@ -119,26 +126,51 @@ function Show-ActualOutput {
 
 function Invoke-ReconifyX {
     <#
-        跑一次 exe，返回 { ExitCode, Lines }。
+        跑一次 exe，返回 { ExitCode, Lines, TimedOut }。
 
-        为什么临时把 ErrorActionPreference 放回 Continue：本脚本全局是 Stop，而
-        `2>&1` 会把原生命令的 stderr 变成 ErrorRecord；某些 PowerShell 版本会因此
-        把“exe 往 stderr 写了一句警告”当成终止错误。警告不是崩溃，所以只对这一次
-        调用放宽，调用结束立刻恢复。
+        为什么要自己管超时：本脚本的第一版是 `& $Exe @Arguments 2>&1`，没有超时。
+        1.1.3 加 diff 子命令时忘了同步 launcher 的子命令表，于是
+        `ReconifyX.exe diff --help` 被当成"双击" → **起了一个本地服务**，那条调用
+        永远不返回，整个冒烟在 CI 上挂了 10 分钟才被杀掉。一个"永远不返回"的失效
+        模式必须有明确的结局：超时 → 杀进程 → 报一条失败，而不是占着流水线。
+
+        输出走临时文件而不是管道：管道在子进程还活着时会一直等 EOF；
+        文件读不到就继续等，而我们可以在这之前就把进程杀掉。
     #>
-    param([string]$Exe, [string[]]$Arguments)
+    param([string]$Exe, [string[]]$Arguments, [int]$TimeoutSeconds = 120)
 
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $code = -1
+    $outFile = [System.IO.Path]::GetTempFileName()
+    $errFile = [System.IO.Path]::GetTempFileName()
+    $exitCode = -1
+    $timedOut = $false
+
     try {
-        $lines = @(& $Exe @Arguments 2>&1 | ForEach-Object { $_.ToString() })
-        $code = $LASTEXITCODE
+        $process = Start-Process -FilePath $Exe -ArgumentList $Arguments -NoNewWindow -PassThru `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+        try {
+            Wait-Process -Id $process.Id -Timeout $TimeoutSeconds -ErrorAction Stop
+            $process.Refresh()
+            $exitCode = [int]$process.ExitCode
+        }
+        catch {
+            $timedOut = $true
+            try { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue } catch { }
+            try { $process.WaitForExit(5000) | Out-Null } catch { }
+            $exitCode = -2
+        }
+
+        $lines = @()
+        foreach ($file in @($outFile, $errFile)) {
+            if (-not (Test-Path -LiteralPath $file)) { continue }
+            $content = Get-Content -LiteralPath $file -Raw -Encoding UTF8
+            if ([string]::IsNullOrEmpty($content)) { continue }
+            $lines += @($content -split "`r?`n" | Where-Object { $_ -ne "" })
+        }
+        return [pscustomobject]@{ ExitCode = $exitCode; Lines = $lines; TimedOut = $timedOut }
     }
     finally {
-        $ErrorActionPreference = $previous
+        Remove-Item -LiteralPath $outFile, $errFile -ErrorAction SilentlyContinue
     }
-    return [pscustomobject]@{ ExitCode = [int]$code; Lines = $lines }
 }
 
 $script:RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
@@ -189,7 +221,7 @@ try {
     $result = Invoke-ReconifyX -Exe $exeFull -Arguments @("version")
     $versionOk = $true
     if ($result.ExitCode -ne 0) {
-        Write-Bad "退出码 $($result.ExitCode)，期望 0"
+        Write-Bad "$(Format-ExitCode $result)，期望 0"
         $versionOk = $false
     }
     # 按“完整的一段数字”匹配：否则 1.1.1 会被 1.1.10 这种版本号骗过去。
@@ -267,7 +299,7 @@ try {
     $result = Invoke-ReconifyX -Exe $exeFull -Arguments @("--help")
     $helpOk = $true
     if ($result.ExitCode -ne 0) {
-        Write-Bad "退出码 $($result.ExitCode)，期望 0"
+        Write-Bad "$(Format-ExitCode $result)，期望 0"
         $helpOk = $false
     }
     if ($result.Lines.Count -eq 0) {
@@ -290,7 +322,7 @@ try {
     $result = Invoke-ReconifyX -Exe $exeFull -Arguments @("diff", "--help")
     $diffOk = $true
     if ($result.ExitCode -ne 0) {
-        Write-Bad "退出码 $($result.ExitCode)，期望 0"
+        Write-Bad "$(Format-ExitCode $result)，期望 0"
         $diffOk = $false
     }
     $diffText = $result.Lines -join "`n"
