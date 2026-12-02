@@ -49,6 +49,8 @@ class AssetfinderAdapter(BaseAdapter):
     route = Route.PASSIVE
     binary = "assetfinder"
     priority = 60
+    #: 单次调用上限(1.1.8)。实测 5 秒,给足余量。
+    timeout = 40.0
     plans = ("basic", "pro", "ultra")
     #: 没有版本旗标；只校验二进制存在（见 docs/ADAPTERS.md §6）
     requires_version = False

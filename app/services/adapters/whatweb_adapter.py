@@ -68,8 +68,11 @@ class WhatwebAdapter(BaseAdapter):
         "install: https://github.com/urbanadventurer/WhatWeb (Ruby) "
         "or `apt install whatweb` / `gem install whatweb`"
     )
-    #: 每目标要发十几个探测请求，给足时间但别无限
-    timeout = 240.0
+    #: 每目标要发十几个探测请求，给足时间但别无限。
+    #: 1.1.8 实测:2 个目标 41 秒(约 20 秒/个)。240 秒的超时配上 50 个目标上限
+    #: 意味着"最坏情况 4 分钟",而它只是个技术指纹补充 —— 所以超时收到 90,
+    #: 目标上限同时收到 12(见 WHATWEB_MAX_TARGETS)。
+    timeout = 90.0
 
     def _build_argv(self, target, options: AdapterOptions, binary: str, workdir: str):
         cap = int(getattr(self._settings, "WHATWEB_MAX_TARGETS", 50) or 50)

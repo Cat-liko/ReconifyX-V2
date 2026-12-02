@@ -43,6 +43,8 @@ class DnsxAdapter(BaseAdapter):
     binary = "dnsx"
     #: 解析层唯一实现，所以优先级就是它自己的
     priority = 90
+    #: 单次调用上限(1.1.8)。实测 0.2 秒;解析慢的机器也够用。
+    timeout = 60.0
     plans = ("basic", "pro", "ultra")
     install_hint = "install: go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
 

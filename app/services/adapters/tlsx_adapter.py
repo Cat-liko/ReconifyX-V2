@@ -51,6 +51,8 @@ class TlsxAdapter(BaseAdapter):
     route = Route.ACTIVE
     binary = "tlsx"
     priority = 80
+    #: 单次调用上限(1.1.8)。每个目标一次 TLS 握手,目标多时慢。
+    timeout = 90.0
     plans = ("pro", "ultra")
     install_hint = "install: go install github.com/projectdiscovery/tlsx/cmd/tlsx@latest"
 

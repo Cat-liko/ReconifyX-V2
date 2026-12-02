@@ -47,8 +47,9 @@ class Wafw00fAdapter(BaseAdapter):
     plans = ("ultra",)
     version_argvs = (("--version",), ("-V",), ("-h",))
     install_hint = "install: python3 -m pip install wafw00f"
-    #: 串行 + 每目标 7s 超时，给足窗口
-    timeout = 300.0
+    #: 串行 + 每目标 7s 超时,给足窗口。1.1.8 从 300 收到 90:实测单目标 1.8 秒,
+    #: 300 秒只会在异常目标上变成"卡住三分钟"。
+    timeout = 90.0
 
     def _build_argv(self, target, options: AdapterOptions, binary: str, workdir: str):
         cap = int(getattr(self._settings, "WAFW00F_MAX_TARGETS", 30) or 30)

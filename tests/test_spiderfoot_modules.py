@@ -39,7 +39,7 @@ class TestCommandLine:
 
         assert "-m" in argv
         modules = argv[argv.index("-m") + 1]
-        assert modules == "sfp_dnsresolve,sfp_certspotter"
+        assert modules == "sfp_dnsresolve,sfp_hackertarget"
 
     def test_the_passive_use_case_flag_is_gone(self):
         """`-u passive` 是那条"172 个模块一起上"的命令 —— 不能再出现。"""
@@ -74,7 +74,7 @@ class TestDefaultModules:
         settings, adapter = _adapter()
 
         assert "sfp_crt" not in adapter._modules
-        assert adapter._modules == ("sfp_dnsresolve", "sfp_certspotter")
+        assert adapter._modules == ("sfp_dnsresolve", "sfp_hackertarget")
 
     def test_every_slow_module_is_documented(self):
         """SLOW_MODULES 的每一条都要有一句解释,否则用户只知道"慢"。"""

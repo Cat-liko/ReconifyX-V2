@@ -43,6 +43,8 @@ class SubjackAdapter(BaseAdapter):
     route = Route.ACTIVE
     binary = "subjack"
     priority = 75
+    #: 单次调用上限(1.1.8)。实测 0.2 秒。
+    timeout = 40.0
     plans = ("ultra",)
     #: subjack 没有任何版本旗标:`-version` 会被 Go 的 flag 包直接拒绝
     #: (`flag provided but not defined: -version`),`-h` 打出来的 usage 里也

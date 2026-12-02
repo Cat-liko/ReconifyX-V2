@@ -42,6 +42,8 @@ class FindomainAdapter(BaseAdapter):
     route = Route.PASSIVE
     binary = "findomain"
     priority = 70
+    #: 单次调用上限(1.1.8)。实测 15 秒(示例域),大域更久;70 秒是上限。
+    timeout = 70.0
     plans = ("basic", "pro", "ultra")
     install_hint = "install: https://github.com/findomain/findomain/releases (Rust prebuilt)"
 

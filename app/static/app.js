@@ -1115,6 +1115,48 @@ function panelEnrichment(enrichment) {
 
   if (enrichment.note) box.append(el('div', 'empty', enrichment.note));
 
+  // 品牌 / 身份面（1.1.8,Sherlock）：线索,不是资产。
+  // 单独一块并明确写"存在 != 冒用",否则这张表会被读成"7 个被冒用的账号"。
+  const identity = enrichment.identity;
+  if (identity && (identity.usernames || []).length) {
+    box.append(el('h2', null, '品牌 / 身份面'));
+    box.append(
+      el(
+        'div',
+        'empty',
+        `检查的用户名：${identity.usernames.join('、')} · 平台 ${
+          identity.sites_checked || '全部'
+        } · 命中 ${fmtInt((identity.accounts || []).length)}`
+      )
+    );
+    const accounts = identity.accounts || [];
+    if (accounts.length) {
+      box.append(
+        searchableTable(
+          ['用户名', '平台', '主页'],
+          accounts.map((row) => [
+            { text: row.username || '-', cls: 'mono' },
+            { text: row.platform || '-', cls: 'nowrap' },
+            row.url
+              ? { text: row.url, cls: 'mono' }
+              : { text: '-', cls: 'mono' },
+          ]),
+          { placeholder: '过滤平台 / 用户名…', empty: '没有命中' }
+        )
+      );
+    }
+    box.append(
+      el(
+        'div',
+        'empty',
+        // 中文界面就写中文。`identity.note` 是给 JSON / 导出报告用的英文原话,
+        // 这里不直接渲染它 —— 一整段英文出现在中文报告里,读者会跳过,
+        // 而这条恰是整份报告里唯一"必须读"的免责说明。
+        '命中只说明这个用户名在该平台存在，不代表被人冒用。Sherlock 有假阳性（个别平台对任意用户名都返回存在），请打开主页确认归属。'
+      )
+    );
+  }
+
   const sources = enrichment.sources || [];
   if (!sources.length) {
     box.append(el('div', 'empty', '本次没有调用任何外部工具（未安装 / 未启用 / 当前计划不使用）。'));
@@ -1130,7 +1172,11 @@ function panelEnrichment(enrichment) {
           ? pill('ok', 'ok')
           : src.skipped
             ? pill('未参与', 'muted')
-            : pill('降级', 'warning');
+            : src.degraded
+              ? pill('降级', 'warning')
+              : // 跑了、退出码正常、这一轮没找到东西。不是失败:染成"降级"会让人
+                // 去重装一套完全正常的工具链。
+                pill('无产出', 'muted');
         return [
           { text: src.name, cls: 'mono' },
           { text: src.capability || '-', cls: 'nowrap' },

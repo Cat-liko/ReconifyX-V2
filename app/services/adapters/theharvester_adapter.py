@@ -48,6 +48,8 @@ class TheHarvesterAdapter(BaseAdapter):
     route = Route.PASSIVE
     binary = "theHarvester"
     priority = 85
+    #: 单次调用上限(1.1.8)。实测 27 秒(5 个源)。
+    timeout = 90.0
     plans = ("pro", "ultra")
     #: 版本探测用 `-h`（它的 argparse 会把版本打进帮助头），失败也不致命
     version_argvs = (("--version",), ("-h",))

@@ -104,6 +104,71 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
+def _cache_key(name: str, binary: str, argvs: Sequence[Sequence[str]], fingerprint: str,
+               requires_version: bool) -> Tuple[str, Tuple[str, ...], str]:
+    """版本探测的内存缓存键。
+
+    与 `resolve()` 里那句 `cache_key = ...` 必须**完全一致** —— 否则 `seed()` 写进去
+    的条目永远不会被读到,而那种 bug 的表现是"缓存写了但没生效",没有任何报错。
+    所以两边共用这一个函数。
+    """
+    if not requires_version:
+        return (binary, (), "nover")
+    return (binary, tuple(tuple(a) for a in argvs), fingerprint)
+
+
+def seed(
+    adapter: Any,
+    *,
+    path: str,
+    version: Optional[str] = None,
+    reason: str = "ok",
+    ttl: Optional[float] = None,
+    settings: Any = None,
+) -> bool:
+    """把一条**已经在别处验证过**的工具身份塞进内存缓存。
+
+    为什么需要它:启动预检把"18 个工具都就绪"写进了 `data/preflight-cache.json`,
+    但那份缓存只有 `preflight.run` 认识。扫描路径走的是 `resolve()`,它只看
+    进程内缓存 —— 于是**每次启动后的第一次扫描**都要把 18 个工具的版本探测
+    重新 exec 一遍(实测约 4~5 秒,其中 SpiderFoot 的 `sf.py -h` 占一半),
+    而这个代价刚刚在启动时付过一次。
+
+    只有"文件还在、大小与 mtime 都没变"的条目才该被塞进来 —— 调用方
+    (preflight)已经校验过这一点,这里再校验一次是廉价的保险。
+    """
+    try:
+        if not path or not _still_there(path):
+            return False
+        binary = getattr(adapter, "binary", None) or adapter.name
+        requires_version = bool(getattr(adapter, "requires_version", True))
+        key = _cache_key(
+            adapter.name,
+            binary,
+            getattr(adapter, "version_argvs", DEFAULT_VERSION_ARGVS),
+            getattr(adapter, "fingerprint", ""),
+            requires_version,
+        )
+        now = time.time()
+        if ttl is None:
+            ttl = 300.0
+            if settings is not None:
+                ttl = float(getattr(settings, "ADAPTER_PROBE_TTL_SECONDS", 300) or 300)
+        info = ToolInfo(
+            name=adapter.name,
+            path=path,
+            version=version,
+            ok=True,
+            reason=reason,
+            checked_at=now,
+            from_cache=True,
+        )
+        _CACHE[key] = (info, now + max(0.0, float(ttl)))
+        return True
+    except Exception:  # noqa: BLE001 - 播种失败只是慢一点,不能影响扫描
+        return False
+
+
 def _binary_override(name: str, settings: Any) -> str:
     """`<TOOL>_BIN` 显式路径覆盖,其次 `ADAPTER_BIN_DIR`。"""
     field = f"{name.upper().replace('-', '_')}_BIN"
@@ -193,7 +258,7 @@ async def resolve(
     """
     binary = binary or name
     argvs = tuple(tuple(a) for a in version_argv) or DEFAULT_VERSION_ARGS_FALLBACK()
-    cache_key = (binary, argvs, fingerprint) if requires_version else (binary, (), "nover")
+    cache_key = _cache_key(name, binary, argvs, fingerprint, requires_version)
     now = time.time()
     ttl = float(getattr(settings, "ADAPTER_PROBE_TTL_SECONDS", 300) or 300)
     probe_timeout = float(timeout) if timeout and timeout > 0 else _PROBE_TIMEOUT_SECONDS

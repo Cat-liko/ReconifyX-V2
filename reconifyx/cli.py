@@ -462,8 +462,14 @@ def _print_enrichment(enrichment: Any, p: _Painter) -> None:
             mark = p("ok  ", "green")
         elif row.get("skipped"):
             mark = p("--  ", "dim")
+        elif row.get("degraded"):
+            mark = p("降级", "red")
         else:
-            mark = p("fail", "red")
+            # 跑了、退出码正常、但这一轮什么都没找到。**这不是失败**:nuclei 在
+            # 一个没有接管问题的域上就是 0 条。把它染成红色 `fail` 会让用户以为
+            # 工具坏了,然后去重装一套其实完全正常的工具链(1.1.8 修)。
+            mark = p("空  ", "dim")
+            reason = reason or "ran fine; nothing found this round"
         print(
             f"  {mark}  {label:<22}"
             f"{_fmt_int(row.get('count', 0)):>7}"
@@ -495,6 +501,46 @@ def _print_enrichment(enrichment: Any, p: _Painter) -> None:
     note = enrichment.get("note") or ""
     if note:
         print("  " + p(note, "dim"))
+
+    _print_identity(enrichment.get("identity"), p)
+
+
+def _print_identity(identity: Any, p: "_Painter") -> None:
+    """品牌 / 身份面(Sherlock,1.1.8)。
+
+    单独一段而不是并进"外部工具"表:那张表的数字是**资产**,这一段的数字是
+    **线索**。混在一起打印,读报告的人会把"7 个账号已存在"当成 7 个资产。
+    """
+    if not identity:
+        return
+    usernames = identity.get("usernames") or []
+    accounts = identity.get("accounts") or []
+    if not usernames:
+        return
+
+    _section("品牌 / 身份面", p)
+    checked = identity.get("sites_checked") or 0
+    print(
+        f"  检查用户名 {p(', '.join(str(name) for name in usernames), 'bold')}"
+        f"  ·  平台 {checked if checked else '全部'}"
+        f"  ·  命中 {_fmt_int(len(accounts))}"
+    )
+    if not accounts:
+        print("  " + p("这些名字在配置的平台上都还没有被占用(或平台都在限流)", "dim"))
+    for row in accounts[:12]:
+        platform = str(row.get("platform") or "?")
+        url = str(row.get("url") or "")
+        print(f"  {p('hit ', 'yellow')}{platform:<20}{p(url, 'dim')}")
+    if len(accounts) > 12:
+        print("  " + p(f"… 另外 {len(accounts) - 12} 条(见导出文件)", "dim"))
+    print(
+        "  "
+        + p(
+            "注意:命中只说明这个用户名在该平台**存在**,不代表被人冒用;"
+            "个别平台对任意用户名都返回存在,请自行打开链接确认归属",
+            "dim",
+        )
+    )
 
 
 # ==================== 子命令 ====================

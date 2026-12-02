@@ -44,6 +44,7 @@ from app.services.adapters import (  # noqa: F401  # noqa: F401  # noqa: F401  #
     pipeline,  # noqa: F401
     registry,
     runner,
+    sherlock_adapter,
     sn1per_adapter,
     spiderfoot_adapter,
     subfinder_adapter,
@@ -91,6 +92,7 @@ __all__ = [
     "naabu_adapter",
     "nmap_adapter",
     "nuclei_adapter",
+    "sherlock_adapter",
     "sn1per_adapter",
     "spiderfoot_adapter",
     "subfinder_adapter",

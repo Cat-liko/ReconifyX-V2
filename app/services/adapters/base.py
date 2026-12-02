@@ -450,6 +450,15 @@ class BaseAdapter:
         """执行前的最后检查。不满足就 `raise AdapterSkip(...)`。"""
         return None
 
+    def _post_check(self, output: str, result: "AdapterResult") -> None:
+        """执行后的收尾体检(**默认什么都不做**)。
+
+        给"参数被工具整体拒收、但退出码是 0、输出里也没有可解析内容"这一类失败
+        一个落脚点:子类可以就地把它标成 degraded,让报告说出真正的原因。
+        只读 `result`,想改就改 —— 返回值被忽略。
+        """
+        return None
+
     # -- 固定流程 ---------------------------------------------------------
 
     async def run(self, target: str, options: AdapterOptions) -> AdapterResult:
@@ -644,7 +653,7 @@ class BaseAdapter:
                 else:
                     notes.append("no records found (normal for small or quiet targets)")
 
-            return AdapterResult(
+            result = AdapterResult(
                 **base_kwargs,
                 ok=bool(observations),
                 skipped=False,
@@ -661,6 +670,16 @@ class BaseAdapter:
                 stderr_truncated=cmd.stderr_truncated,
                 notes=notes,
             )
+            # ---- 8) 收尾体检(可选)----
+            # 有一类失败**带着 0 条产出、退出码 0、stderr 干净**:参数被工具整体拒收
+            # (sherlock 的 "Desired sites not found" 就是这样 —— 一个站名写错就一个站
+            # 都不查)。这不属于"解析失败",也不能让它安静地变成 "ok · 0 条"。
+            # 钩子放在这里而不是塞进每个 _parse:解析器只管"输出里有什么"。
+            try:
+                self._post_check(output, result)
+            except Exception:  # noqa: BLE001 - 体检自身出错不能盖掉真正的结果
+                pass
+            return result
         finally:
             runner.drop_workdir(workdir)
 

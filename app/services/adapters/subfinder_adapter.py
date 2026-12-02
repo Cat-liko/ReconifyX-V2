@@ -45,6 +45,8 @@ class SubfinderAdapter(BaseAdapter):
     binary = "subfinder"
     #: 被动子域名里覆盖最广的一档，所以排在最高优先级
     priority = 90
+    #: 单次调用上限(1.1.8)。实测 53 秒(一个 2.5 万条结果的病态域),正常域名 5~15 秒。
+    timeout = 110.0
     plans = ("basic", "pro", "ultra")
     install_hint = (
         "install: go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest"

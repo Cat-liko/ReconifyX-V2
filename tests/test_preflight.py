@@ -78,10 +78,13 @@ def _isolate_home(monkeypatch, tmp_path):
 
 
 class TestExpectedList:
-    def test_default_configuration_expects_seventeen(self):
-        """17 不是硬编码的数字:注册表有 19 个,减去两个默认不跑的。"""
+    def test_default_configuration_expects_eighteen(self):
+        """18 不是硬编码的数字:注册表有 20 个,减去两个默认不跑的。
+
+        1.1.8 起是 18:新增了 sherlock(用户名 → 社交平台账号)。
+        """
         names = {adapter.name for adapter in preflight.expected_adapters(make_settings())}
-        assert len(names) == 17
+        assert len(names) == 18
 
     def test_gowitness_and_sn1per_are_not_expected(self):
         """把永远装不上的两个留在清单里,这张表很快就会被无视。"""
@@ -106,9 +109,9 @@ class TestRun:
 
         report = asyncio.run(preflight.run(settings, force=True, depth=False))
 
-        assert report.total == 17
+        assert report.total == 18
         assert report.ready == 3
-        assert len(report.missing) == 14
+        assert len(report.missing) == 15
         assert report.all_ready is False
         assert report.error == ""
         assert {row.name for row in report.rows} >= {"subfinder", "httpx", "nuclei"}
@@ -119,7 +122,7 @@ class TestRun:
 
         report = asyncio.run(preflight.run(settings, force=True, depth=False))
 
-        assert report.ready == report.total == 17
+        assert report.ready == report.total == 18
         assert report.all_ready is True
 
     def test_missing_tools_keep_the_actionable_reason(self, monkeypatch):
@@ -156,7 +159,7 @@ class TestRun:
         assert "已关闭" in preflight.summary_line(report)
 
     def test_probe_exception_is_reported_as_error_not_as_empty_list(self, monkeypatch):
-        """一个探测异常被读成"17 个工具全没了",是这一层最容易犯的错。"""
+        """一个探测异常被读成"18 个工具全没了",是这一层最容易犯的错。"""
 
         async def boom(*args, **kwargs):
             raise RuntimeError("probe exploded")

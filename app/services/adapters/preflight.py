@@ -447,6 +447,27 @@ def _save_cache(settings: Any, rows: List[PreflightRow]) -> None:
         return
 
 
+def _seed_locate(adapter: Any, entry: Dict[str, Any], settings: Any) -> None:
+    """把一条命中的磁盘缓存同步进 `locate` 的进程内缓存。**永不抛异常**。
+
+    为什么值得多写这一段:预检与扫描用的是两套缓存(磁盘 / 进程内)。只写磁盘的
+    后果是"启动刚验完 18 个工具,第一次扫描又全部重验一遍" —— 用户点下"开始扫描"
+    之后先白等 4~5 秒,而且没有任何地方会告诉他这 5 秒花在什么上。
+    """
+    try:
+        from app.services.adapters import locate
+
+        locate.seed(
+            adapter,
+            path=str(entry.get("path") or ""),
+            version=entry.get("version"),
+            reason=str(entry.get("reason") or "ok"),
+            settings=settings,
+        )
+    except Exception:  # noqa: BLE001
+        return
+
+
 async def run(
     settings: Any, *, force: bool = False, depth: bool = True
 ) -> PreflightReport:
@@ -538,6 +559,10 @@ async def run(
         entry = usable.get(adapter.name)
         if entry is None:
             continue
+        # 顺手播种:把"这份磁盘缓存已经验证过的工具身份"塞进 locate 的进程内缓存。
+        # 不这么做的话,启动刚证明"18 个工具都能跑",第一次扫描还要再 exec 一遍
+        # 版本探测(实测 4~5 秒),而那正是用户点"开始扫描"之后等的第一段时间。
+        _seed_locate(adapter, entry, settings)
         rows.append(
             PreflightRow(
                 name=adapter.name,

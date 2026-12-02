@@ -58,6 +58,8 @@ class AmassAdapter(BaseAdapter):
     route = Route.PASSIVE
     binary = "amass"
     priority = 85
+    #: 单次调用上限(1.1.8)。实测:能出结果时 11 秒结束,出不来时一直挂到超时。45 秒是给它一次机会的上限 —— 以前用全局 120 秒,等于每次 Basic 扫描都可能白等两分钟。
+    timeout = 45.0
     plans = ("basic", "pro", "ultra")
     install_hint = (
         "install: go install -v github.com/owasp-amass/amass/v4/...@master  (v4) "
@@ -85,7 +87,11 @@ class AmassAdapter(BaseAdapter):
                 "enum",
                 "-d",
                 target,
-                "-silent",       # v5 有 -silent(输出只剩最终 scope dump)
+                # **不要加 `-silent`**(1.1.8 实测)。v5 的 `-silent` 会把唯一的产出
+                # ——结尾那段 `Session Scope / FQDN:` 清单—— 也一起吞掉,于是工具
+                # 退出码 0、耗时 10 秒、stdout 为空。适配器把它读成"跑了但 0 条",
+                # 表现就是"amass 明明就绪却从来不给东西"。不加 `-silent` 时它打
+                # 进度条(一行,不含 FQDN,解析器会忽略),最后给出真正的清单。
                 "-dir",
                 workdir,         # 图数据库隔离:不让上次结果污染本次
                 "-timeout",

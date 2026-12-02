@@ -53,7 +53,9 @@ class GowitnessAdapter(BaseAdapter):
     priority = 80
     plans = ("ultra",)
     install_hint = "install: go install github.com/sensepost/gowitness@latest"
-    timeout = 300.0
+    #: 截图要等浏览器渲染,给得松一点;但 300 秒够把整次 Ultra 拖成"没反应",
+    #: 1.1.8 收到 150。
+    timeout = 150.0
 
     def is_available(self, options=None) -> bool:
         # 第二道闸：下载浏览器必须是用户明确同意的

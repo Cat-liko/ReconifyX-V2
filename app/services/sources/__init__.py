@@ -31,6 +31,7 @@ from app.services.sources import (  # noqa: F401  (import 是为了触发 @sourc
     securitytrails,
     shodan,
     state,  # noqa: F401
+    subdomaincenter,
     threatminer,
     urlscan,
     virustotal,
@@ -62,6 +63,7 @@ __all__ = [
     "rapiddns",
     "securitytrails",
     "shodan",
+    "subdomaincenter",
     "threatminer",
     "urlscan",
     "virustotal",

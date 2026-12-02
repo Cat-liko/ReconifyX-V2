@@ -76,16 +76,16 @@ and liveness probing was a deliberately lightweight home-grown implementation.
 one adapter file per tool, each exposing only `run(target, options) -> AdapterResult`.
 Scoring logic and pipeline orchestration are untouched.
 
-**19 adapters** over mature open-source ASM tools, in three routes:
+**20 adapters** over mature open-source ASM tools, in three routes:
 
 | Route | Meaning | Tools |
 |---|---|---|
-| `passive` | Not a single packet to the target; third-party data only | subfinder, amass, assetfinder, findomain, gau, theHarvester, SpiderFoot |
-| `dns` | DNS only (queries the target's authoritative NS) | dnsx, tlsx (certificate SAN expansion) |
-| `active` | Direct TCP/UDP to target hosts | httpx, naabu, nmap, whatweb, wafw00f, katana, nuclei (takeover templates only), subjack, gowitness, Sn1per |
+| `passive` | Not a single packet to the target; third-party data only | subfinder, amass, assetfinder, findomain, gau, theHarvester, SpiderFoot, Sherlock (1.1.8) |
+| `dns` | DNS only (queries the target's authoritative NS) | dnsx |
+| `active` | Direct TCP/UDP to target hosts | httpx, naabu, nmap, whatweb, wafw00f, katana, tlsx (443 TCP+TLS handshake for certificate SAN), nuclei (takeover templates only), subjack, gowitness, Sn1per |
 
 ```bash
-reconifyx preflight                        # startup check: which of the 17 tools actually run (also runs at every boot)
+reconifyx preflight                        # startup check: which of the 18 tools actually run (also runs at every boot)
 reconifyx tools                            # what is ready, what is missing, how to install
 reconifyx scan example.com                 # default: passive route, zero exposure
 reconifyx scan example.com --active        # add active scanning
@@ -98,7 +98,7 @@ are *silent*: they only ever show up as "this scan found nothing". So every star
 first and prints the verdict above the banner:
 
 ```
-  -- startup check - external tools 17/17 ready
+  -- startup check - external tools 18/18 ready
   tool dir  D:\Rx\tools\bin
   state  tool          capability  version   time    notes
   ready  subfinder     subdomain   2.17.0    128ms
@@ -141,9 +141,44 @@ Design highlights (see `docs/ADAPTERS.md`):
   upstream outage is never misread as "900 assets disappeared";
 - **a testable invariant** - with `ADAPTERS_ENABLED=false` the output is byte-identical to 1.0.
 
+## 1.1.8: brand-side clues, and a faster active stage
+
+### Brand surface: which platforms already own your name
+
+The 18th adapter is **Sherlock** (`pip install sherlock-project`): give it a username and it asks 16
+social / code-hosting platforms whether the name is taken. The username is derived from the domain by
+default (`www.example.co.uk` → `example`, via the public-suffix table - not `split(".")[0]`, which
+would yield `www`, and every platform has a `www`); override it with `SHERLOCK_USERNAMES=acme,acmehq`
+(`{domain}` is supported).
+
+Results land in `enrichment.identity`: `{usernames, accounts, sites_checked, note}`.
+
+**"The handle exists on this platform" is not "it is impersonation".** Sherlock only reports that a
+name is taken, never who owns it - measured: it reports `NoSuchUserXyz123` as existing on Reddit
+(Reddit answers 200 for any username). Treat the list as leads, not conclusions; more hits do not
+mean more risk. `SHERLOCK_SITES` must use the exact site names from Sherlock's `data.json`: one wrong
+name makes it refuse to check anything (`Desired sites not found`, still exit code 0), and the
+adapter turns that silent empty result into a degraded explanation. Its route is `passive` - no
+packet reaches the target - but those 16 platforms do see the question, so use
+`ADAPTER_DISABLED_TOOLS=sherlock` if that is not acceptable.
+
+### Faster active stage: resolve first, probe second
+
+HTTP-class tools are now fed only hosts that are known to resolve (taken from `AssetRecord.hostnames`,
+i.e. names the passive stage already resolved to an IP). Measured reason: httpx spent 79.8 s on 2000
+non-resolving names for 0 results - about 60% of a whole Pro scan. When no resolving host is known the
+full list is used, because "cannot resolve" and "dnsx never ran" look identical in the data; the
+report then says `HTTP probes limited to N resolving host(s) out of M`.
+
+Every adapter also declares its own per-call timeout now instead of sharing the global 120 s (amass 45,
+gau 45, subfinder 110, nuclei 150, sherlock 90 ...), and the target caps came down with them:
+`NMAP_MAX_TARGETS` 25→10, `WHATWEB_MAX_TARGETS` 50→12, `WAFW00F_MAX_TARGETS` 30→15. A tool that ran
+fine and found nothing no longer shows as a red `fail` but as "empty / no output". Details in
+`docs/ADAPTERS.md` §24.
+
 ## Change monitoring that survives source flapping (1.1.2)
 
-More sources fix false negatives and create false positives: with 15 sources some are
+More sources fix false negatives and create false positives: with 16 sources some are
 intermittently flaky, and under a plain set diff "missing last time, present now" reads as a
 new asset. The same host then appears, disappears and reappears - three alerts, zero change.
 
@@ -339,6 +374,7 @@ The common ones:
 | `HISTORY_ENABLED` / `HISTORY_DB_PATH` | `true` / `data/reconifyx.db` | Scan history (SQLite), used for diffs |
 | `RESULT_DIR` | `res` | Directory for result JSON files |
 | `ADAPTER_ACTIVE_SCOPE` | `consent` | Active-scan authorisation: `consent` (decided per scan, no list checked) / `allowlist` (static `ADAPTER_ACTIVE_ALLOWLIST`, used for authorisation by that tier only) / `off` (no HTTP/TCP to the target) / `any` (nothing checked, unattended jobs only) |
+| `SHERLOCK_USERNAMES` / `SHERLOCK_SITES` | empty / 16 platforms | Brand-side leads. Empty usernames = derive from the domain (`{domain}` supported); site names must match Sherlock's `data.json` exactly |
 
 The full list is in [`app/core/config.py`](app/core/config.py) — every entry carries a
 comment explaining why it exists (in Chinese).

@@ -45,6 +45,8 @@ class KatanaAdapter(BaseAdapter):
     route = Route.ACTIVE
     binary = "katana"
     priority = 70
+    #: 单次调用上限(1.1.8)。实测 11 秒。
+    timeout = 60.0
     plans = ("ultra",)
     install_hint = "install: go install github.com/projectdiscovery/katana/cmd/katana@latest"
 

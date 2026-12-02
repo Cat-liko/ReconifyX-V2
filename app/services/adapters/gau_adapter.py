@@ -45,6 +45,8 @@ class GauAdapter(BaseAdapter):
     route = Route.PASSIVE
     binary = "gau"
     priority = 85
+    #: 单次调用上限(1.1.8)。实测 60 秒都没跑完(它要从 wayback / commoncrawl 拉整份索引)。收窄到 45 秒,让慢有一个明确的边界,而不是把整次扫描拖成没反应。
+    timeout = 45.0
     plans = ("pro", "ultra")
     install_hint = "install: go install github.com/lc/gau/v2/cmd/gau@latest"
 

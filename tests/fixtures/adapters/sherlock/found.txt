@@ -1,0 +1,20 @@
+[*] Checking username example on:
+
+
+[+] GitHub: https://www.github.com/example
+[+] Reddit: https://www.reddit.com/user/example
+[+] YouTube: https://www.youtube.com/@example
+[+] Pinterest: https://www.pinterest.com/example/
+[+] Medium: https://medium.com/@example
+[+] BitBucket: https://bitbucket.org/example/
+[+] About.me: https://about.me/example
+
+[*] Checking username examplehq on:
+
+
+[+] GitHub: https://www.github.com/examplehq
+
+[*] Search completed with 8 results
+
+Go deeper than a username. Explore public profiles and export your findings.
+Try OSINTSearch: https://osintsearch.org

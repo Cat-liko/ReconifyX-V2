@@ -285,7 +285,7 @@ class TestSpiderfoot:
 
         assert "-u" not in argv
         assert "-m" in argv
-        assert argv[argv.index("-m") + 1] == "sfp_dnsresolve,sfp_certspotter"
+        assert argv[argv.index("-m") + 1] == "sfp_dnsresolve,sfp_hackertarget"
         # 日志不能再压掉:失败原因只出现在 stderr
         assert "-q" not in argv
 

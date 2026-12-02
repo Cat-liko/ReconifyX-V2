@@ -47,6 +47,8 @@ class NaabuAdapter(BaseAdapter):
     route = Route.ACTIVE
     binary = "naabu"
     priority = 90
+    #: 单次调用上限(1.1.8)。端口扫描,目标多时慢。
+    timeout = 120.0
     plans = ("pro", "ultra")
     install_hint = (
         "install: go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest "

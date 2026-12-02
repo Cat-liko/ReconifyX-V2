@@ -1,7 +1,7 @@
 # 外部工具适配层（Adapter Layer）设计
 
 > 状态：**阶段 1 已交付，阶段 2/3 已实现**
-> 版本：ReconifyX 1.1.1（适配层自 1.1.0 引入；§18 / §19 为 1.1.1 新增）
+> 版本：ReconifyX 1.1.8（适配层自 1.1.0 引入；§18 / §19 为 1.1.1 新增，§24 为 1.1.8 新增）
 > 读者：维护者、二次开发者、把 ReconifyX 接进自家 CI 的安全团队
 
 这份文档解释"为什么适配层长成这样"。接口细节在 `app/services/adapters/base.py`，
@@ -70,6 +70,7 @@ app/services/adapters/
 ├── findomain_adapter.py     │ route=passive
 ├── gau_adapter.py           │
 ├── theharvester_adapter.py  │
+├── sherlock_adapter.py      │
 ├── spiderfoot_adapter.py    ┘
 ├── dnsx_adapter.py          ┐ 解析路线
 ├── tlsx_adapter.py          ┘ route=dns
@@ -99,7 +100,7 @@ app/services/adapters/
 ```python
 class AdapterObservation(BaseModel):
     host: str                     # FQDN 或裸 IP（已小写、去尾点、剥通配符）
-    kind: str = "subdomain"       # subdomain | ip | endpoint | url | email
+    kind: str = "subdomain"       # subdomain | ip | endpoint | url | email | account
     ip: Optional[str] = None
     ports: List[int] = []
     products: List[str] = []      # 技术/产品指纹（httpx tech、whatweb、FOFA 同义）
@@ -207,7 +208,39 @@ class BaseAdapter:
 
 ### 5.1 超时
 
-- 默认 `ADAPTER_TIMEOUT_SECONDS=120`，单适配器可用 `timeout` 类属性覆盖。
+**每个适配器自己声明单次超时（1.1.8）。** 它写在类属性 `timeout` 上，只有写 `0` 时才回落到
+全局 `ADAPTER_TIMEOUT_SECONDS=120`。以前所有适配器共用一个 120 秒：一个常态 11 秒结束的
+工具（amass）多等的那 109 秒没有任何收益，而一个永远跑不完的工具能把整次扫描拖成"没反应"。
+取值如下（逐条在 `app/services/adapters/*_adapter.py` 的类属性上可查，括号里是实测依据）：
+
+| 适配器 | 超时 | 依据 |
+|---|---|---|
+| amass | 45s | 能出结果时 11 秒结束，出不来就一直挂到超时 |
+| assetfinder | 40s | 实测 5 秒 |
+| dnsx | 60s | 实测 0.2 秒（慢机器也够） |
+| findomain | 70s | 实测 15 秒（示例域），大域更久 |
+| gau | 45s | 实测 60 秒都没跑完（要拉整份 wayback / commoncrawl 索引） |
+| gowitness | 150s | 等浏览器渲染；300 秒能把整次 Ultra 拖成"没反应" |
+| httpx | 120s | 批量探活，单目标 0.5 秒起 |
+| katana | 60s | 实测 11 秒 |
+| naabu | 120s | 端口扫描，目标多时慢 |
+| nmap | 120s | 墙钟 ≈ `--host-timeout` × 目标数；150 秒仍未结束时继续等只是把"慢"变成"卡住" |
+| nuclei | 150s | 模板多、目标多，比其它工具宽 |
+| sherlock | 90s | 16 站 × 2 用户 = 10 秒；90 秒够跑 3 个用户名 |
+| sn1per | 1800s | 它会串行调几十个工具，是最慢的一个 |
+| spiderfoot | 60s | 默认模块集 16 秒；以前给 180 秒只是把"失败"推迟三分钟 |
+| subfinder | 110s | 实测 53 秒（一个 2.5 万条结果的病态域），正常域名 5~15 秒 |
+| subjack | 40s | 实测 0.2 秒 |
+| theHarvester | 90s | 实测 27 秒（5 个源） |
+| tlsx | 90s | 每目标一次 TLS 握手，目标多时慢 |
+| wafw00f | 90s | 单目标 1.8 秒；串行 + 每目标 7s 超时 |
+| whatweb | 90s | 每目标十几次探测；目标上限同时收到 12（见 §24.3） |
+
+两个刻意的取舍写在 §24.3：**不要拿全局值去救单个工具**（放松的会是另外十九个），
+**超时和目标上限必须一起收**（只收超时，结果是每天都有几个目标被砍在半路）。
+
+其余三条硬规则没有变：
+
 - `asyncio.wait_for` 包住整个读取过程，**不是**只包 `proc.wait()`——只包 wait 的话，
   一个持续输出的进程能靠 pipe 反压把读取协程永久挂住。
 - 超时后 kill 进程**树**：POSIX 用 `start_new_session=True` + `os.killpg`；
@@ -298,7 +331,7 @@ class BaseAdapter:
 
 | Route | 打不打目标 | 谁看得见我们 | 工具 |
 |---|---|---|---|
-| `passive` | **一个包都不打**。只查第三方数据库/证书日志/搜索引擎 | 只有第三方 API 运营方 | subfinder, amass(-passive), assetfinder, findomain, gau, theHarvester, SpiderFoot |
+| `passive` | **一个包都不打**。只查第三方数据库/证书日志/搜索引擎 | 只有第三方 API 运营方 | subfinder, amass(-passive), assetfinder, findomain, gau, theHarvester, SpiderFoot, Sherlock |
 | `dns` | 只打 DNS：查询目标**权威 NS** | 目标域的 DNS 运营方能看到我们的递归解析器出口 IP | dnsx |
 | `active` | TCP/UDP 直连目标主机 | 目标的 WAF / IDS / 运维看得一清二楚 | httpx, naabu, nmap, whatweb, wafw00f, katana, gowitness, nuclei, subjack, sn1per, **tlsx** |
 
@@ -386,12 +419,13 @@ docstring 记录了该工具的全部坑（那些坑比这张表长得多，也�
 | 工具 | 能力 | Route | 优先级 | 实际命令行要点 | 结果读取 | Key |
 |---|---|---|---|---|---|---|
 | subfinder | subdomain | passive | 90 | `-d -silent -nc -json -duc -rl`（**没有 `-j`**） | stdout JSONL | 可选 |
-| amass | subdomain | passive | 85 | v5: `enum -d -silent -dir`；v4: 加 `-passive -nocolor`；**v5 没有 `-json`** | stdout 的 `FQDN:` 段 + workdir 文件 | 可选 |
+| amass | subdomain | passive | 85 | v5: `enum -d -dir -timeout`（**不加 `-silent`**，它会把唯一的 `FQDN:` 清单一起吞掉）；v4: 再加 `-passive -nocolor`；**v5 没有 `-json`** | stdout 的 `FQDN:` 段 + workdir 文件 | 可选 |
 | findomain | subdomain | passive | 70 | `-t -q --sqlite <workdir>/f.db`（`-v` 是 verbose，版本是 `-V`） | stdout 纯文本 | 可选 |
 | assetfinder | subdomain | passive | 60 | `--subs-only <domain>`；**没有 `-version`**（`requires_version=False`） | stdout 纯文本 | 可选 |
 | gau | url | passive | 85 | `--subs --threads --timeout <domain>`；**不用 `-o`**（那是 O_APPEND） | stdout 纯文本 URL | 可选 |
 | theHarvester | osint | passive | 85 | `-d -b crtsh,certspotter,otx,urlscan,hackertarget -f <workdir>/harvest -l -q` | `<prefix>.json` 文件 | 可选 |
 | spiderfoot | osint | passive | 50 | `[python] sf.py -s -t DOMAIN_NAME -m <模块清单> -o json`；**不用 `-u passive`**（会跑 172 个模块，含爬站/端口扫描），**不传 `-q`**（会连错误一起藏掉） | stdout（逗号单独成行的数组） | 可选 |
+| sherlock | osint | passive | 40 | `<用户名…> --no-color --print-found --timeout 8 --folderoutput <workdir> --site <站名>`（`--site` 可重复，站名拼错则整体拒绝执行） | stdout 的 `[+] 站名: url` 行 | 不 |
 | dnsx | dns | dns | 90 | `-l -json -or -a -aaaa -cname -resp -silent`（**`-or` 必须**） | stdout JSONL | 不 |
 | tlsx | tls | active | 80 | `-l -json -san -cn -c -timeout`（**不加 `-cert`**） | stdout JSONL（`port` 是字符串） | 不 |
 | httpx | http | active | 90 | `-l -json -td -title -status-code -web-server -cdn -rl`（**不开 `-tls-grab`/`-ss`**） | stdout JSONL | 不 |
@@ -549,7 +583,7 @@ ADAPTER_ACTIVE_ALLOWLIST=scanme.nmap.org,scanme.sh,example.com,example.net,examp
 ADAPTER_ACTIVE_TOOLS=auto
 
 # 成本与安全
-ADAPTER_TIMEOUT_SECONDS=120
+ADAPTER_TIMEOUT_SECONDS=120           # 只是兜底：1.1.8 起每个适配器自带 timeout（见 §5.1）
 ADAPTER_MAX_OUTPUT_BYTES=33554432
 ADAPTER_MAX_CONCURRENCY=4
 ADAPTER_MAX_TARGETS=2000
@@ -560,6 +594,12 @@ ADAPTER_SAFE_MODE=true
 ADAPTER_ALLOW_ROOT_ACTIVE=false
 ADAPTER_BIN_DIR=                     # 额外工具目录（前置到 PATH）
 ADAPTER_REPLACE_BUILTIN_SUBDOMAINS=false   # 1.1.1 的决定：不替换，内置三源保留
+
+# Sherlock（1.1.8，用户名 → 社交 / 代码平台账号，见 §24.1）
+SHERLOCK_USERNAMES=                  # 留空 = 从域名推导品牌名；支持 {domain}
+SHERLOCK_SITES=GitHub,Twitter,...    # 必须与 data.json 的站名完全一致；留空 = 全量 480 站
+SHERLOCK_SITE_TIMEOUT=8              # 每站单次请求超时
+SHERLOCK_MAX_USERNAMES=3             # 用户名是串行的，每多一个墙钟大致翻一倍
 
 # 被动冗余源（1.1.1）
 PASSIVE_EXTRA_SOURCES=auto           # auto | none | 逗号清单
@@ -617,7 +657,7 @@ SUBFINDER_BIN=  AMASS_BIN=  HTTPX_BIN=  NUCLEI_BIN=  ...
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 1 | 契约 + runner + locate + registry 骨架 + 本文档 | ✅ 已交付 |
-| 2 | subfinder / dnsx / httpx 三个最高优先适配器接 Basic | ✅ 已交付（实际接了 19 个） |
+| 2 | subfinder / dnsx / httpx 三个最高优先适配器接 Basic | ✅ 已交付（实际接了 20 个） |
 | 3 | 其余适配器接 Pro / Ultra；`.env.example` / DESIGN.md / README / CHANGELOG 更新 | ✅ 已交付 |
 
 **回归不变量**（每次提交都要满足）：把 `ADAPTERS_ENABLED` 设为 `false` 时，所有扫描输出与
@@ -941,7 +981,7 @@ API key 闸（闸门顺序见 18.7）。
 两个值各自管什么：
 
 - **被动（passive）** = 只向第三方数据源与 DNS 要数据：crt.sh / CertSpotter / FOFA、
-  12 个被动冗余源、A/AAAA/NS/MX/TXT/CAA/SOA、邮件审计（DNS TXT）、CNAME 扇出（DNS）。
+  13 个被动冗余源、A/AAAA/NS/MX/TXT/CAA/SOA、邮件审计（DNS TXT）、CNAME 扇出（DNS）。
   **不向目标主机发 HTTP/TCP**。
 - **主动（active）** = 直接向目标主机发 HTTP/TCP：自研探活（HTTP）、TLS 握手、接管正文
   抓取、主动档外部工具（httpx / naabu / nuclei / tlsx / whatweb / katana / gau …）。
@@ -995,7 +1035,7 @@ WebUI 里点"开始扫描"会先弹「选择探测方式」（两个勾选框）
 这点是刻意的：老客户端与 `reconifyx scan x` 的默认出网行为，不该因为一次升级而改变。
 
 **什么时候该只被动。** 不是为了省时间。被动阶段要把域名送进十几个第三方 API
-（crt.sh / CertSpotter / FOFA 与 12 个冗余源）—— "我不想让任何第三方知道我在查这个
+（crt.sh / CertSpotter / FOFA 与 13 个冗余源）—— "我不想让任何第三方知道我在查这个
 域名"是一个完全合理的诉求；只被动跑一轮，拿到的是 CT 与情报库能看到的那部分，代价是
 漏掉没进过任何数据库的主机。只主动则相反：第三方源一个都不问（`passive-discovery` 那条
 `skipped` 就是证据），目标清单退化成你输入的那一个域名 —— 代价是没有旁路来的子域清单，
@@ -1006,12 +1046,13 @@ WebUI 里点"开始扫描"会先弹「选择探测方式」（两个勾选框）
 
 ## 19. 被动数据源冗余（1.1.1）
 
-被动源从 3 个扩到 15 个：保留 1.0 的 crt.sh / CertSpotter / FOFA，新增 12 个冗余源。
+被动源从 3 个扩到 16 个：保留 1.0 的 crt.sh / CertSpotter / FOFA，新增 13 个冗余源
+（1.1.1 的 12 个 + 1.1.8 的 `subdomaincenter`）。
 代码在 `app/services/sources/`，一个源一个文件，`base.py` 定义 `PassiveSource` 契约。
 
 **为什么是显式 import，而不是 pkgutil 自动扫目录**：自动发现（加一个文件就生效）写得
 很诱人，但它有一个只在打包之后才暴露的坑 —— PyInstaller 把模块放进 PYZ 归档，
-`pkgutil.iter_modules` 在冻结的包里扫不到那些名字，于是**源码运行时 12 个源都在，
+`pkgutil.iter_modules` 在冻结的包里扫不到那些名字，于是**源码运行时 13 个源都在，
 打出来的 exe 里一个源都没有**。这个坑是打包后跑 `reconifyx tools` 才发现的（它诚实地
 显示"被动冗余源 0/0 在用"），不是写代码时能看出来的。现在改成显式 import，并用一条
 测试守住"目录里有 `foo.py` 就必须被 import"，所以它不会退化成"某个源永远不跑"那种
@@ -1038,25 +1079,27 @@ WebUI 里点"开始扫描"会先弹「选择探测方式」（两个勾选框）
 这些例子的共同点：**它们不是解析 bug，是数据源覆盖面的差异。** 任何单源策略都一定漏，
 所以并集不是"多买一份保险"，而是唯一可靠的策略。冗余本身就是功能。
 
-### 19.2 12 个源各自覆盖什么
+### 19.2 13 个源各自覆盖什么
 
 | 源 | key | 出厂 | 它看得见什么别人看不见的 | 主要配置 |
 |---|---|---|---|---|
 | hackertarget | 免 | **跑** | 同时给 host + ip，额度小（约 50 次/天）但便宜 | `HACKERTARGET_URL` |
-| urlscan | 免（可选 key 提额） | **跑** | 别人扫过的页面 → 域名 + IP；查询必须写 `page.domain:` | `URLSCAN_SEARCH_URL` / `URLSCAN_MAX_RESULTS=1000` |
-| wayback | 免 | **跑** | 归档 URL 反推主机名，是 CT 之外最独立的旁路证据；单次 8–13s | `WAYBACK_CDX_URL` / `WAYBACK_MAX_RESULTS=2000` |
+| urlscan | 免（可选 key 提额） | **跑** | 别人扫过的页面 → 域名 + IP；查询必须写 `page.domain:` | `URLSCAN_SEARCH_URL` / `URLSCAN_MAX_RESULTS=100` |
+| wayback | 免 | **跑** | 归档 URL 反推主机名，是 CT 之外最独立的旁路证据；单次 8–13s | `WAYBACK_CDX_URL` / `WAYBACK_MAX_RESULTS=2000` / `WAYBACK_TIMEOUT_SECONDS=8` |
 | rapiddns | 免 | **跑** | 对国内域名覆盖尤其好；没有 API，走 HTML 表格解析（最脆的一个） | `RAPIDDNS_URL` |
+| subdomaincenter | 免 | **跑** | 1.1.8 新增。单次就给 500 条（实测比其余免 key 源之和还多）；**500 是上游硬截断** | `SUBDOMAIN_CENTER_URL` / `SUBDOMAIN_CENTER_CAP=500` |
 | otx | **要** `OTX_API_KEY` | 有 key 才跑 | AlienVault 被动 DNS 库，分页 500 条/页 | `OTX_URL` / `OTX_MAX_PAGES=2` |
 | anubis | 免 | 默认关 | 老牌免费源，但实测 403 Cloudflare 拦截 | `ANUBIS_URL` |
-| threatminer | 免 | 默认关 | 免费被动 DNS，但实测 522 / ReadTimeout | `THREATMINER_URL` |
+| threatminer | 免 | 默认关 | 免费被动 DNS，但实测 522 / ReadTimeout | `THREATMINER_URL` / `THREATMINER_TIMEOUT_SECONDS=6` |
 | shodan | `SHODAN_API_KEY` | 有 key 才跑 | 被它扫到过的 IP → 反查域名 | `SHODAN_DNS_URL` / `SHODAN_MAX_PAGES=2` |
 | securitytrails | `SECURITYTRAILS_API_KEY` | 有 key 才跑 | 商业被动 DNS，历史解析记录（现需付费 plan） | `SECURITYTRAILS_URL` / `..._MAX_PAGES=2` |
 | virustotal | `VIRUSTOTAL_API_KEY` | 有 key 才跑 | 子域分页 | `VIRUSTOTAL_SUBDOMAINS_URL` / `..._MAX_PAGES=2` |
 | chaos | `CHAOS_KEY`（免费） | 有 key 才跑 | ProjectDiscovery 的公开 bug bounty 资产库 | `CHAOS_DNS_URL` |
 | binaryedge | `BINARYEDGE_API_KEY` | 有 key 才跑 | 商业扫描数据 | `BINARYEDGE_URL` |
 
-合计 3 + 12 = 15。**出厂实际在跑的是 4 个**（hackertarget / urlscan / wayback / rapiddns）；
-5 个需要 key（没配就静默跳过 —— `auto` 模式下"没配就别跑"不是错误）；另外 3 个**默认关**。
+合计 3 + 13 = 16。**出厂实际在跑的是 5 个**（hackertarget / urlscan / wayback / rapiddns /
+subdomaincenter）；5 个需要 key（没配就静默跳过 —— `auto` 模式下"没配就别跑"不是错误）；
+另外 3 个**默认关**。
 
 默认关掉的那 3 个不是"能力差"，而是**确定性不可用或不可能匿名可用**，理由各不同：
 
@@ -1080,8 +1123,8 @@ WebUI 里点"开始扫描"会先弹「选择探测方式」（两个勾选框）
 ### 19.3 为什么它们一个都不算骨干
 
 `degraded` 在本项目里只有一个含义：**证书透明度骨干源（crt.sh + CertSpotter）全挂，
-子域清单可能严重缺失**（`basic._BACKBONE_SOURCES`）。新加的 12 个源覆盖都偏窄，把任何
-一个算进骨干判定都有两个后果：
+子域清单可能严重缺失**（`basic._BACKBONE_SOURCES`）。新加的 13 个源要么覆盖偏窄、要么
+（就 `subdomaincenter` 一个）够宽但被上游硬截断，把任何一个算进骨干判定都有两个后果：
 
 - 向上：`degraded` 会退化成"总有几源是好的"，于是几乎永远是 false —— 真正"清单可能
   缺一半"的那一次，没人再注意。
@@ -1089,6 +1132,11 @@ WebUI 里点"开始扫描"会先弹「选择探测方式」（两个勾选框）
   存在的故障。
 
 宁可让它稀少而可信。**信号稀释不是理论问题**：一个总在报警的字段，等于没有这个字段。
+
+**`subdomaincenter` 最容易让人以为该算骨干（1.1.8）**：它一条就能给 500 条，比其余几个
+免 key 源加起来还多。但那个 500 是服务端的**硬截断值**（`limit` / `page` / `offset` 全都
+无效，换什么域名都回同一批 500 条）—— 一个被截断的清单不能用来判断"清单是否完整"，
+否则 `degraded=false` 会变成"上游还在回我东西"的同义词。骨干仍然只认证书透明度。
 
 代价要如实付：骨干挂了而冗余源还在出货时，清单不是空的，于是"空清单"这个最直观的
 提示消失了。所以 `pipeline.augment_passive` 会额外补一句 note：
@@ -1101,9 +1149,9 @@ certificate-transparency sources failed, but N secondary source(s) still reporte
 又解释不了清单为什么不是空的。
 
 还有一个必须知道的交互：`ADAPTER_REPLACE_BUILTIN_SUBDOMAINS=true` 且某个被动子域名
-适配器确认就绪时，内置三源整层跳过，**12 个冗余源也一起跳过**（`basic.discover` 里的
+适配器确认就绪时，内置三源整层跳过，**13 个冗余源也一起跳过**（`basic.discover` 里的
 `if not skip_backbone_sources`）。因为那种配置的诉求是"少发请求、少暴露"，不该再补
-12 个第三方。
+13 个第三方。
 
 ### 19.4 "N host(s) no other source had" 怎么用
 
@@ -1146,20 +1194,20 @@ certificate-transparency sources failed, but N secondary source(s) still reporte
 
 | 机制 | 默认 | 说明 |
 |---|---|---|
-| 单源超时 | `SOURCE_TIMEOUT_SECONDS=12` | 慢源用 `timeout_mult` 放宽（wayback 1.5，其余 1.0）。**必须小于整组预算**，否则单独那一路永远先被预算切断，倍数成了摆设 |
-| 整组预算 | `PASSIVE_EXTRA_BUDGET_SECONDS=20` | 选中的冗余源共享的墙钟上限（auto 下最多 12 个）。超预算的按超时记账并取消（`timed out after 20s (shared budget for N sources)`），已经回来的照常合并 |
+| 单源超时 | `SOURCE_TIMEOUT_SECONDS=12` | 慢源用 `timeout_mult` 放宽（subdomaincenter 1.5，其余 1.0）；`<名字>_TIMEOUT_SECONDS` 的**绝对秒数**覆盖优先于它（wayback 8、threatminer 6 —— wayback 名义上的 1.5 因此不生效，见 §24.6）。**必须小于整组预算**，否则单独那一路永远先被预算切断，倍数成了摆设 |
+| 整组预算 | `PASSIVE_EXTRA_BUDGET_SECONDS=20` | 选中的冗余源共享的墙钟上限（auto 下最多 13 个）。超预算的按超时记账并取消（`timed out after 20s (shared budget for N sources)`），已经回来的照常合并 |
 | 单源上限 | `PASSIVE_MAX_RESULTS_PER_SOURCE=3000` | 边解析边判，不是先收完再截；泛解析域名能把一次扫描撑成 MB 级 JSON |
 | 缺 key | — | `auto` 下静默跳过；点名了才报 `skipped: requires …` |
 | 401 / 429 / 5xx | — | 只影响该源自己，不会让 Basic 扫描 500 |
 | key 泄露 | — | `detail` 里绝不写 URL / query / API key（httpx 的异常信息常带完整 URL） |
 
-并行度：12 个冗余源与骨干源同时开跑（`create_task` 立即调度），所以墙钟不是 12 次
+并行度：13 个冗余源与骨干源同时开跑（`create_task` 立即调度），所以墙钟不是 13 次
 超时相加。但"同时跑"仍有一个隐性代价：只要有**一个**源在滴数据，整次 Basic 就会被它拖住。
 所以冗余源另有一道整组共享预算（`PASSIVE_EXTRA_BUDGET_SECONDS`，默认 20 秒）——
 到点没回来的按超时记账并取消，已经回来的照常合并。这是"多几个源"与"别让扫描慢一个
 数量级"之间的显式取舍，不是靠运气。
 
-真实的代价在出站请求数：一次 Basic 扫描的最大外联从 3 个第三方变成 15 个。这是这一版
+真实的代价在出站请求数：一次 Basic 扫描的最大外联从 3 个第三方变成 16 个。这是这一版
 明确接受的成本；不接受就用 `--no-sources` 或 `PASSIVE_EXTRA_SOURCES=none` 退回 1.0 的
 行为 —— 有退路，才敢默认打开。
 
@@ -1167,13 +1215,13 @@ certificate-transparency sources failed, but N secondary source(s) still reporte
 
 ## 20. 证据强度：冗余源带来的新噪声（1.1.2）
 
-§19 把被动源从 3 个扩到 15 个。那一节解决的是"漏报"，这一节解决它自己引入的**新问题**：
+§19 把被动源从 3 个扩到 16 个。那一节解决的是"漏报"，这一节解决它自己引入的**新问题**：
 **误报**。
 
 ### 20.1 问题：集合差会把"源抖了"当成"资产变了"
 
 变化监控（`app/services/diff_service.py`）原本是纯集合运算：这次有、上次没有 = 新增。
-源只有 3 个时这没问题 —— 三个源都很稳。但 15 个源里必然有几个是"时好时坏"的
+源只有 3 个时这没问题 —— 三个源都很稳。但 16 个源里必然有几个是"时好时坏"的
 （Wayback 偶尔超时、RapidDNS 会挡爬虫、urlscan 的索引有延迟）。于是：
 
     第 1 天 flaky.example.com 出现（只有 RapidDNS 看到）→ "新增子域"
@@ -1262,7 +1310,7 @@ certspotter 一家给出。
 
 ### 21.2 做法
 
-1. **读 `Retry-After`**：`base.rate_limited()` 收口了全部 12 个源的 429 分支，
+1. **读 `Retry-After`**：`base.rate_limited()` 收口了全部 13 个源的 429 分支，
    `parse_retry_after()` 同时支持秒数与 HTTP 日期两种格式（只认秒数的话，用日期格式的
    服务等于没读到）。所有源的 429 现在都走这一个函数，不再各写各的。
 1.5 **限额不总走 429**：hackertarget 额度用完时回的是 **200 + 一行自然语言**
@@ -1391,9 +1439,9 @@ CLI 没有 job。于是 `reconifyx scan` **不写历史快照** —— 跑一百
 
 ### 23.1 为什么"装好了"必须被说出来
 
-1.1.0 起这一层就写着 19 个适配器。但交付机上 `reconifyx tools` 一直是
-**"共 19 个适配器，本次配置启用 17 个，其中 0 个就绪"** —— 从来没人装过它们，
-而这件事在界面上没有任何提示。
+1.1.0 起这一层就写着 20 个适配器（1.1.8 加 Sherlock 之前是 19 个）。但交付机上
+`reconifyx tools` 一直是**"共 19 个适配器，本次配置启用 17 个，其中 0 个就绪"** ——
+从来没人装过它们，而这件事在界面上没有任何提示。
 
 这正是本项目反复出现的那类失败：**工具没装，报告里只是"这类工具没有产出"**，
 和目标本身就没有这些资产长得一模一样。`locate.py` 早就能回答"PATH 上有没有、
@@ -1406,7 +1454,7 @@ notes 里。对一个"装好就没人再管"的东西，这等于永远发现不
 
 做三件事：
 
-1. **探测**：17 个工具并发跑一次版本探测（就是 `locate.resolve`，判据与扫描时
+1. **探测**：18 个工具并发跑一次版本探测（就是 `locate.resolve`，判据与扫描时
    完全一致 —— 这里说就绪，扫描时就不会突然找不到工具）。
 2. **深度检查**：能执行 ≠ 能干活。见 23.4。
 3. **打印**：一行摘要 + 一张表 + 缺的那些该怎么装。
@@ -1418,9 +1466,9 @@ notes 里。对一个"装好就没人再管"的东西，这等于永远发现不
   `reconifyx preflight --strict`（缺一个 → 退出码 1）。
 - **不改配置**。工具路径靠目录约定自动发现，不往 `.env` 里写绝对路径。
 
-### 23.3 17 这个数字是怎么来的
+### 23.3 18 这个数字是怎么来的
 
-注册表里有 19 个，默认配置下**只会用到 17 个**：
+注册表里有 20 个，默认配置下**只会用到 18 个**：
 
 | 排除 | 原因 |
 |---|---|
@@ -1431,7 +1479,8 @@ notes 里。对一个"装好就没人再管"的东西，这等于永远发现不
 一张每隔一次就要解释一遍的表，很快就会被无视 —— 那比没有这张表更糟。
 
 清单从 `registry.all_adapters()` 推导（减去 `SKIPPED_BY_DEFAULT`），所以以后新增
-适配器会自动进入清单，不需要记得回来改一个数字。`17` 是结果，不是常量。
+适配器会自动进入清单，不需要记得回来改一个数字。`18` 是结果，不是常量 —— 1.1.8 加
+Sherlock 时没有改任何一处计数代码，它自己就进了清单（`20 - 2 = 18`）。
 
 ### 23.4 能执行 ≠ 能干活
 
@@ -1448,14 +1497,14 @@ notes 里。对一个"装好就没人再管"的东西，这等于永远发现不
 
 ### 23.5 "预热"是真的预热
 
-这 17 个都是一次性命令行工具：给目标、跑完、退出。它们没有常驻进程，所以
+这 18 个都是一次性命令行工具：给目标、跑完、退出。它们没有常驻进程，所以
 "先把它们启动起来"只能是"先把它们各跑一次"。这一次跑不白跑：
 
 - Go/Rust 工具的进程启动 + 版本打印是真实的冷启动成本；
 - Python 入口（SpiderFoot / theHarvester / wafw00f）第一次运行要编译 `.pyc`；
 - 版本探测**同时**完成了身份校验 —— 这正是要证明的东西。
 
-实测（本机，17 个并发）：`spiderfoot` 首次 2.7s，其余多在 100~500ms；
+实测（本机，当时的 17 个并发）：`spiderfoot` 首次 2.7s，其余多在 100~500ms；
 整段预检约 3 秒。报告里逐行给出耗时，把"第一次扫描为什么慢"提前变成可见的事实。
 
 ### 23.6 零配置：约定优于配置
@@ -1522,13 +1571,13 @@ reconifyx preflight --cached        # 复用 5 分钟内的探测结果
 ```
 
 服务起来之后同一份结论在 `GET /api/preflight`。`reconifyx tools` 仍然是完整能力
-矩阵（19 个 + 被动源 + 主动授权范围），两个命令的分工是"每天开机看一眼"与
+矩阵（20 个 + 被动源 + 主动授权范围），两个命令的分工是"每天开机看一眼"与
 "坐下来逐项排查"。
 
 ### 23.10 探一次就够：磁盘缓存（1.1.6）
 
-1.1.5 的启动预检每次都要真的执行 17 个工具，其中 `spiderfoot` 光 `import` 就要
-2.7 秒 —— 整段预检约 3 秒，**每次双击都付这个钱**。1.1.6 加了一层磁盘缓存
+1.1.5 的启动预检每次都要真的执行 17 个工具（1.1.8 起是 18 个），其中 `spiderfoot`
+光 `import` 就要 2.7 秒 —— 整段预检约 3 秒，**每次双击都付这个钱**。1.1.6 加了一层磁盘缓存
 （`data/preflight-cache.json`，`PREFLIGHT_CACHE_TTL_SECONDS` 默认 6 小时）：
 
 | | 1.1.5 | 1.1.6（命中缓存） |
@@ -1559,9 +1608,11 @@ reconifyx preflight --cached        # 复用 5 分钟内的探测结果
    现在改成显式 `-m` 模块清单（`SPIDERFOOT_MODULES`）。
 2. **`sfp_crt` 慢到毁掉整次调用。** 它是免费模块里唯一真能出子域的，但会给 crt.sh
    上**每一张证书**单独抓详情（`/…?d=<id>`），实测单张 15 秒。证书多一点的域名
-   就是几分钟，最后超时、零产出。所以它**不在默认集里**：默认只有
-   `sfp_dnsresolve` + `sfp_certspotter`（实测 16 秒）。要 crt.sh 请显式加上，
-   预检会提醒"会慢，同时调大 `ADAPTER_TIMEOUT_SECONDS`"。
+   就是几分钟，最后超时、零产出。所以它**不在默认集里**。默认集 1.1.8 起是
+   `sfp_dnsresolve` + `sfp_hackertarget`（都免 key，实测 16 秒）；1.1.6 那对
+   `sfp_dnsresolve` + `sfp_certspotter` 里的后者没配 key 时什么都不做，等于只做了
+   DNS 解析 —— 见 §24.8。要 crt.sh 请显式加上，预检会提醒"会慢，同时调大
+   `ADAPTER_TIMEOUT_SECONDS`"。
 3. **`-q` 会把错误也一起藏掉。** 官方说明是 `Disable logging. This will also hide
    errors!` —— 偏偏这个工具最容易静默失败。实测日志走 **stderr**、JSON 走
    **stdout**，所以现在不传 `-q`：解析不受影响，"为什么一个事件都没有"留在
@@ -1578,3 +1629,213 @@ reconifyx preflight --cached        # 复用 5 分钟内的探测结果
 > 默认两个模块换来的是"16 秒、不挂、不越权"，而不是"大量新增资产"。它的价值
 > 主要出现在配了 key 之后（`sfp_certspotter` / `sfp_virustotal` / `sfp_shodan` …），
 > 那时把模块加进 `SPIDERFOOT_MODULES` 即可。
+
+---
+
+## 24. 1.1.8：18 个工具、13 个源，以及"跑得完"
+
+1.1.7 及之前这一层的问题是"装了没有"；1.1.8 的问题是"**装了、显示就绪、但从来不给东西**"。
+这一版逐项实测了 20 个适配器（默认跑 18 个）与 13 个被动源，然后把能修的修掉、
+修不掉的说清楚。两个数字的来历：
+
+| | 1.1.7 | 1.1.8 |
+|---|---|---|
+| 注册的适配器 | 19 | 20（+ sherlock） |
+| 默认配置下会跑（启动预检清单） | 17 | 18 |
+| 注册的被动冗余源 | 12 | 13（+ subdomaincenter） |
+
+排除项没变：`gowitness` 要额外下几百 MB 的 Chrome，`sn1per` 只有 Linux 版且要 root
+（§23.3）。被动源总数因此是 3 + 13 = 16，骨干仍然只认 crt.sh / CertSpotter。
+
+### 24.1 Sherlock：用户名 → 社交 / 代码平台账号（第 18 个适配器）
+
+它和别的适配器不是一个物种：其它工具回答"这台机器在哪"，Sherlock 回答"这个**名字**
+在哪些平台已经被人占了"。一次 ASM 评估里两者的价值不同但同样真实 —— 服务器上的一个
+8080 端口要打进去才知道有没有用，而一个已经被别人注册的 `@你的品牌` 账号、一个冒名的
+GitHub 组织，今天就能用来做假客服、钓鱼仓库和假下载站；**这些东西不挂在任何一台服务器上**。
+
+| 项 | 值 |
+|---|---|
+| 能力 / 路线 | `osint` / `passive`（一个包都不打目标） |
+| 计划 | Pro / Ultra（不在 Basic 的清单里） |
+| 优先级 | 40（低于 theHarvester 85、spiderfoot 50：它不产子域或 IP） |
+| 二进制 / 版本旗标 | `sherlock` / `--version`（`Sherlock v0.16.x`） |
+| 安装 | `pip install sherlock-project`（入口是 `sherlock`，要一个 Python 解释器） |
+| 单次超时 | 90 秒（§5.1） |
+| 默认站点 | 16 个（`SHERLOCK_SITES`） |
+
+**输入从哪来（这是它唯一需要人做决定的地方）。** Sherlock 要的是用户名，不是域名。
+默认取注册域的第一个标签：`example.com` → `example`，`www.example.co.uk` → `example`。
+这一步用公共后缀表（`publicsuffix.embedded_registrable_domain`），**不是**
+`split(".")[0]` —— 后者在 `www.` / `mail.` 前缀上会推出 `www` / `mail`，而每个平台
+都有人叫 `www`，那是天生的假阳性制造机。要写死就：
+
+```bash
+SHERLOCK_USERNAMES=example,examplehq     # 逗号分隔
+SHERLOCK_USERNAMES={domain}              # 占位符会替换成目标域名
+```
+
+留空 = 自动推导。`SHERLOCK_MAX_USERNAMES`（默认 3）封顶：站点是并发的，用户名是串行的，
+每多一个墙钟大致翻一倍。既然默认值是**推导**出来的，报告就必须列出"到底查了哪几个名字"
+（`identity.usernames`）—— 用户输入的域名未必等于公司的品牌名，不写清楚，读报告的人会
+把这份清单当成权威结论。
+
+**站名必须与 `data.json` 完全一致。** `--site` 可重复，但写错任何一个，Sherlock 会打一行
+`Error: Desired sites not found` 然后**一个站都不查**，退出码仍然是 0。报告里看起来就是
+"ok · 0 条"，而读者会得出"品牌名没被占"。默认那 16 个（GitHub / Twitter / Instagram /
+Reddit / YouTube / TikTok / Telegram / Pinterest / Medium / Twitch / Keybase / GitLab /
+BitBucket / Bluesky / VK / About.me）是逐条核对过的；写错时适配器的 `_post_check` 钩子把
+这种"安静的空"改成一条可执行的 degraded 说明，而不是静默的 0。
+
+两个命令行细节也是实测踩出来的：`--print-found`（不带它，480 行 "Not Found" 会盖住那几行
+命中）；`--folderoutput <workdir>`（不带它，`<username>.txt` 会写进**当前目录**，
+而这个程序的当前目录可能是用户的桌面）。
+
+**输出。** `enrichment.identity`：
+
+```python
+{
+  "usernames": ["example", "examplehq"],          # 本次实际查了哪几个名字
+  "accounts": [                                   # 每个命中一条
+      {"platform": "GitHub", "username": "example",
+       "url": "https://www.github.com/example"},
+  ],
+  "sites_checked": 16,                            # 0 = 全量模式（SHERLOCK_SITES 留空）
+  "note": "exists on this platform != impersonation: sherlock only reports that the "
+          "handle is taken, not who owns it (it also has false positives)",
+}
+```
+
+**三条必须写下来的边界**：
+
+1. **"这个用户名在该平台存在" ≠ "被冒用"。** Sherlock 只能回答存在，不能回答归谁所有。
+   措辞是"已存在"，不是"发现冒用账号"。把它渲染成后者，是本层最容易撒的谎。
+2. **它会误报。** 实测 `NoSuchUserXyz123` 在 Reddit 上被判为存在（Reddit 对任意用户名
+   都回 200）。所以这是**线索**，不是结论；条数多不代表问题大，条数少也不代表干净。
+3. **"被动"在这里的含义是"不打目标"，不是"零暴露"。** 它一个包都不发给目标，但会去问
+   那 16 个第三方平台"这个用户名在你这儿存在吗" —— 曝光面与 crt.sh / urlscan 同一类，
+   所以不需要主动扫描授权，**也不会被 `--mode passive` 拦下**。如果你连第三方都不想
+   惊动，用 `ADAPTER_DISABLED_TOOLS=sherlock`。
+
+**`identity: null` 现在还不等于"没查"。** 设计的语义是：`null` = 这一轮没查（没装、
+被跳过、计划是 Basic），而**不是**"查了，这些名字都没被占"；`accounts: []` 才是"查了、
+一个都没命中"。这也是它必须和"没装 Sherlock"分开的理由 —— 把后者说成"品牌名很干净"，
+是本层最容易撒的另一个谎。
+
+但 1.1.8 的代码没有做到这一点：`usernames` 只从**命中**里收集
+（`merge.EnrichmentAccumulator._feed_one`，`kind == "account"` 分支），于是一个"查过、
+16 个平台全是空的"域名同样得到 `identity: null`，两种情况的报告长得一模一样
+（`CHANGELOG.md` 与 `IdentityReport` 的字段说明写的都是前一种含义）。这是已知差异，
+文档不按未实现的行为写。
+
+### 24.2 subdomaincenter：第 13 个被动源
+
+`GET https://api.subdomain.center/?domain=<域>`：免 key，一个扁平 JSON 字符串数组
+（`["a.example.com", ...]`），实测 1~13 秒（GitHub 那次 8.1 秒），所以 `timeout_mult=1.5`。
+
+**为什么在"12 个源已经够多"之后还加它。** 1.1.8 对现有 6 个免 key 源做过一次实测，
+只有 2 个真能返回主机名（rapiddns / urlscan），其余 4 个：anubis 被 Cloudflare 403、
+threatminer 连续读超时、wayback 撞上 IA 维护（503）、hackertarget 是本机出口 IP 当日
+额度耗尽。而 `api.subdomain.center` 单次就给出 500 条（cloudflare.com / github.com 都是
+500），比那 6 个源加起来还多。
+
+**但它不能当完整性判据。** 500 是服务端的**硬截断值**：`limit` / `page` / `offset` 全
+无效，换什么域名都回同一批 500 条。所以它不进 `_BACKBONE_SOURCES`（骨干只认证书透明度，
+§19.3），并且拿到 500 条时在 detail 里写明 `capped at 500 (upstream hard limit)` ——
+少这一句，报告里 500 这个数字会被读成"这个域就 500 个子域"，而真实清单可能长得多。
+
+### 24.3 每个适配器自己的单次超时（目标上限一起收）
+
+以前所有适配器共用 `ADAPTER_TIMEOUT_SECONDS=120`。这一版的判断是：**一个跑不完的工具
+不该拖住整次扫描**，而且它并不会因为多等 90 秒就交出结果。取值表在 §5.1，这里只讲两个
+刻意的取舍：
+
+- **不拿全局值去救单个工具。** 只调 `ADAPTER_TIMEOUT_SECONDS` 会把另外 19 个一起放松；
+  反过来，一个常态 11 秒结束的工具（amass）拿到 120 秒，白等的那 109 秒没有任何收益。
+  `timeout` 是类属性，改一个工具不影响别人。
+- **超时和目标上限必须一起看。** nmap 的墙钟 ≈ `--host-timeout` × 目标数；whatweb 每目标
+  十几次探测且串行。所以同时把 `NMAP_MAX_TARGETS` 25→10、`WHATWEB_MAX_TARGETS` 50→12、
+  `WAFW00F_MAX_TARGETS` 30→15。只收超时不收目标数，结果是"每天都有几个目标被砍在半路"，
+  而那比慢更糟 —— 它看起来像"这个目标没有端口"。
+
+顺便说清一件事：**全局 `ADAPTER_TIMEOUT_SECONDS` 现在对任何适配器都不生效**（20 个都
+声明了自己的 `timeout`）。它留着只是因为基类的回落分支还在，改它不会让哪个工具多等或早停
+—— 要调某个工具，改那个工具类属性上的数字，评审时也看得见。
+
+### 24.4 主动阶段只喂"能解析"的名字
+
+这是 1.1.8 最大的一笔提速，理由是一个很具体的数字：**httpx 拿着 2000 个根本不解析的名字
+跑了 79.8 秒、0 条结果**，占整次 Pro 扫描的六成。纯等待，零信息 —— 证书日志里
+`alexpigs774.example.com` 这种名字要多少有多少。
+
+做法：`pipeline._resolved_hosts(assets, subdomains)` 从 `AssetRecord.hostnames` 里取出
+"已经拿到过解析结果"的主机名。这是**唯一一处**"主机名 ↔ IP"的既成事实 —— 只有真解析出
+地址的观测才会落成一条资产，所以不需要为了这件事再跑一次 DNS。另外两道边界：
+
+- **只认清单里的名字**：资产表里可能有第三方反查带进来的域外主机名，给它们发 HTTP 等于
+  顺手把探测打到别人家的服务器上。
+- **一个都没有时退回全量清单**：没装 dnsx、或这个域真的一个都没解析出来。
+  "解析不出来"和"DNS 那一步没跑"在数据上长得一样，不能拿它当理由把目标砍到 0 个，
+  更不能顺手把"探不到"说成"没有存活资产"。
+
+只在真的截短了才写报告 note（`HTTP probes limited to N resolving host(s) out of M`）：
+否则"存活资产 0"会被读成"这个域没有活的东西"，而真相是"4800 个名字里只有 2 个能解析，
+我们只探了那 2 个"。
+
+**一个必须说清的实现细节。** 代码换掉的是这一阶段的 `options.targets`，所以拿到它的是
+**整个主动档**（httpx / katana / tlsx / whatweb / nmap / naabu / nuclei …），不只是 HTTP
+档：一个不解析的名字对 nmap 的一次 `-sV` 同样只是等一个超时。`CHANGELOG.md` 1.1.8 把这条
+写成"HTTP 档工具"，比代码的实际范围窄。
+
+为什么不是别的做法：给 httpx 加 `-timeout 1` 或降 `-rl` 只是把 79.8 秒压缩成"快一点的
+0 条"，无效连接一个没少；先额外跑一遍 DNS 解析则是在被动阶段已经付过的钱上再付一次。
+
+### 24.5 启动预检的缓存现在流进扫描路径（`locate.seed()`）
+
+预检与扫描用的是两套缓存（磁盘 / 进程内），而只有预检认识那份磁盘缓存。后果是
+**"启动刚验完 18 个工具，第一次扫描又全部重验一遍"** —— 白等 4~5 秒，其中 SpiderFoot
+的 `sf.py -h` 占一半，而且没有任何地方会告诉用户这 5 秒花在什么上。
+
+`locate.seed()` 把预检已校验过的条目塞进进程内缓存：只有"文件还在、大小与 mtime 都没变"
+的条目才塞（调用方校验过一次，这里再校验一次是廉价的保险）。缓存里出现一个已经换过版本的
+路径，下一轮会把版本号显示错，而版本号恰恰是最容易被信以为真的字段（同一条理由见
+§23.10 的三条规则）。
+
+### 24.6 更短的超时、更多的重试、更小的上限（被动源侧）
+
+| 项 | 1.1.7 | 1.1.8 | 为什么 |
+|---|---|---|---|
+| `CRTSH_RETRIES` | 1 | 2 | 实测连发 20 次、**13 次失败**（502 / 404 / 读超时交替）。骨干源失败率 2/3，只重试一次整体成功率约 89% |
+| `URLSCAN_MAX_RESULTS` | 1000 | 100 | 匿名检索的 size 被服务端**硬截断到 100**（传 1000 也只回 100 条，`has_more=false`，且只覆盖最近 30 天）。写 1000 只是白拉流量 |
+| `WAYBACK_TIMEOUT_SECONDS` | —（无此项） | 8 | IA 侧维护期，连 `limit=20` 的最小请求也 503；`timeout_mult=1.5` 反而把它放宽到 18 秒 |
+| `THREATMINER_TIMEOUT_SECONDS` | —（无此项） | 6 | 连续两次 15 秒读超时，零产出；它本来就是 `default_enabled=False` |
+
+两个 `*_TIMEOUT_SECONDS` 是新加的一类参数：**绝对秒数**覆盖，优先级高于 `timeout_mult`
+与全局 `SOURCE_TIMEOUT_SECONDS`（`base.PassiveSource.timeout()`）。为什么必须新增一类：
+`timeout_mult` 的下限是 1.0，它只能表达"放宽"，表达不了"比全局更短"。而这两个源需要的
+恰恰是更短的窗口 —— 它们当前都在上游故障期，每次扫描只贡献一条超时红色 health，
+而一条永远红的 health 的长期效果是训练用户忽略整个健康列表（§19.2 同一条判断）。
+
+### 24.7 "跑了但 0 条"不再是红色 `fail`
+
+nuclei 在一个没有接管问题的域上就是 0 条，那是正常结果，不是故障。CLI 现在打 `空`
+（dim），WebUI 打 `无产出`（muted），与"降级（工具自己出错）"分开。
+
+以前的代价是具体的：把正常结果染成红 `fail`，用户会去重装一套完全正常的工具链，
+而装上之后它仍然 0 条。三态的边界没有变（§4.3）：`skipped` 是没跑，`degraded` 是跑了但
+结果不可信，`空` 是跑了、退出码正常、这一轮没东西。第三种以前落在"既不是 ok、也不是
+skipped、也不是 degraded"的暗角里，现在有了名字。
+
+### 24.8 两个"静默失效"的工具：amass 的 `-silent` 与 SpiderFoot 的默认模块集
+
+**amass v5 的 `-silent` 会吞掉唯一产出。** 实测：退出码 0、耗时 10 秒、stdout 为空 ——
+因为它连结尾那段 `Session Scope / FQDN:` 清单一起吞了。适配器把它读成"跑了但 0 条"，
+用户看到的是"amass 明明就绪却从来不给东西"。现在 v5 不再传 `-silent`：多出来的是进度条
+一行（不含 FQDN，解析器会忽略），换来的是真正的名单。
+
+**SpiderFoot 的默认模块集里有一个要 key 的。** `sfp_certspotter` 在没配 key 时只打一行
+`You enabled sfp_certspotter but did not set an API key!` 然后什么都不做 —— 它和
+`sfp_dnsresolve` 组成的"默认集"因此等于只做了 DNS 解析，而 DNS 解析 pipeline 自己就做了。
+默认集改成 `sfp_dnsresolve,sfp_hackertarget`（都免 key）。其它候选也被实测否掉：
+`sfp_threatminer` 读超时、`sfp_whois` 一直被上游限流、`sfp_robtex` 把整次调用推到 154 秒。
+§23.11 里"默认两个模块换 16 秒"的结论没变，变的是那两个模块的名字。

@@ -385,6 +385,39 @@ def render_markdown(payload: Dict[str, Any]) -> str:
                 )
             lines.append("")
 
+    # ---- 品牌 / 身份面(Sherlock,1.1.8)----
+    #
+    # 放在"数据源健康"之前、"邮件伪造风险"之后:它和邮件审计同属"社会面",
+    # 又不属于任何一类资产表。标题刻意写"线索"而不是"发现" —— 报告里唯一
+    # 没被证实的东西必须一眼看得出来。
+    identity = enrichment.get("identity") if isinstance(enrichment, dict) else None
+    if identity and (identity.get("usernames") or []):
+        lines.append("## 品牌 / 身份面(线索)")
+        lines.append("")
+        checked = identity.get("sites_checked") or 0
+        lines.append(
+            "- **检查的用户名**: "
+            + ", ".join(f"`{_md_cell(name)}`" for name in identity["usernames"])
+        )
+        lines.append(f"- **平台数**: {checked if checked else '全部(未限制)'}")
+        accounts = identity.get("accounts") or []
+        lines.append(f"- **命中**: {len(accounts)} 个已存在的账号")
+        lines.append("")
+        if identity.get("note"):
+            lines.append(f"> {_md_cell(identity['note'])}")
+            lines.append("")
+        if accounts:
+            lines.append("| 用户名 | 平台 | 主页 |")
+            lines.append("|---|---|---|")
+            for account in _limit(accounts, 60):
+                url = account.get("url") or ""
+                cell = f"[{_md_cell(url)}]({url})" if url else "-"
+                lines.append(
+                    f"| `{_md_cell(account.get('username'))}` "
+                    f"| {_md_cell(account.get('platform'))} | {cell} |"
+                )
+            lines.append("")
+
     # ---- 数据源 ----
     sources = payload.get("sources") or []
     if sources:

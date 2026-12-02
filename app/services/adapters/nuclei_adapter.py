@@ -63,6 +63,8 @@ class NucleiAdapter(BaseAdapter):
     route = Route.ACTIVE
     binary = "nuclei"
     priority = 85
+    #: 单次调用上限(1.1.8)。模板多、目标多,给得比其它工具宽。
+    timeout = 150.0
     plans = ("ultra",)
     install_hint = (
         "install: go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest "

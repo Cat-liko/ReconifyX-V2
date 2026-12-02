@@ -315,6 +315,35 @@ class EnrichmentSource(BaseModel):
     notes: List[str] = Field(default_factory=list, description="人读补充说明")
 
 
+class SocialAccount(BaseModel):
+    """一个"用户名在某平台已存在"的线索。
+
+    措辞是刻意的:`exists` 只能说明这个用户名在该站**有主页**,不能说明归谁所有。
+    Sherlock 实测对 `NoSuchUserXyz123` 也在 Reddit 上给出命中,所以这里出现一条
+    记录不代表"有人在冒用你的品牌",只代表"这个名字有人在用,值得看一眼"。
+    """
+
+    platform: str = Field(..., description="平台名(与 Sherlock data.json 一致,如 GitHub)")
+    username: str = Field(..., description="被检查的用户名")
+    url: str = Field("", description="该用户名在该平台的公开主页 URL")
+
+
+class IdentityReport(BaseModel):
+    """品牌 / 身份面(Sherlock,1.1.8)。
+
+    为什么不是"风险"而是"线索":整份报告里唯一没被证实的章节就是它。所以它有自己的
+    说明字段 `note`,并且 `usernames` 必须列出"到底查了哪几个名字" —— 用户输入的
+    域名未必等于公司品牌名,不写清楚的话,读报告的人会把这份清单当成权威结论。
+    """
+
+    usernames: List[str] = Field(default_factory=list, description="本次实际检查的用户名")
+    accounts: List[SocialAccount] = Field(
+        default_factory=list, description="命中的平台账号(按用户名、平台排序)"
+    )
+    sites_checked: int = Field(0, description="本次配置下要查的平台数")
+    note: str = Field("", description="人读说明(英文):输入从哪来、为什么会误报")
+
+
 class DnsMemorySummary(BaseModel):
     """被动 DNS 记忆库的本轮增量。
 
@@ -399,6 +428,13 @@ class EnrichmentReport(BaseModel):
     truncated: bool = Field(False, description="是否因上限截断了新增项")
     degraded: bool = Field(False, description="是否有工具跑了但结果不可信")
     note: str = Field("", description="覆盖度 / 截断的人读说明(英文)")
+    identity: Optional[IdentityReport] = Field(
+        None,
+        description=(
+            "品牌 / 身份面线索(Sherlock,1.1.8)。None = 本次没查(没有该工具、"
+            "只在 Ultra/Pro、或工具被跳过),**不是**“查了没有问题”。"
+        ),
+    )
     dns_memory: Optional[DnsMemorySummary] = Field(
         None, description="被动 DNS 记忆库增量(关闭时为 None)"
     )

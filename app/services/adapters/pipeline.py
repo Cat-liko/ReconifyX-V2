@@ -35,6 +35,7 @@ from app.schemas.scan import (
     AssetRecord,
     DnsMemorySummary,
     EnrichmentReport,
+    IdentityReport,
 )
 from app.services.adapters import dns_memory, merge, registry, scope
 from app.services.adapters.base import (
@@ -84,6 +85,7 @@ class _Phase:
     tech_hosts: int = 0
     truncated: bool = False
     memory: Optional[DnsMemorySummary] = None
+    identity: Optional[IdentityReport] = None
 
 
 def _route_mode(settings: Any) -> str:
@@ -134,6 +136,10 @@ def _extend(report: EnrichmentReport, phase: _Phase) -> None:
     report.emails_found += phase.emails_found
     report.tech_hosts += phase.tech_hosts
     report.truncated = report.truncated or phase.truncated
+    if phase.identity is not None:
+        # 只有真的查过(或真的给出了账号)的 phase 才会带 identity;`None` 表示
+        # 这一阶段没有这个工具参与 —— 不能把它覆盖成"查了,0 条"。
+        report.identity = phase.identity
     if phase.memory is not None:
         previous = report.dns_memory or DnsMemorySummary()
         report.dns_memory = DnsMemorySummary(
@@ -432,6 +438,41 @@ async def augment_passive(
 # ---------------------------------------------------------------------------
 
 
+def _resolved_hosts(assets: Sequence[Any], subdomains: Sequence[str]) -> List[str]:
+    """从 IP 资产里取出"确实解析到了地址"的主机名(升序、限本域清单内)。
+
+    `AssetRecord.hostnames` 是唯一一处"主机名 ↔ IP"的既成事实:只有真的拿到过
+    解析结果的观测才会落成一条资产。所以它是"这些名字值得发 HTTP"的证据来源,
+    不需要为了这件事再跑一次 DNS。
+
+    返回空列表表示没有证据,调用方必须退回全量清单。
+    """
+    known = {str(item).strip().lower() for item in (subdomains or ()) if str(item).strip()}
+    hosts: Set[str] = set()
+    for asset in assets or ():
+        for host in getattr(asset, "hostnames", ()) or ():
+            text = str(host).strip().lower()
+            if not text:
+                continue
+            # 只认清单里的名字:资产表里可能有来自第三方(如反查)的域外主机名,
+            # 给它们发 HTTP 等于顺手把探测打到别人家的服务器上。
+            if text in known:
+                hosts.add(text)
+    return sorted(hosts)
+
+
+def _sherlock_site_count(settings: Any, results: Sequence[Any]) -> int:
+    """Sherlock 本次到底查了几个平台(0 = 全量模式,由工具自己决定)。
+
+    这个数只有在 Sherlock 真的跑过时才有意义。放在这里而不是让适配器把"我配了 16 个
+    站"塞进每一条观测的 detail:那是把一次调用级的元数据复制 N 份,而报告只需要一份。
+    """
+    if not any(getattr(r, "source_name", "") == "sherlock" for r in results or ()):
+        return 0
+    raw = str(getattr(settings, "SHERLOCK_SITES", "") or "")
+    return len([item for item in raw.replace(";", ",").split(",") if item.strip()])
+
+
 async def augment_active(
     domain: str,
     subdomains: List[str],
@@ -477,7 +518,23 @@ async def augment_active(
         if not adapters:
             return report, subdomains, assets, live_assets, sources, degraded
 
-        options = _options(domain, settings, band=band, targets=subdomains or [domain])
+        # ---- HTTP 档只探"已经解析出 IP"的名字(1.1.8)----
+        #
+        # 为什么值得改:HTTP 档的适配器(httpx / katana / tlsx / whatweb)对**每一个**
+        # 名字都要发一次连接,而证书日志里大量的名字根本不解析
+        # (`alexpigs774.example.com` 这种)。实测一次 Pro 扫描:httpx 拿到 2000 个
+        # 名字、跑 79.8 秒、**0 条结果**,占整次扫描的六成 —— 纯等待,零信息。
+        #
+        # "能解析"这件事在被动阶段已经有答案了:所有带 `ip` 的观测都会落成
+        # `AssetRecord.hostnames`,也就是 `assets` 里那些主机名。这里直接用它们。
+        #
+        # 保守条件:一个都没有(没装 dnsx / 资产为空)时照旧用全量清单 ——
+        # "解析不出来"和"DNS 那一步没跑"在数据上长得一样,不能拿它当理由把目标
+        # 砍到 0 个,更不能顺手把"探不到"说成"没有存活资产"。
+        probe_targets = _resolved_hosts(assets, subdomains)
+        options = _options(
+            domain, settings, band=band, targets=probe_targets or (subdomains or [domain])
+        )
         results = await _run_adapters(adapters, domain, options, settings)
 
         accumulator = merge.EnrichmentAccumulator(domain, settings)
@@ -503,6 +560,7 @@ async def augment_active(
             emails_found=len(accumulator.emails),
             tech_hosts=tech_hosts,
             truncated=truncated,
+            identity=accumulator.build_identity(_sherlock_site_count(settings, results)),
         )
         target_report = report if report is not None else _report(settings, domain)
         if report is None:
@@ -517,12 +575,24 @@ async def augment_active(
             target_report.note = _append_note(target_report.note, scope_note)
 
         bits = []
+        if probe_targets and len(probe_targets) < len(subdomains or []):
+            # 必须写出来:否则"存活资产 0"会被读成"这个域没有活的东西",
+            # 而真相是"4800 个名字里只有 2 个能解析,我们只探了那 2 个"。
+            bits.append(
+                f"HTTP probes limited to {len(probe_targets)} resolving host(s) "
+                f"out of {len(subdomains or [])}"
+            )
         if phase.tech_hosts:
             bits.append(f"{phase.tech_hosts} host(s) got technology fingerprints")
         if phase.urls_found:
             bits.append(f"{phase.urls_found} URL(s) collected")
         if phase.emails_found:
             bits.append(f"{phase.emails_found} email(s) found")
+        if phase.identity is not None and phase.identity.accounts:
+            bits.append(
+                f"{len(phase.identity.accounts)} social handle(s) already taken "
+                f"across {phase.identity.sites_checked or 'all'} site(s)"
+            )
         if phase.assets_added:
             bits.append(f"{phase.assets_added} new IP asset(s) with port data")
         if bits:

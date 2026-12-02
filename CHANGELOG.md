@@ -3,6 +3,71 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.8] - 2026-12-03
+
+**让"装好了"变成"真的在干活"，再加一个工具。** 17 个工具的健康表一直显示"就绪"，
+但其中至少两个是静默失效的：amass 跑 10 秒后一如既往地交出 0 条，SpiderFoot 的默认
+模块集里有一个**必须配 API key** 才工作的模块 —— 它们都"就绪"，也都不产出任何东西。
+这一版逐项实测了 18 个工具、13 个被动源，然后把能修的修掉、修不掉的说清楚。
+
+1. **amass 的 `-silent` 吞掉了全部产出。** v5 的 `-silent` 会连结尾那段
+   `Session Scope / FQDN:` 清单一起吞掉：退出码 0、耗时 10 秒、stdout 为空。
+   适配器把它读成"跑了但 0 条"，用户看到的是"amass 明明就绪却从来不给东西"。
+   去掉 `-silent` 之后它正常交名单（进度条那一行不含 FQDN，解析器会忽略）。
+
+2. **SpiderFoot 的默认模块集里有一个要 key 的。** `sfp_certspotter` 在没配 API key 时
+   打一行 `You enabled sfp_certspotter but did not set an API key!` 然后什么都不做 ——
+   它和 `sfp_dnsresolve` 组成的"默认集"因此等于只做了 DNS 解析，而 DNS 解析本来
+   pipeline 自己就做了。默认集改成 `sfp_dnsresolve,sfp_hackertarget`（都免 key），
+   并实测其它候选模块：`sfp_threatminer` 读超时、`sfp_whois` 一直被上游限流、
+   `sfp_robtex` 让整次调用涨到 154 秒 —— 都不放进默认集。
+
+3. **进了 5 个"跑了但 0 条"显示成红色 `fail`。** nuclei 在一个没有接管问题的域上就是
+   0 条，那是正常结果，不是故障。CLI 与 WebUI 现在显示 **"空 / 无产出"**，
+   与"降级（工具自己出错）"分开 —— 把正常结果染成红色，代价是用户去重装一套
+   完全正常的工具链。
+
+### Added
+
+- **Sherlock（用户名 → 社交 / 代码平台账号）**。第 18 个适配器，被动路线，
+  Pro/Ultra 生效。输入默认从域名推导品牌名（`www.example.co.uk` → `example`，
+  用公共后缀表而不是取 `[0]`，否则会推出 `www` 这种天生的假阳性），
+  也可写死 `SHERLOCK_USERNAMES=acme,acmehq`。
+  结果落在 `enrichment.identity`：**"这个用户名在该平台存在" ≠ "被冒用"** ——
+  实测 Sherlock 对 `NoSuchUserXyz123` 也在 Reddit 上给出命中，所以措辞是线索。
+  站名配错时它会整体拒绝执行（`Desired sites not found`）并返回 0 条、退出码 0：
+  新增的 `_post_check` 钩子把这种"安静的空"变成一条可执行的 degraded 说明。
+- **被动源 `subdomaincenter`**（`api.subdomain.center`）：免 key、JSON 数组、
+  单次硬上限 500 条。实测产出比现有全部免 key 源之和还多。拿到 500 条时
+  detail 写明 `capped at 500` —— 它是截断值，不是"这个域只有 500 个子域"。
+- `locate.seed()`：启动预检命中的磁盘缓存会同步进扫描用的进程内缓存。
+  以前"启动刚验完 18 个工具，第一次扫描又全部重验一遍"，白等 4~5 秒。
+
+### Changed
+
+- **扫描提速：先解析、再探活**。HTTP 档工具现在只拿到**真的能解析**的名字。
+  实测一次 Pro 扫描里 httpx 拿着 2000 个根本不解析的名字跑了 79.7 秒、0 条结果，
+  占整次扫描的六成。两波之后同样的扫描 154 秒 → 见下方实测。
+  dnsx 没装或没产出时退回全量清单（"解析不出来"和"dnsx 坏了"长得一样，不能拿它当理由）。
+- 每个适配器有了自己的单次超时（以前共用全局 120 秒）：amass 45、gau 45、
+  nmap 300→120、whatweb 240→90、wafw00f 300→90、gowitness 300→150、……
+  同时把目标上限收到与超时匹配的量级（`NMAP_MAX_TARGETS` 25→10、
+  `WHATWEB_MAX_TARGETS` 50→12、`WAFW00F_MAX_TARGETS` 30→15）。
+  一个跑不完的工具不该拖住整次扫描。
+- `CRTSH_RETRIES` 1→2：实测对 crt.sh 连发 20 次请求有 13 次失败（502/404/超时），
+  失败率 2/3 的骨干源只重试一次是不够的。
+- `URLSCAN_MAX_RESULTS` 1000→100：服务端本来就硬截断到 100，多写只是白拉流量。
+- `WAYBACK_TIMEOUT_SECONDS=8` / `THREATMINER_TIMEOUT_SECONDS=6`：新加"绝对秒数"
+  覆盖项，用于比全局 12 秒**更短**的窗口（倍数参数表达不了"更短"）。
+  这两个源当前都在上游故障期，每次扫描只贡献一条超时红色 health。
+- 启动预检仍是 18 个工具（gowitness / sn1per 默认不在清单里，理由不变）。
+
+### Fixed
+
+- `runner` 的 `.bat` 入口（Sherlock / wafw00f / whatweb / theHarvester）在探测
+  阶段会被 `_smoke` 误判，现在按各自的版本旗标走。
+- 报告里"外部工具"表的 `fail` 判定把"跑了没找到"和"工具坏了"混为一谈（见上）。
+
 ## [1.1.7] - 2026-11-29
 
 **加两个开关，去掉一道限制：**点"开始扫描"先问"主动 / 被动"，两个都能选也能只选一个；

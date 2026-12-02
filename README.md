@@ -53,7 +53,7 @@ ReconifyX 用三条逐层加深的管线回答这四个问题，并把"数据可
 
 | 计划 | 做什么 | 增量产出 |
 |---|---|---|
-| **Basic** | 被动子域名发现（证书透明度 + 12 个冗余源 + 可选 FOFA）+ DNS 情报 | 子域名、IP 资产、A/AAAA/NS/MX/TXT/CAA/SOA |
+| **Basic** | 被动子域名发现（证书透明度 + 13 个冗余源 + 可选 FOFA）+ DNS 情报 | 子域名、IP 资产、A/AAAA/NS/MX/TXT/CAA/SOA |
 | **Pro** | Basic + 高并发 HTTP 探活 + TLS 证书 + 安全响应头 + 全域 SPF/DMARC 审计 | 存活资产、证书有效期/信任链、缺失的安全头、可伪造的邮件域 |
 | **Ultra** | Pro + 子域名接管检测（CNAME × 悬空页面指纹双信号） | High/Low 置信度的接管结论 |
 
@@ -92,12 +92,12 @@ reconifyx scan corp.example.com -p pro                  # 默认 = 跟随计划
 自建的发现层有三个短板：证书透明度看不到没签过证书的名字、技术指纹只有 FOFA 一家、
 探活是轻量的自研实现。1.1 的做法不是重写，而是在管线**外面**加一层"翻译官"：
 
-**19 个开源 ASM 工具的适配器**，每个工具一个文件，对外只暴露
+**20 个开源 ASM 工具的适配器**，每个工具一个文件，对外只暴露
 `run(target, options) -> AdapterResult`。评分逻辑与管线编排一行不改。
 
 | 路线 | 说明 | 工具 |
 |---|---|---|
-| **被动** `passive` | 一个包都不打目标，只查第三方数据源 | subfinder、amass、assetfinder、findomain、gau、theHarvester、SpiderFoot |
+| **被动** `passive` | 一个包都不打目标，只查第三方数据源 | subfinder、amass、assetfinder、findomain、gau、theHarvester、SpiderFoot、Sherlock（1.1.8） |
 | **解析** `dns` | 只发 DNS 查询（查询目标的权威 NS），无 wordlist | dnsx |
 | **主动** `active` | TCP/UDP 直连目标主机 | httpx、naabu、nmap、whatweb、wafw00f、katana、nuclei（仅 takeover 模板）、subjack、gowitness、Sn1per、tlsx（443 握手取证书 SAN） |
 
@@ -107,7 +107,7 @@ reconifyx scan corp.example.com -p pro                  # 默认 = 跟随计划
 > 且目标在授权清单内（Pro/Ultra 的内置 TLS 情报不受影响，那个走同一道闸）。
 
 ```bash
-reconifyx preflight                        # 启动预检:17 个工具哪些真的能跑(默认每次开机都跑)
+reconifyx preflight                        # 启动预检:18 个工具哪些真的能跑(默认每次开机都跑)
 reconifyx tools                            # 完整能力矩阵:哪些工具就绪、哪些没装、怎么装
 reconifyx scan example.com                 # 默认:被动 + DNS,零暴露
 reconifyx scan example.com --authorize corp.example.com   # 授权后才会主动扫描
@@ -116,12 +116,12 @@ reconifyx scan example.com --no-adapters   # 完全关闭适配层,输出与 1.0
 reconifyx scan example.com --no-sources    # 只跑 1.0 的三个被动源
 ```
 
-**每次进主系统之前先体检（1.1.5）**。这 17 个工具是"装好就没人再管"的东西，而它们
+**每次进主系统之前先体检（1.1.5）**。这 18 个工具是"装好就没人再管"的东西，而它们
 的三种失败——跑不起来、版本对不上、压根没装——**都不会报错**，只会变成"这次扫描没
 找到东西"。所以启动时先探测一遍，把结论打在最前面：
 
 ```
-  ── 启动预检 · 外部工具 17/17 就绪
+  ── 启动预检 · 外部工具 18/18 就绪
   工具目录 D:\Rx\tools\bin
   状态  工具          能力       版本       耗时     说明
   就绪  subfinder     subdomain  2.17.0     128ms
@@ -164,33 +164,69 @@ D:\Rx\
   避免把"上游挂了"误读成"资产少了 900 个"；
 - **可验证的不变量**：`ADAPTERS_ENABLED=false` + `PASSIVE_EXTRA_SOURCES=none` 时输出
   与 1.0 完全一致（有测试断言）；
-- **启动预检只盯 17 个**：19 个适配器里，`gowitness`（要额外下几百 MB 的 Chrome，
+- **启动预检只盯 18 个**：20 个适配器里，`gowitness`（要额外下几百 MB 的 Chrome，
   默认关）和 `sn1per`（仅 Linux + root）在默认配置下不会跑。把它们算进"应该有 N 个
   工具"，会让每次启动都提示两个永远消不掉的"缺失"—— 那样的表很快就会被无视。
-  清单从注册表推导，以后新增适配器会自动进来。
+  清单从注册表推导，以后新增适配器会自动进来（1.1.8 加 Sherlock 时没有改任何计数代码）。
 
 ## 被动数据源冗余（1.1.1）
 
-漏报几乎全部来自"单一数据源看不见"。1.1.1 把内置被动源从 3 个扩到 **15 个**，
+漏报几乎全部来自"单一数据源看不见"。1.1.1 把内置被动源从 3 个扩到 **15 个**，1.1.8
+又加了一个（`subdomaincenter`，免 key、单次 500 条），现在是 **16 个** ——
 一个源一个文件（`app/services/sources/`），并发跑、互不影响：
 
 | 类型 | 源 |
 |---|---|
 | 骨干（CT） | crt.sh、CertSpotter |
 | 第三方（带 IP+端口+指纹） | FOFA（需密码） |
-| 免 key 冗余（默认在跑） | Hackertarget、urlscan、Wayback CDX、RapidDNS |
+| 免 key 冗余（默认在跑） | Hackertarget、urlscan、Wayback CDX、RapidDNS、subdomain.center（1.1.8） |
 | 免 key 但上游当前不可用（默认关，点名可开） | Anubis（Cloudflare 403）、ThreatMiner（522/超时） |
 | 需 key 冗余（没 key 静默跳过） | Shodan、SecurityTrails、VirusTotal、Chaos、BinaryEdge、OTX |
 
+- **`subdomaincenter` 不是骨干**：它单次就给 500 条，但那是服务端的**硬截断值**
+  （`limit`/`page`/`offset` 全都无效）。骨干仍然只认证书透明度 —— 一条被截断的清单
+  不能用来判断"清单是否完整"；
 - **冗余不稀释 `degraded`**：新源一个都不算骨干，`degraded` 仍然只在 CT 全挂时为真；
 - **每个源的独有贡献会写在报告里**（`N host(s) no other source had`）——
   半年后想知道"这个源到底有没有用"，看这个数就能决定删不删；
 - **可按源关闭**：`PASSIVE_EXTRA_SOURCES=none` 全关，或 `PASSIVE_EXTRA_SOURCES=otx,urlscan`
   只留点名的（点名却没配 key 的会以 `skipped` 出现在报告里，不会静默消失）。
 
+## 1.1.8：品牌面线索，与一次"先解析、再探活"的提速
+
+### 品牌面：这个名字在哪些平台已经被人占了
+
+第 18 个适配器是 **Sherlock**（`pip install sherlock-project`）：给它用户名，它去问 16 个
+社交 / 代码平台"这个名字被占了吗"。默认用户名从域名推导（`www.example.co.uk` → `example`，
+用公共后缀表，不是取 `[0]` —— 否则会推出 `www`，而每个平台都有人叫 `www`）；也可以写死
+`SHERLOCK_USERNAMES=acme,acmehq`（支持 `{domain}` 占位符）。
+
+结果落在 `enrichment.identity`：`{usernames, accounts, sites_checked, note}`。
+
+**"这个用户名在该平台存在" ≠ "被冒用"。** 它只能回答存在，不能回答归谁所有；实测它对
+`NoSuchUserXyz123` 也在 Reddit 上给出命中（Reddit 对任意用户名都回 200）。所以这是**线索**，
+不是结论 —— 条数多不代表问题大。`SHERLOCK_SITES` 必须写 Sherlock `data.json` 里的站名，
+错一个它就整体拒绝执行（`Desired sites not found`，退出码仍是 0），适配器把这种"安静的空"
+变成一条可执行的 degraded 说明。它是被动路线（一个包都不打目标），但那 16 个平台看得见我们
+—— 不想惊动第三方就用 `ADAPTER_DISABLED_TOOLS=sherlock`。
+
+### 扫描提速：先解析、再探活
+
+HTTP 档工具现在只拿到**真的能解析**的名字（来自被动阶段已经落成 IP 资产的主机名）。理由
+是实测：httpx 拿着 2000 个根本不解析的名字跑了 79.8 秒、0 条结果，占整次 Pro 扫描的六成。
+一个都没有时退回全量清单 —— "解析不出来"和"没装 dnsx"长得一样，不能拿它当理由把目标砍到 0。
+报告里会写明 `HTTP probes limited to N resolving host(s) out of M`，否则"存活资产 0"会被
+读成"这个域没有活的东西"。
+
+同一版把每个适配器的单次超时从"共用 120 秒"改成各自声明（amass 45、gau 45、subfinder 110、
+nuclei 150、sherlock 90 …），目标上限同时收：`NMAP_MAX_TARGETS` 25→10、
+`WHATWEB_MAX_TARGETS` 50→12、`WAFW00F_MAX_TARGETS` 30→15。另外，"跑了但 0 条"不再显示成
+红色 `fail`，而是"空 / 无产出" —— nuclei 在没有接管问题的域上就是 0 条，那是正常结果。
+细节见 [`docs/ADAPTERS.md`](docs/ADAPTERS.md) §24。
+
 ## 变化监控不再被源抖动骗（1.1.2）
 
-加源解决漏报，却会放大误报：15 个源里必然有几个时好时坏，而"上次没有、这次有"在纯集合差下
+加源解决漏报，却会放大误报：16 个源里必然有几个时好时坏，而"上次没有、这次有"在纯集合差下
 就是"新增资产"。于是同一个主机今天出现、明天消失、后天又出现 —— 报警响三次，资产一天没变。
 
 1.1.2 给每条子域记**有几个源佐证**，并把差异分成两组：
@@ -420,7 +456,8 @@ print(data.total_found, data.total_live, data.risk.risk_score)
 | `PASSIVE_STATE_PATH` | 空（跟随 `HISTORY_DB_PATH` 同目录） | 冷却状态文件；是缓存不是资产，可随时删 |
 | `ADAPTER_REPLACE_BUILTIN_SUBDOMAINS` | `false` | 用就绪的子域名工具**替换**内置 crt.sh/CertSpotter/FOFA |
 | `ADAPTER_BIN_DIR` | 空 | 额外工具目录，前置到子进程 `PATH` |
-| `ADAPTER_TIMEOUT_SECONDS` / `ADAPTER_MAX_OUTPUT_BYTES` / `ADAPTER_MAX_CONCURRENCY` | `120` / `32 MiB` / `4` | 单个外部工具的成本上限 |
+| `ADAPTER_TIMEOUT_SECONDS` / `ADAPTER_MAX_OUTPUT_BYTES` / `ADAPTER_MAX_CONCURRENCY` | `120` / `32 MiB` / `4` | 单个外部工具的成本上限。1.1.8 起超时按适配器分别声明，这个值只在适配器没声明时兜底 |
+| `SHERLOCK_USERNAMES` / `SHERLOCK_SITES` | 空 / 16 个平台 | 品牌面线索：用户名留空 = 从域名推导（支持 `{domain}`）；站名必须与 Sherlock `data.json` 完全一致 |
 | `ADAPTER_DNS_MEMORY_ENABLED` / `ADAPTER_DATA_DIR` | `true` / `data/adapters` | 被动 DNS 记忆（本地 SQLite，零网络） |
 | `SHODAN_API_KEY` 等 | 空 | 第三方数据源的 key，全部可选；以环境变量注入子进程，不进命令行 |
 

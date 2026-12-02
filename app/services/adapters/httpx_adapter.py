@@ -54,6 +54,8 @@ class HttpxAdapter(BaseAdapter):
     route = Route.ACTIVE
     binary = "httpx"
     priority = 90
+    #: 单次调用上限(1.1.8)。批量探活,实测单个目标 0.5 秒起。
+    timeout = 120.0
     plans = ("pro", "ultra")
     fingerprint = r"(?i)(projectdiscovery|httpx\s*v?\d|current version)"
     install_hint = (

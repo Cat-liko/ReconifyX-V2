@@ -228,7 +228,7 @@ async def test_urlscan_sends_the_documented_query_and_optional_api_key():
         return json_reply({"results": []})
 
     res = await run_source(UrlscanSource, handler, URLSCAN_API_KEY="test-key")
-    assert seen == {"q": "page.domain:example.com", "size": "1000", "api-key": "test-key"}
+    assert seen == {"q": "page.domain:example.com", "size": "100", "api-key": "test-key"}
     assert_ok(res, 0)
 
 

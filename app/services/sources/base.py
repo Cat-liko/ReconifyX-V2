@@ -252,6 +252,26 @@ class PassiveSource:
         return ""
 
     def timeout(self, settings: Any) -> float:
+        """本源的 HTTP 超时(秒)。
+
+        三档,优先级从高到低:
+
+        1. `<名字大写>_TIMEOUT_SECONDS`(如 `WAYBACK_TIMEOUT_SECONDS`)——**绝对秒数**。
+           1.1.8 新增:有的源不是"慢",而是"上游已经挂了",它每次扫描都会把整组
+           拖到 `SOURCE_TIMEOUT_SECONDS` 那么久,换来一条红色 health。这种源需要的
+           不是"更多时间",而是比全局值**更短**的窗口 —— 而倍数参数的下限是 1.0,
+           表达不了"更短"。
+        2. `timeout_mult`(≥1.0)—— 慢源的放宽倍数。
+        3. 全局 `SOURCE_TIMEOUT_SECONDS`。
+        """
+        override = getattr(settings, f"{self.name.upper()}_TIMEOUT_SECONDS", None)
+        if override is not None:
+            try:
+                value = float(override)
+            except (TypeError, ValueError):
+                value = 0.0
+            if value > 0:
+                return value
         base = float(getattr(settings, "SOURCE_TIMEOUT_SECONDS", 12.0) or 12.0)
         return base * max(1.0, self.timeout_mult)
 

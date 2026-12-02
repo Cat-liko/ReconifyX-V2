@@ -57,8 +57,11 @@ class NmapAdapter(BaseAdapter):
     plans = ("ultra",)
     version_argvs = (("--version",), ("-V",))
     install_hint = "install: https://nmap.org/download (Windows: the installer bundles Npcap)"
-    #: -sV 对每个开放端口要发多次探测，本来就慢
-    timeout = 300.0
+    #: -sV 对每个开放端口要发多次探测，本来就慢。
+    #: 1.1.8 从 300 收到 120:超过两分钟的 nmap 实际上已经**跑不完**了(实测
+    #: 150 秒仍未结束),继续等只是把"这次扫描很慢"变成"这次扫描卡住"。
+    #: 想要更深的版本探测,调 NMAP_MAX_TARGETS,而不是把超时调回去。
+    timeout = 120.0
 
     def _build_argv(self, target, options: AdapterOptions, binary: str, workdir: str):
         cap = int(getattr(self._settings, "NMAP_MAX_TARGETS", 25) or 25)

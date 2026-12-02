@@ -22,7 +22,7 @@
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from app.core.domain import is_fqdn
-from app.schemas.scan import AssetRecord, EnrichmentSource
+from app.schemas.scan import AssetRecord, EnrichmentSource, IdentityReport, SocialAccount
 from app.services.adapters.base import AdapterObservation, AdapterResult
 from app.services.adapters.parsers import clean_host
 
@@ -175,6 +175,12 @@ class EnrichmentAccumulator:
         self.urls: Dict[str, List[str]] = {}
         self.endpoints: Dict[str, Dict[str, Any]] = {}
         self.emails: Set[str] = set()
+        #: 品牌 / 身份面线索:`(用户名, 平台)` → 一条 SocialAccount 数据。
+        #: 用 dict 去重是因为同一个用户名可能被两个适配器都看到(Sherlock 之外,
+        #: theHarvester 的未来版本也可能给账号),而报告里同一条重复出现两次
+        #: 会被读成"两个来源都证实了"。
+        self.accounts: Dict[Tuple[str, str], Dict[str, str]] = {}
+        self.usernames: List[str] = []
         self.takeover_hints: Dict[str, List[Dict[str, Any]]] = {}
         self.extra_assets: Dict[str, AssetRecord] = {}
         self.dropped: int = 0
@@ -191,12 +197,44 @@ class EnrichmentAccumulator:
                 self.dropped += 1
 
     def _feed_one(self, observation: AdapterObservation, source: str) -> None:
+        kind = (observation.kind or "").lower()
+
+        # ---- 品牌 / 身份面:host 是**用户名**,不是主机名 ----
+        # 三个"必须放在最前面"的理由:
+        #   1. `clean_host` 要求一个能被解析的 FQDN,而用户名("example")只有一个
+        #      标签 —— 放在它后面会被判成空主机名,整条观测静默丢掉;
+        #   2. 用户名不在目标域下,过不了 `is_acceptable_host` 的归属校验;
+        #   3. 它也不是 IP,不该进资产表。
+        # 也就是说:这个分支如果晚一步,"Sherlock 永远 0 条"就会成为下一任维护者
+        # 要花一晚上找的那种 bug。
+        if kind == "account":
+            detail = observation.detail or {}
+            platform = str(detail.get("platform") or "").strip()
+            username = str(detail.get("username") or observation.host or "").strip()
+            if not platform or not username:
+                self.dropped += 1
+                return
+            url = ""
+            for candidate in [str(detail.get("url") or ""), *(observation.urls or [])]:
+                text = str(candidate).strip()
+                if text.startswith(("http://", "https://")):
+                    url = text[:300]
+                    break
+            key = (username.lower(), platform.lower())
+            if key not in self.accounts:
+                self.accounts[key] = {
+                    "platform": platform[:60],
+                    "username": username[:80],
+                    "url": url,
+                }
+                if username not in self.usernames:
+                    self.usernames.append(username[:80])
+            return
+
         host = clean_host(observation.host)
         if not host:
             self.dropped += 1
             return
-
-        kind = (observation.kind or "").lower()
 
         # ---- 邮箱：只收合法形状，挂在域上 ----
         for email in observation.emails:
@@ -353,6 +391,31 @@ class EnrichmentAccumulator:
             or self.emails
             or self.takeover_hints
             or self.products
+            or self.accounts
+        )
+
+    def build_identity(self, sites_checked: int = 0) -> "Optional[IdentityReport]":
+        """品牌 / 身份面结论。没有查过(一个用户名都没有)时返回 None。
+
+        `None` 与"查了但 0 条"必须分得开:前者是"这个工具没跑",后者是"跑了,
+        这些名字目前在配置的平台上一个都没找到"。混成一个的话,报告会把
+        "没装 Sherlock" 说成 "品牌名很干净"。
+        """
+        if not self.usernames and not self.accounts:
+            return None
+        rows = [
+            SocialAccount(platform=item["platform"], username=item["username"], url=item["url"])
+            for _, item in sorted(self.accounts.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+        ]
+        note = (
+            "exists on this platform != impersonation: sherlock only reports that the "
+            "handle is taken, not who owns it (it also has false positives)"
+        )
+        return IdentityReport(
+            usernames=list(self.usernames),
+            accounts=rows,
+            sites_checked=max(0, int(sites_checked or 0)),
+            note=note,
         )
 
     def urls_total(self) -> int:

@@ -139,7 +139,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.7"
+    VERSION: str = "1.1.8"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -178,7 +178,11 @@ class Settings(BaseSettings):
     # crt.sh 证书透明度日志(无需 key,但后端偶发 502/超时,配重试)
     # certspotter 是热备,crt.sh 不必过度重试,以免拖慢骨干阶段
     CRTSH_URL: str = "https://crt.sh/"
-    CRTSH_RETRIES: int = 1  # 首发失败后额外重试次数
+    # 1.1.8 实测:对 crt.sh 连发 20 次请求,**13 次失败**(502 / 404 / 读超时交替)。
+    # 失败率 2/3 意味着"重试 1 次"整体成功率只有 ~89%,而它是最重要的骨干源 ——
+    # 一次 502 就会让整份子域清单缺一大块。加到 2 次(共 3 次尝试),成功率 ~96%,
+    # 代价是最坏情况多等 1+2=3 秒,而且只在这两次都失败时才付。
+    CRTSH_RETRIES: int = 2  # 首发失败后额外重试次数
     CRTSH_RETRY_BACKOFF: float = 1.0  # 重试间隔基数(秒),指数退避
     # CertSpotter 证书透明度日志(与 crt.sh 同类,做热备;匿名可用,配 key 限额更高)
     CERTSPOTTER_URL: str = (
@@ -257,16 +261,31 @@ class Settings(BaseSettings):
     OTX_MAX_PAGES: int = 2
     # urlscan.io 历史扫描结果(能看到别人扫过的页面 → 域名 + IP)
     URLSCAN_SEARCH_URL: str = "https://urlscan.io/api/v1/search/"
-    URLSCAN_MAX_RESULTS: int = 1000
+    # 1.1.8 实测:匿名检索的 size 被服务端**硬截断到 100**(传 1000 也只回 100 条,
+    # 且 has_more=false、只覆盖最近 30 天)。写 1000 只是白拉 100 KB 流量。
+    URLSCAN_MAX_RESULTS: int = 100
     # Wayback CDX:从"被归档过的 URL"里反推主机名,是 CT 之外最独立的旁路证据
     WAYBACK_CDX_URL: str = "https://web.archive.org/cdx/search/cdx"
     WAYBACK_MAX_RESULTS: int = 2000
+    # 1.1.8:IA 侧在大规模维护(实测 `Internet Archive: Temporarily Offline`,连
+    # limit=20 的最小请求也 503),而这个源的 timeout_mult 原本是 1.5 —— 12s×1.5=18s,
+    # 每次扫描都为一条"超时"红色 health 白等 18 秒。它的超时单独压到 8 秒:
+    # 真能出数据的时候,CDX 响应从来不是慢的。
+    WAYBACK_TIMEOUT_SECONDS: float = 8.0
     # ThreatMiner(免费、无需 key;服务端偶发 5xx,失败只影响它自己)
+    # 1.1.8 实测:连续两次 15 秒读超时(api.threatminer.org 不可达),零产出。
+    # 它已经是 default_enabled=False;超时也从 12s 压到 6s —— 上游真回来时再来一次就行。
+    THREATMINER_TIMEOUT_SECONDS: float = 6.0
     THREATMINER_URL: str = "https://api.threatminer.org/v2/domain.php"
     # Anubis(jldc.me):老牌免费源,覆盖面不错但可用性一般
     ANUBIS_URL: str = "https://jldc.me/anubis/subdomains/{domain}"
     # RapidDNS:对国内域名覆盖尤其好;没有官方 API,走 HTML 表格解析
     RAPIDDNS_URL: str = "https://rapiddns.io/subdomain/{domain}"
+    # subdomain.center(1.1.8 新增):keyless、JSON 数组、单次硬上限 500 条、1~13 秒。
+    # 实测产出比现有 6 个 keyless 源之和还多(cloudflare.com 一次 500 条),但**500 是
+    # 截断值**,不能当完整性判据 —— 所以它不进 `_BACKBONE_SOURCES`。
+    SUBDOMAIN_CENTER_URL: str = "https://api.subdomain.center/?domain={domain}"
+    SUBDOMAIN_CENTER_CAP: int = 500
 
     # ---- 需要 API key 的冗余源(没配 key 自动跳过)----
     SHODAN_DNS_URL: str = "https://api.shodan.io/dns/domain/{domain}"
@@ -575,11 +594,11 @@ class Settings(BaseSettings):
     NAABU_TOP_PORTS: int = 100
     NAABU_EXCLUDE_CDN: bool = True
     # nmap:每次扫描最多对多少个目标做服务版本探测(-sV 很慢,每个开放端口要多次探测)
-    NMAP_MAX_TARGETS: int = 25
+    NMAP_MAX_TARGETS: int = 10
     # whatweb:每个目标要发十几次探测请求,是最贵的一个
-    WHATWEB_MAX_TARGETS: int = 50
+    WHATWEB_MAX_TARGETS: int = 12
     # wafw00f:对每个目标会发若干次"带恶意 payload"的探测,而且严格串行
-    WAFW00F_MAX_TARGETS: int = 30
+    WAFW00F_MAX_TARGETS: int = 15
     # katana 爬取深度
     KATANA_DEPTH: int = 2
     # gau 单次最多收多少条历史 URL
@@ -603,7 +622,37 @@ class Settings(BaseSettings):
     #
     # 一旦配了这三个之外的模块,适配器的路线会**自动变成主动**,从而走 §18 的授权闸
     # —— 曝光面必须如实声明,不然闸门就是错的。
-    SPIDERFOOT_MODULES: str = "sfp_dnsresolve,sfp_certspotter"
+    SPIDERFOOT_MODULES: str = "sfp_dnsresolve,sfp_hackertarget"
+    # ---- Sherlock(用户名 → 社交平台账号)----
+    # 1.1.8 新增。它回答的问题和其它工具不同:别的工具找"这台机器在哪",
+    # 它找"这个**名字**在哪些平台已经被人占了"。
+    #
+    # 为什么一个域名扫描器需要它
+    # --------------------------
+    # ASM 的资产清单只覆盖技术面。品牌面同样是暴露面:如果 `example` 这个用户名
+    # 在 GitHub / Telegram / YouTube 上已经被别人注册,那可以拿它做钓鱼、做假客服、
+    # 做冒名仓库 —— 而这些都不会出现在任何一台服务器上。1.1.8 之前这一整块是空的。
+    #
+    # 它**不是**"确认这些账号是攻击者的":Sherlock 只能回答"这个用户名在这个平台
+    # 存在",不能回答"归谁所有"。所以报告里的措辞是"已存在",不是"冒用"。
+    #
+    # 用户名从哪来:留空 = 从域名自动推导(取注册域的第一个标签,
+    # `www.example.co.uk` → `example`)。也可以写死:`SHERLOCK_USERNAMES=example,exmpl`。
+    # 支持 `{domain}` 占位符。
+    SHERLOCK_USERNAMES: str = ""
+    # 查哪些平台。**必须是 Sherlock data.json 里的站名**(大小写敏感),写错任何一个,
+    # Sherlock 会整体报 "Desired sites not found" 然后一个都不查 —— 所以默认这组
+    # 是逐条核对过的,不要随手改。留空 = 全量 480 个站(几分钟,且大量 429)。
+    #
+    # 挑这 16 个的理由:品牌冒用的常见落点是社交/代码托管,而不是小众论坛。
+    SHERLOCK_SITES: str = (
+        "GitHub,Twitter,Instagram,Reddit,YouTube,TikTok,Telegram,"
+        "Pinterest,Medium,Twitch,Keybase,GitLab,BitBucket,Bluesky,VK,About.me"
+    )
+    # Sherlock 每个站点的单次请求超时(秒)。它自己会并发跑各站,所以这是"每站"。
+    SHERLOCK_SITE_TIMEOUT: int = 8
+    # 一次最多查几个用户名。每多一个,墙钟大致翻一倍(站点是并发的,用户名是串行的)。
+    SHERLOCK_MAX_USERNAMES: int = 3
     # 截图:gowitness 第一次运行会下载一个 Chrome(几百 MB),必须明确同意才开
     ADAPTER_SCREENSHOTS_ENABLED: bool = False
     GOWITNESS_MAX_TARGETS: int = 50
