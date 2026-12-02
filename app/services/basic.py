@@ -42,7 +42,7 @@ _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 # 哪些源属于"骨干":骨干失败才算 degraded(增强源限流是常态,不影响完整性判断)
 _BACKBONE_SOURCES = {"crt.sh", "certspotter"}
 
-#: 单源产出的容器。1.1.1 起统一在 `app/services/sources/base.py` 定义(12 个新源
+#: 单源产出的容器。1.1.1 起统一在 `app/services/sources/base.py` 定义(新增源
 #: 与这三个老源共用同一个类),下游的合并逻辑因此一行都不用改。
 _SourceResult = SourceResult
 
@@ -368,7 +368,7 @@ class _BuiltinSource:
     """内置源的调度载体:名字 + 取数协程函数。
 
     为什么需要它:冷却过滤只认 `.name`,调度只要一个可调用的 `fetch`;
-    内置源原本是三个裸函数,没有名字可查。包一层之后,内置源与 12 个冗余源
+    内置源原本是三个裸函数,没有名字可查。包一层之后,内置源与冗余源
     在 `_split_cooling` 看来是同一个形状,冷却规则只有一份实现。
     """
 
@@ -400,7 +400,7 @@ def _split_cooling(
 ) -> Tuple[List, List[Tuple[str, float, str]]]:
     """把"还在 429 冷却期"的源摘出来,返回 ``(能跑的源, [(名字, 剩余秒, 原因)])``。
 
-    内置三源(`_BuiltinSource`)与 12 个冗余源(`PassiveSource`)都传进来 ——
+    内置三源(`_BuiltinSource`)与冗余源(`PassiveSource`)都传进来 ——
     它们唯一的共同语言就是 `.name`,而这正是冷却状态文件的 key。
 
     为什么内置源也要过这里(1.1.4 修的缺陷):以前只过滤 `select_sources()` 返回的
@@ -485,7 +485,7 @@ async def _cancel_tasks(tasks: List["asyncio.Task"]) -> None:
     as the client has been closed.`,只在 `-X debug` 下才看得到)。
 
     先全部 cancel 再统一 gather:逐个 cancel+await 会让取消退化成串行等待,
-    最坏要等 12 个源各自响应一次取消。
+    最坏要等每个源各自响应一次取消。
     """
     for task in tasks:
         task.cancel()
@@ -498,7 +498,7 @@ async def _await_extra(
 ) -> List[SourceResult]:
     """等冗余源跑完,但**整组**受 `PASSIVE_EXTRA_BUDGET_SECONDS` 约束。
 
-    为什么需要这层而不是只靠单源超时:单源超时是"每个 12 秒",12 个源里只要有一个
+    为什么需要这层而不是只靠单源超时:单源超时是"每个 12 秒",一堆源里只要有一个
     在滴数据,一次 Basic 就被它拖到几十秒 —— 而"多加几个源"绝不该让扫描慢一个数量级。
     预算是全组共享的:20 秒到了还没回来的一律按"超时"记账并取消,已经回来的照常
     合并(它们本来就是可选增强)。
@@ -570,7 +570,7 @@ async def discover(
 
     ``429 冷却``(1.1.2 引入,1.1.4 覆盖内置源)
     ----
-    内置的 crt.sh / CertSpotter / FOFA 与 12 个冗余源遵循同一条规则:还在冷却期就
+    内置的 crt.sh / CertSpotter / FOFA 与冗余源遵循同一条规则:还在冷却期就
     **不发请求**,并以 ``skipped: cooling down for …`` 出现在报告里。此前只过滤冗余源,
     内置源的 429 只写不读 —— 冷却记录攒在状态文件里,下一次扫描照样敲门。
 
@@ -587,7 +587,7 @@ async def discover(
 
     ``PASSIVE_EXTRA_SOURCES``(1.1.1 新增,默认 auto)
     ----
-    除了上面三个源,再并发跑 `app/services/sources/` 里的 12 个冗余源。
+    除了上面三个源,再并发跑 `app/services/sources/` 里的冗余源(1.1.8 起 13 个)。
     auto = 能跑的都跑(缺 key 的静默跳过);none = 只保留 1.0 的三个;
     逗号清单 = 只跑点名的,点名却没配 key 的会以"跳过"出现在 sources 里
     (那是配置错误,必须让用户看见)。

@@ -560,10 +560,10 @@ def _apply_adapter_overrides(args: argparse.Namespace) -> None:
     pairs: List[tuple] = []
 
     # `--no-sources` 与"外部工具适配层"是两个不同的东西(1.1.4 修的):它管的是
-    # 12 个被动冗余源(PASSIVE_EXTRA_SOURCES),与 ADAPTERS_ENABLED 无关。
+    # 冗余被动源(PASSIVE_EXTRA_SOURCES,1.1.8 起 13 个),与 ADAPTERS_ENABLED 无关。
     # 以前它被写在 `--no-adapters` 的 else 分支里,于是
     # `--no-adapters --no-sources` 一起给时,**后者被静默丢掉** —— 用户照着帮助
-    # 文本想"输出与 1.0 一致、收窄暴露面",实际仍在向 12 个第三方源发请求,
+    # 文本想"输出与 1.0 一致、收窄暴露面",实际仍在向十几个第三方源发请求,
     # 而且没有任何提示。所以它必须留在 if 之外。
     if getattr(args, "no_sources", False):
         # 只保留 1.0 的三个源。这是"我只想要原来那份结果"时的开关,
@@ -833,7 +833,7 @@ def _do_tools(args: argparse.Namespace) -> int:
 
     # ---- 被动源(1.1.1 的冗余)----
     # "在用"只数**这一轮真的会发请求**的源。冷却中的源配着、选着,但一个请求都不发;
-    # 把它们算进"在用",用户看到的 12/15 就是个虚数,而"到底有几个源在替我干活"
+    # 把它们算进"在用",用户看到的"13/13"就是个虚数,而"到底有几个源在替我干活"
     # 恰恰是他最需要的一个数。
     cooling = [r for r in passive_rows if r.get("cooldown_seconds")]
     ready_passive = [
@@ -1380,7 +1380,7 @@ def _use_color(args: argparse.Namespace) -> bool:
 def registry_route_choices():
     """argparse 的 choices 必须在 build_parser 阶段就确定。
 
-    延迟 import 是因为 `app.services.adapters` 会连带 import 完 19 个适配器模块 ——
+    延迟 import 是因为 `app.services.adapters` 会连带 import 完 20 个适配器模块 ——
     `reconifyx --help` 不该为此付代价。
     """
     return ("passive", "both", "active", "none")
@@ -1514,7 +1514,7 @@ def build_parser() -> argparse.ArgumentParser:
     scan.add_argument(
         "--no-sources",
         action="store_true",
-        help="只跑 1.0 的三个内置被动源,不跑 12 个冗余源",
+        help="只跑 1.0 的三个内置被动源,不跑冗余源(PASSIVE_EXTRA_SOURCES)",
     )
     scan.add_argument(
         "--no-memory",

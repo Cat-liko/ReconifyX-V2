@@ -394,14 +394,26 @@ class EnrichmentAccumulator:
             or self.accounts
         )
 
-    def build_identity(self, sites_checked: int = 0) -> "Optional[IdentityReport]":
-        """品牌 / 身份面结论。没有查过(一个用户名都没有)时返回 None。
+    def build_identity(
+        self, sites_checked: int = 0, usernames: "Optional[List[str]]" = None
+    ) -> "Optional[IdentityReport]":
+        """品牌 / 身份面结论。**没有证据说明"查过"时返回 None。**
 
         `None` 与"查了但 0 条"必须分得开:前者是"这个工具没跑",后者是"跑了,
         这些名字目前在配置的平台上一个都没找到"。混成一个的话,报告会把
         "没装 Sherlock" 说成 "品牌名很干净"。
+
+        判据因此不能只看命中列表:一次**查了 16 个平台、一个都没命中**的扫描,
+        `self.accounts` 是空的 —— 光看它就得出 `None`,等于把"很干净"说成"没查"。
+        所以调用方(管道)会把"本次实际检查的用户名"传进来;只有它和命中记录都为空
+        时才是 None。
         """
-        if not self.usernames and not self.accounts:
+        names: List[str] = []
+        for name in list(usernames or []) + list(self.usernames):
+            text = str(name or "").strip()
+            if text and text not in names:
+                names.append(text)
+        if not names and not self.accounts:
             return None
         rows = [
             SocialAccount(platform=item["platform"], username=item["username"], url=item["url"])
@@ -412,7 +424,7 @@ class EnrichmentAccumulator:
             "handle is taken, not who owns it (it also has false positives)"
         )
         return IdentityReport(
-            usernames=list(self.usernames),
+            usernames=names,
             accounts=rows,
             sites_checked=max(0, int(sites_checked or 0)),
             note=note,

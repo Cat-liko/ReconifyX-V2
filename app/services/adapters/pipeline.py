@@ -473,6 +473,40 @@ def _sherlock_site_count(settings: Any, results: Sequence[Any]) -> int:
     return len([item for item in raw.replace(";", ",").split(",") if item.strip()])
 
 
+def _sherlock_usernames(
+    adapters: Sequence[Any], results: Sequence[Any], domain: str
+) -> Optional[List[str]]:
+    """本次实际检查的用户名 —— **只在"真的查了"时返回**。
+
+    为什么需要它:一次"16 个平台全查、一个都没命中"的扫描,命中列表是空的。如果
+    汇总层只看命中,它就会得出 `identity=None` —— 而 None 的含义是"这一轮没查"。
+    那等于把"很干净"说成"没查过"。
+
+    反过来,工具没装(skipped)或整体被拒(degraded,例如站名写错)时这里返回 None:
+    那两次它确实什么都没查。
+    """
+    target = None
+    for result in results or ():
+        if getattr(result, "source_name", "") != "sherlock":
+            continue
+        found = result
+        if getattr(found, "skipped", False) or getattr(found, "degraded", False):
+            # 降级但仍给出了命中(例如超时前抓到一部分):那种情况 accounts 非空,
+            # build_identity 会照常出报告 —— 只是名单退回"从命中里推出来"。
+            continue
+        target = found
+    if target is None:
+        return None
+    for adapter in adapters or ():
+        if getattr(adapter, "name", "") != "sherlock":
+            continue
+        try:
+            return adapter.usernames_for(domain)
+        except Exception:  # noqa: BLE001 - 名单推不出来不该炸掉整轮汇总
+            return None
+    return None
+
+
 async def augment_active(
     domain: str,
     subdomains: List[str],
@@ -560,7 +594,10 @@ async def augment_active(
             emails_found=len(accumulator.emails),
             tech_hosts=tech_hosts,
             truncated=truncated,
-            identity=accumulator.build_identity(_sherlock_site_count(settings, results)),
+            identity=accumulator.build_identity(
+                _sherlock_site_count(settings, results),
+                _sherlock_usernames(adapters, results, domain),
+            ),
         )
         target_report = report if report is not None else _report(settings, domain)
         if report is None:

@@ -232,7 +232,7 @@ class Settings(BaseSettings):
     # 不设这道闸会把一次 Basic 扫描撑成 MB 级 JSON。
     PASSIVE_MAX_RESULTS_PER_SOURCE: int = 3000
     # 冗余源的**共享**墙钟预算(秒)。单看每个源都有自己的 SOURCE_TIMEOUT_SECONDS,
-    # 但 12 个源里只要有一个在滴数据,一次 Basic 就会被它拖到几十秒 —— 而
+    # 但十几个源里只要有一个在滴数据,一次 Basic 就会被它拖到几十秒 —— 而
     # "多几个源"绝不该让扫描变慢一个数量级。超预算的源按"超时"记账并取消,
     # 已经回结果的照常合并(它们本来就是可选的增强)。
     PASSIVE_EXTRA_BUDGET_SECONDS: float = 20.0
@@ -465,7 +465,7 @@ class Settings(BaseSettings):
     ADAPTER_DISABLED_TOOLS: str = ""
 
     # ---- 成本上限(每一条都对应一个会随目标数量增长的动作) ----
-    # 单个适配器的墙钟上限(秒)。可被适配器类的 timeout 覆盖(如 nmap 300s)。
+    # 单个适配器的墙钟上限(秒)。1.1.8 起每个适配器都声明自己的 timeout(见各 *_adapter.py),这里的值只是兜底。
     ADAPTER_TIMEOUT_SECONDS: float = 120.0
     # stdout 上限。超了立即 kill 并把 truncated=true(不是"先收完再判大小")。
     ADAPTER_MAX_OUTPUT_BYTES: int = 32 * 1024 * 1024
@@ -613,7 +613,7 @@ class Settings(BaseSettings):
     # sfp_dnsbrute(子域爆破)全在里面 —— 一个对外声明"被动"的适配器在主动扫目标,
     # 而且 4 分钟都跑不完,最后以超时结束、什么都没有。
     #
-    # 默认两个的实测耗时:15 秒(主要是 SpiderFoot 自己的退出等待,不是网络)。
+    # 默认两个的实测耗时:15~16 秒(主要是 SpiderFoot 自己的退出等待,不是网络)。
     #
     # **不要默认加 sfp_crt**。它是免费模块里唯一真正能出子域的,但它会给 crt.sh 上的
     # **每一张证书**单独抓详情(`/…?d=<id>`),实测单张 15 秒;一个证书多一点点的

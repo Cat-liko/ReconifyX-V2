@@ -229,6 +229,48 @@ class TestMerge:
         accumulator = EnrichmentAccumulator("example.com", settings())
         assert accumulator.build_identity() is None
 
+    def test_zero_hits_still_reports_what_was_checked(self):
+        """查了 16 个平台、一个都没命中 —— 这是"干净",不是"没查"。
+
+        判据不能只看命中列表:全空的命中列表恰恰是最常见的正常结果。
+        """
+        accumulator = EnrichmentAccumulator("example.com", settings())
+        identity = accumulator.build_identity(16, ["example"])
+        assert identity is not None
+        assert identity.usernames == ["example"]
+        assert identity.accounts == []
+        assert identity.sites_checked == 16
+
+    def test_pipeline_returns_usernames_only_when_the_tool_really_ran(self):
+        from app.services.adapters.base import AdapterResult
+        from app.services.adapters.pipeline import _sherlock_usernames
+
+        adapter = SherlockAdapter(settings())
+        ran = AdapterResult(
+            source_name="sherlock", capability="osint", route="passive", ok=False, results=[]
+        )
+        assert _sherlock_usernames([adapter], [ran], "example.com") == ["example"]
+
+        skipped = AdapterResult(
+            source_name="sherlock",
+            capability="osint",
+            route="passive",
+            ok=False,
+            skipped=True,
+            degraded_reason="not installed",
+        )
+        assert _sherlock_usernames([adapter], [skipped], "example.com") is None
+
+        rejected = AdapterResult(
+            source_name="sherlock",
+            capability="osint",
+            route="passive",
+            ok=False,
+            degraded=True,
+            degraded_reason="bad sites",
+        )
+        assert _sherlock_usernames([adapter], [rejected], "example.com") is None
+
     def test_accounts_do_not_pollute_subdomains(self):
         accumulator = EnrichmentAccumulator("example.com", settings())
         from app.services.adapters.base import AdapterObservation, AdapterResult

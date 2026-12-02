@@ -228,7 +228,7 @@ class BaseAdapter:
 | nuclei | 150s | 模板多、目标多，比其它工具宽 |
 | sherlock | 90s | 16 站 × 2 用户 = 10 秒；90 秒够跑 3 个用户名 |
 | sn1per | 1800s | 它会串行调几十个工具，是最慢的一个 |
-| spiderfoot | 60s | 默认模块集 16 秒；以前给 180 秒只是把"失败"推迟三分钟 |
+| spiderfoot | 60s | 默认模块集 15~16 秒；以前给 180 秒只是把"失败"推迟三分钟 |
 | subfinder | 110s | 实测 53 秒（一个 2.5 万条结果的病态域），正常域名 5~15 秒 |
 | subjack | 40s | 实测 0.2 秒 |
 | theHarvester | 90s | 实测 27 秒（5 个源） |
@@ -1609,7 +1609,7 @@ reconifyx preflight --cached        # 复用 5 分钟内的探测结果
 2. **`sfp_crt` 慢到毁掉整次调用。** 它是免费模块里唯一真能出子域的，但会给 crt.sh
    上**每一张证书**单独抓详情（`/…?d=<id>`），实测单张 15 秒。证书多一点的域名
    就是几分钟，最后超时、零产出。所以它**不在默认集里**。默认集 1.1.8 起是
-   `sfp_dnsresolve` + `sfp_hackertarget`（都免 key，实测 16 秒）；1.1.6 那对
+   `sfp_dnsresolve` + `sfp_hackertarget`（都免 key，实测 15~16 秒）；1.1.6 那对
    `sfp_dnsresolve` + `sfp_certspotter` 里的后者没配 key 时什么都不做，等于只做了
    DNS 解析 —— 见 §24.8。要 crt.sh 请显式加上，预检会提醒"会慢，同时调大
    `ADAPTER_TIMEOUT_SECONDS`"。
@@ -1717,16 +1717,18 @@ BitBucket / Bluesky / VK / About.me）是逐条核对过的；写错时适配器
    所以不需要主动扫描授权，**也不会被 `--mode passive` 拦下**。如果你连第三方都不想
    惊动，用 `ADAPTER_DISABLED_TOOLS=sherlock`。
 
-**`identity: null` 现在还不等于"没查"。** 设计的语义是：`null` = 这一轮没查（没装、
-被跳过、计划是 Basic），而**不是**"查了，这些名字都没被占"；`accounts: []` 才是"查了、
-一个都没命中"。这也是它必须和"没装 Sherlock"分开的理由 —— 把后者说成"品牌名很干净"，
-是本层最容易撒的另一个谎。
+**`identity: null` 不等于"没查"。** 语义是：`null` = 这一轮没查（没装、被跳过、
+计划是 Basic、或整个调用被降级），而**不是**"查了，这些名字都没被占"；
+`accounts: []` 才是"查了、一个都没命中"。这也是它必须和"没装 Sherlock"分开的理由 ——
+把后者说成"品牌名很干净"，是本层最容易撒的另一个谎。
 
-但 1.1.8 的代码没有做到这一点：`usernames` 只从**命中**里收集
-（`merge.EnrichmentAccumulator._feed_one`，`kind == "account"` 分支），于是一个"查过、
-16 个平台全是空的"域名同样得到 `identity: null`，两种情况的报告长得一模一样
-（`CHANGELOG.md` 与 `IdentityReport` 的字段说明写的都是前一种含义）。这是已知差异，
-文档不按未实现的行为写。
+落地方式是两条一起用：`usernames` 从命中里收集（`merge.EnrichmentAccumulator._feed_one`
+的 `kind == "account"` 分支），而管道在汇总时把**本次实际检查的名字**也传进去
+（`pipeline._sherlock_usernames`，取自 `SherlockAdapter.usernames_for()`）。
+只有"工具跑了且没降级"时才会传 —— 一次"16 个平台全查、一个都没命中"的扫描因此得到
+`{usernames: ["example"], accounts: [], sites_checked: 16}`，而不是 `null`。
+`tests/test_sherlock_adapter.py::TestMerge` 里三条用例分别钉住"查了 0 命中""没装"
+"站名写错"这三种状态。
 
 ### 24.2 subdomaincenter：第 13 个被动源
 
@@ -1838,4 +1840,4 @@ skipped、也不是 degraded"的暗角里，现在有了名字。
 `sfp_dnsresolve` 组成的"默认集"因此等于只做了 DNS 解析，而 DNS 解析 pipeline 自己就做了。
 默认集改成 `sfp_dnsresolve,sfp_hackertarget`（都免 key）。其它候选也被实测否掉：
 `sfp_threatminer` 读超时、`sfp_whois` 一直被上游限流、`sfp_robtex` 把整次调用推到 154 秒。
-§23.11 里"默认两个模块换 16 秒"的结论没变，变的是那两个模块的名字。
+§23.11 里"默认两个模块换十几秒"的结论没变，变的是那两个模块的名字。

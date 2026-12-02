@@ -134,6 +134,15 @@ class SherlockAdapter(BaseAdapter):
         cap = int(getattr(self._settings, "SHERLOCK_MAX_USERNAMES", 3) or 3)
         return wanted[: max(1, cap)]
 
+    def usernames_for(self, target: str) -> List[str]:
+        """公开版:`_usernames` 的只读入口。
+
+        管道在汇总阶段需要知道"这次到底查了哪几个名字" —— 一次查了 16 个平台、
+        一个都没命中的扫描,如果只按"命中列表"判断,报告就会把"干净"写成"没查"。
+        用同一个函数生成,保证"查的"和"报告的"永远是同一份名单。
+        """
+        return self._usernames(target)
+
     @staticmethod
     def _sites(settings: Any) -> List[str]:
         raw = str(getattr(settings, "SHERLOCK_SITES", "") or "")
@@ -145,9 +154,9 @@ class SherlockAdapter(BaseAdapter):
                 "no username to check: set SHERLOCK_USERNAMES=name1,name2 "
                 "(a domain label could not be derived)"
             )
-        if not self._sites(self._settings):
-            # 空 = 全量 480 站。不是错误,但要说清代价,否则第一次跑的人会以为卡死。
-            return None
+        # `SHERLOCK_SITES` 留空 = 跑全量 480 个站(几分钟、大量 429)。那不是错误,
+        # 但必须让用户知道代价 —— 所以在 _post_check 里补一条 note(见下),而不是
+        # 在这里把一次合法配置变成 skip。
         return None
 
     # ------------------------------------------------------------------
@@ -239,6 +248,14 @@ class SherlockAdapter(BaseAdapter):
             result.degraded_reason = (
                 "sherlock rejected the configured site names (SHERLOCK_SITES must "
                 f"match Sherlock's data.json exactly): {first}"
+            )
+            return
+        if not self._sites(self._settings) and not result.skipped:
+            # 全量模式:480 个站,几分钟,而且大量 429 —— 说清楚代价,否则第一次跑的
+            # 人只会看到一个"卡住"的工具。
+            result.notes.append(
+                "SHERLOCK_SITES is empty: checking all ~480 sites (slow, expect 429s); "
+                "set SHERLOCK_SITES to a short list to bound the cost"
             )
 
 
