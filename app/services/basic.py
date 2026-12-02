@@ -91,6 +91,7 @@ def _is_valid_fqdn(h: str, domain: str) -> bool:
 async def _fetch_crtsh(client: httpx.AsyncClient, domain: str, s: Settings) -> _SourceResult:
     r = _SourceResult("crt.sh")
     last_err = ""
+    timed_out = False
     # crt.sh 后端偶发 502/超时,做指数退避重试
     for attempt in range(s.CRTSH_RETRIES + 1):
         try:
@@ -132,10 +133,25 @@ async def _fetch_crtsh(client: httpx.AsyncClient, domain: str, s: Settings) -> _
                     if h:
                         r.fqdns.add(h)
             return r.finalize(ok=True)
+        except httpx.TimeoutException as exc:
+            # **超时不再重试**(1.1.8)。实测 crt.sh 三分之二的失败是读超时,每次
+            # 都吃满 12 秒;重试 2 次等于把"这个源挂了"变成"整次 Basic 多等 39 秒"
+            # —— 而超时重试的收益极低:上游真慢的时候,再来一次也一样慢。
+            # 502/404/空响应这种**快速失败**仍然重试(见下面的分支),那才是重试
+            # 真正有用的场景。
+            last_err = type(exc).__name__
+            timed_out = True
+            break
         except Exception as exc:  # noqa: BLE001
             last_err = type(exc).__name__
             if attempt < s.CRTSH_RETRIES:
                 await asyncio.sleep(s.CRTSH_RETRY_BACKOFF * (2 ** attempt))
+    if timed_out:
+        # 措辞要准:这里没有"重试后仍失败",而是"第一次就超时,按设计不再重试"。
+        # 写成 failed after retries 会让人以为它试了三次。
+        return r.finalize(
+            ok=False, detail=f"timeout after {s.SOURCE_TIMEOUT_SECONDS:g}s (not retried)"
+        )
     return r.finalize(ok=False, detail=f"failed after retries: {last_err}")
 
 
