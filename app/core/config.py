@@ -97,6 +97,16 @@ _POSITIVE_INTS: Tuple[str, ...] = (
     "GOWITNESS_MAX_TARGETS",
     "GAU_MAX_URLS",
     "KATANA_DEPTH",
+    # 1.1.9 深度情报:0 会让"解析/画像/横幅"整层静默失效(表现为清单里全是 unchecked)
+    "INVENTORY_MAX_RESOLVE",
+    "INVENTORY_RESOLVE_CONCURRENCY",
+    "INVENTORY_MAX_ROWS",
+    "DEEP_MAX_IP_ENRICH",
+    "DEEP_IP_CONCURRENCY",
+    "DEEP_MAX_BANNER_HOSTS",
+    "DEEP_MAX_BANNER_PORTS",
+    "DEEP_MAX_SNMP_HOSTS",
+    "DEEP_MAX_PTR",
 )
 
 #: 必须 > 0 的浮点项(0 会让每一次探测/查询立刻超时,表现为"目标全灭")
@@ -109,6 +119,13 @@ _POSITIVE_FLOATS: Tuple[str, ...] = (
     "TAKEOVER_DNS_TIMEOUT_SECONDS",
     "TLS_TIMEOUT_SECONDS",
     "ADAPTER_TIMEOUT_SECONDS",
+    # 1.1.9
+    "INVENTORY_RESOLVE_BUDGET_SECONDS",
+    "DEEP_IP_BUDGET_SECONDS",
+    "DEEP_INTERNETDB_TIMEOUT_SECONDS",
+    "DEEP_WHOIS_TIMEOUT_SECONDS",
+    "DEEP_BANNER_TIMEOUT_SECONDS",
+    "DEEP_SNMP_TIMEOUT_SECONDS",
 )
 
 #: 这几项允许 0,但 0 有明确含义,不能当错误处理:
@@ -139,7 +156,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.8"
+    VERSION: str = "1.1.9"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -667,6 +684,88 @@ class Settings(BaseSettings):
     ADAPTER_DATA_DIR: str = str(BASE_DIR / "data" / "adapters")
     # 超过这么多天没再出现就真的遗忘(否则清单只增不减,两年后就没意义了)
     ADAPTER_DNS_MEMORY_RETAIN_DAYS: int = 180
+
+    # ==================== 深度情报(1.1.9) ====================
+    #
+    # 这一组开关回答的是"扫描完以后,我能看到多少东西"。
+    # 三个层次刻意分开,因为它们付出的代价完全不同:
+    #
+    #   DEEP_SCAN_ENABLED        总闸。关掉 = 与 1.1.8 输出完全一致(只有老的四张表)。
+    #   DEEP_IP_INTEL_ENABLED    **零风险层**:只问 DNS 和第三方(Team Cymru / Shodan
+    #                            InternetDB / RDAP),一个包都不发给目标。IP 归属、
+    #                            云厂商、反解、域名注册、开放端口(别人扫的)全在这一层。
+    #   DEEP_BANNER_ENABLED      **会碰目标**:连 TCP 端口读横幅、发一个 SNMP 查询。
+    #                            它只在前面的主动探测闸(ADAPTER_ACTIVE_*)放行后才跑。
+    #
+    # 为什么默认全开:它们是这一版的功能本体,默认关掉等于装了个空壳。所有"碰目标"
+    # 的项都受既有的主动探测授权闸约束,而且各有独立上限 —— 不会因为开了开关就把
+    # 一次扫描变成对全网段的暴力探测。
+    DEEP_SCAN_ENABLED: bool = True
+    DEEP_IP_INTEL_ENABLED: bool = True
+    DEEP_BANNER_ENABLED: bool = True
+
+    # ---- 主机名解析(资产清单的地基)----
+    # 5500 个子域挨个解析,慢的不是 DNS 而是"没有它整份清单就只能列名字"。
+    # 所以给一道墙钟预算 + 一个硬上限:预算内跑完多少算多少,没轮到的标 unchecked
+    # (不是"没有解析结果")。这两个数字会原样写进报告的 resolve_note。
+    INVENTORY_MAX_RESOLVE: int = 1200
+    INVENTORY_RESOLVE_BUDGET_SECONDS: float = 8.0
+    INVENTORY_RESOLVE_CONCURRENCY: int = 100
+    # 资产清单里最多列多少行。5500 个子域全带详情会让 JSON 到几十 MB,
+    # 而人看表格也看不到第 800 行以后 —— 排序规则保证"情报最丰富的排最前"。
+    INVENTORY_MAX_ROWS: int = 800
+
+    # ---- IP 画像 ----
+    # 一次扫描最多给多少个 IP 做第三方画像(每 IP 一次 HTTPS 请求到 InternetDB)。
+    # 优先给"挂着存活主机 / 挂着最多主机名 / 已识别为设备"的 IP。
+    DEEP_MAX_IP_ENRICH: int = 120
+    DEEP_IP_CONCURRENCY: int = 12
+    DEEP_IP_BUDGET_SECONDS: float = 6.0
+    # Shodan InternetDB:免 key、按 IP 查,返回别人扫到的端口 / CPE / CVE 候选。
+    # 它是**第三方观测**,所以 schema 里叫 internetdb_ports,和我们自己扫的端口分开。
+    DEEP_INTERNETDB_ENABLED: bool = True
+    DEEP_INTERNETDB_URL: str = "https://internetdb.shodan.io/{ip}"
+    DEEP_INTERNETDB_TIMEOUT_SECONDS: float = 6.0
+    # Team Cymru 的 DNS whois 服务(origin.asn.cymru.com / AS<n>.asn.cymru.com):
+    # 纯 DNS 查 ASN、网段、国家、AS 名称。零 key、零 HTTP、比任何 IP 库都快。
+    DEEP_ASN_ENABLED: bool = True
+
+    # ---- 域名注册(WHOIS / RDAP)----
+    DEEP_WHOIS_ENABLED: bool = True
+    # RDAP 端点模板。**留空 = 用 IANA 的官方引导**
+    # (https://data.iana.org/rdap/dns.json,TLD → 各注册局的 RDAP 基址),
+    # 这是推荐值:一次引导、之后每个 TLD 都问对地方,而且是注册局自己的结构化数据。
+    #
+    # 不要写 `https://rdap.iana.org/domain/{domain}`:那个端点只提供 TLD 对象
+    # (`/domain/com` 才 200),对真实域名一律 404 —— 1.1.9 开发期实测确认过。
+    # 需要内网自建 RDAP 网关时再填,支持 {domain} 与 {tld} 两个占位符。
+    DEEP_RDAP_URL: str = ""
+    DEEP_WHOIS_SERVER: str = "whois.iana.org"
+    DEEP_WHOIS_TIMEOUT_SECONDS: float = 8.0
+
+    # ---- 服务横幅 / 设备型号 ----
+    # 横幅抓取只对**已经知道开着**的端口做(端口从 InternetDB / nmap / naabu / FOFA
+    # 来)。不做全端口探测:那是 naabu / nmap 的活,重复做一遍只会变慢并拉高告警。
+    DEEP_MAX_BANNER_HOSTS: int = 40
+    DEEP_MAX_BANNER_PORTS: int = 6
+    DEEP_BANNER_TIMEOUT_SECONDS: float = 4.0
+    DEEP_BANNER_MAX_BYTES: int = 2048
+    # 允许抓横幅的端口白名单(逗号分隔)。刻意不含 80/443 —— HTTP 由探活那一步
+    # 全量做过,再来一遍纯属重复。
+    DEEP_BANNER_PORTS: str = (
+        "21,22,23,25,110,143,465,587,993,995,3306,5432,6379,9200,11211,27017,"
+        "445,3389,5900,5060,2375,2376,10000,8080,8443,9090"
+    )
+    # SNMP sysDescr 是"型号"最硬的证据(Cisco IOS / 华为 VRP 的描述串里直接带型号),
+    # 所以单独一项、单独上限。它只对"有存活主机或已识别为设备"的 IP 发一次 UDP。
+    DEEP_SNMP_ENABLED: bool = True
+    DEEP_SNMP_COMMUNITIES: str = "public"
+    DEEP_MAX_SNMP_HOSTS: int = 25
+    DEEP_SNMP_TIMEOUT_SECONDS: float = 3.0
+
+    # ---- 反解 PTR ----
+    DEEP_PTR_ENABLED: bool = True
+    DEEP_MAX_PTR: int = 120
 
     # ---- 第三方数据源的 API key ----
     # 全部可选:没有 key 时各工具会自己跳过需要 key 的源继续跑免费的(那是它们比

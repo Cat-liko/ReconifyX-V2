@@ -3,6 +3,199 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.1.9] - 2026-12-14
+
+**把三张表并成一台主机。** 1.1.8 及之前的输出来自三条互不相干的通道：子域名清单说"有哪些
+名字"，IP 资产说"有哪些机器"，存活资产说"哪些 HTTP 回了话"。它们之间的 join 只能由人脑
+完成，而 join 出来的那份东西才是用户真正要的答案 —— "这台机器是什么、它归谁、上面跑着
+什么"。这一版加了一层深度情报：按主机 join 成一行，再往上叠 IP 画像、域名注册、服务横幅
+与设备型号。顺带修掉 1.1.8 遗留的那个坑：探活对着 5503 个子域挨个发连接，而其中真的解析
+出 IP 的只有 3 个 —— 1000 个目标、79.8 秒、0 条结果。
+
+1. **资产清单：一行一台主机，`status` 用字符串而不是 bool。** `Inventory` / `HostAsset`
+   把以前散在四处的信息按"主机"这个唯一键并到一起：名字（来自 subdomains）、IP 与 CNAME
+   （来自本轮 DNS 解析）、端口（FOFA / InternetDB / nmap / naabu）、HTTP 观测（探活）、
+   服务横幅（横幅抓取）、型号（证据融合）。
+
+   四种状态 `resolved` / `unresolved` / `nxdomain` / `unchecked` 是字符串不是布尔，
+   而四者之和等于 `total`（内部一致性由 `inventory.py` 保证并有测试）。**不能把
+   `unchecked` 并进 `unresolved`**：前者是"这一轮没查"（预算或配额用尽），后者是"查了，
+   没有地址"，处置方式完全相反。合成一个 bool，配额不够看起来就和资产消失一模一样 ——
+   那正是这份清单最容易撒的谎。
+
+   `total` 与 `rows` 必须同时出现：`rows` 受 `INVENTORY_MAX_ROWS`（默认 800）限制，只给
+   行数会让人以为扫到的就这么多，只给总数会让人以为明细是全的。截断时 `truncated=true`
+   并且 `note` 里写明。排序按情报丰富度（有型号 4 / 有 HTTP 3 / 有 IP 2 / 有端口 1 / 有角色 1）
+   而不是字母序：人只看得到第一屏，字母序会把几千个只剩名字的历史残留混进来，而第一屏
+   决定了这份清单一共值不值钱。
+
+   IP 画像单独按 IP 存一份（`inventory.ip_intel`），不挂在每一行：一个 IP 可能被几十台
+   主机共用（CDN 边缘、共享虚拟主机），在每一行里复制一遍会让 JSON 膨胀几倍，而归属信息
+   与"它挂了几台主机"无关。
+
+2. **主机型号是推断，所以必须带证据、带置信度，并且允许不给结论。** `DeviceInfo` 是这个
+   仓库里第一个**推断**出来的字段（其它都是观测）。三条硬规则：
+
+   - `evidence` 至少一条，内容是"哪条信号说了什么"（`snmp sysDescr: Cisco IOS Software,
+     C2960S Software ...` / `cpe: cpe:/h:cisco:rv130w` / `ssh banner: SSH-2.0-ROS`）。
+     没有证据时整个对象是 `None`，而不是给一个 `vendor=None` 的空壳 —— 前端看到 `None`
+     会写"未识别"，看到空壳会以为识别过了。
+   - `confidence` 三档，**只由最强的那条证据决定**，不让多条弱证据"投票"升级：`high` =
+     SNMP sysDescr / 硬件 CPE（`cpe:/h:`）/ 厂商专属 SSH 横幅；`medium` = Server 头 /
+     页面标题 / 证书 CN·O / ASN；`low` = 只有端口组合（只能给类别，给不了厂商）。
+     五条弱信号加起来不等于一条 sysDescr，反之一条描述串就够定厂商。
+   - 证据排序把"自己看到的"放在"第三方观测"之前：sysDescr 与 SSH 横幅是我们真的连上去
+     读到的，CPE 来自 InternetDB。两者打架时保留更强的那条，并把另一条写成一行
+     `conflict: ...` —— 不硬合并、也不悄悄丢掉，因为"这台机器同时像 Cisco 和华为"本身
+     就是值得人看一眼的信息。
+
+   型号宁可不给："Cisco，型号未知"是有用的结论，"Cisco C2960"是猜的就没用 —— 而且有害，
+   用户会拿型号去对固件公告。所以只有命中**厂商自己的型号命名模式**才写 `model`。同理，
+   应用类 / 系统类 CPE 不当型号：`cpe:/a:apache:http_server` 说的是"这台机器上跑着
+   Apache"，对任何 Web 服务器都成立，拿它认设备会把一台戴尔服务器读成"Apache 设备"。
+
+   **CDN 边缘 ≠ 云主机。** 实测踩到过：`scanme.nmap.org` 落在 Linode 的 IP 上，早先的实现
+   把"IP 属于某个云厂商"直接写成 `category="cdn"` + `vendor="Linode"`，报告上就出现
+   "型号 Linode"。这两件事含义完全不同 —— CDN 边缘（Cloudflare / Akamai / Fastly …）说明
+   **原站被藏在后面**，"看不到型号"本身就是结论（你测的不是真身）；云主机（AWS / Linode /
+   阿里云 ECS …）是客户自己的机器，看不到型号只是因为没打探到。1.1.9 把两者分开：云厂商
+   只作为 `IpIntel.cloud` 与一行证据保留，**不给型号结论**，清单里用不同的 `device_note`
+   说明（"落在 CDN/云厂商 IP 上，型号不可见" vs "落在云厂商 IP 上（云主机），看不到硬件型号"）。
+
+3. **IP 画像与域名注册：一个包都不发给目标。** 这一半的每个数据源都是"问别人"：DNS 与
+   第三方。所以它零风险，也就可以默认开。
+
+   - ASN / 网段 / 国家 / AS 名称走 Team Cymru 的 DNS whois（`origin.asn.cymru.com`）：
+     两次 TXT 查询，没有 API key、没有配额、不需要每周更新的几十 MB 离线库，而 DNS 本来
+     就要走。PTR 反解经常能直接读出主机角色（`mail.` / `vpn.` / `db.`）。云厂商判定只认
+     专属号段，认不出返回 `None`，绝不写"可能是云"—— 一个错的云厂商标签比没有标签更误导人。
+   - Shodan InternetDB：免 key、按 IP 返回**别人已经扫到**的端口 / CPE / CVE 候选。它是
+     第三方观测，所以字段叫 `internetdb_ports` 而不是混进我们自己的端口表，`vulns` 的措辞
+     一律是"候选"（Shodan 按版本号匹配 CVE 库，没有验证可利用性），报告里也写明"非本次
+     扫描结果"。
+   - 逐个来源记失败，而不是整体降级：Team Cymru 极少挂，InternetDB 会限速甚至整段不可用，
+     反解则经常本来就没有记录。任何一处失败只影响它自己那一格，写进 `errors`，这个 IP 照样
+     返回。部分数据比没有数据有用 —— **前提是读者能看见哪一格是空的**。
+   - 域名注册（RDAP 优先，WHOIS:43 兜底）：`WhoisInfo` 回答 ASM 最基础的两个问题"这个域
+     是谁的、还能用多久"。到期日是这份报告里唯一一个**每天都在静默倒计时**的数字：证书能
+     续、端口能关，而一个忘记续费的域名会在到期后被任何人在几秒内注册走，连同上面所有的
+     子域、邮箱与证书历史。
+   - **修正了 RDAP 端点。** 开发期一开始把默认值写成 `https://rdap.iana.org/domain/{domain}`，
+     而 IANA 的 RDAP 服务**只提供 TLD 对象**（`/domain/com` 才 200），对真实域名一律 404 ——
+     于是 RDAP 这一层从来没成功过，每次白花一次请求再退回 WHOIS。改用 IANA 官方引导
+     `https://data.iana.org/rdap/dns.json`（TLD → 各注册局的 RDAP 基址，一次 70 KB，进程内
+     缓存一次），之后每个 TLD 都问对地方，而且拿到的是注册局自己的结构化数据；引导拿不到、
+     或该 TLD 不在表里时退一个社区兜底，再失败才走 `whois:43` 的文本。
+   - `source` 必须写明 `rdap:<server>` / `whois:<server>` / `none`：两者的字段完整度差别很大
+     （RDAP 有结构化事件与状态，WHOIS 是自由文本），读者要知道自己在看哪一种。**查不到也
+     返回对象**（`source="none"` + `error`），只有 `DEEP_WHOIS_ENABLED=false` 才是 `None` ——
+     否则一次注册局抽风会被读成"这个域没有注册信息"。
+
+4. **探活目标收敛：只打这一轮真的解析出 IP 的名字。** 1.1.8 的实测数据是：example.com 的
+   5503 个子域里只有 3 个能解析出 IP，而探活仍对着 1000 个目标（`PRO_MAX_PROBE_TARGETS`
+   的默认上限）挨个发连接 —— 79.8 秒换回 0 条结果。那 79.8 秒不是"网络慢"，是**在给不存在
+   的主机做 TCP 握手**。
+
+   现在自研探活只打清单里 `status=resolved` 的那批（顺序已按情报丰富度排好）。1.1.8 做过
+   同一件事，但只给了外部工具（httpx / nuclei 那一批）；自研探活当时还在全量清单上跑。
+   三条边界：清单里一个 resolved 都没有时**退回全量**（解析整体失败时按解析结果过滤，等于
+   把整次主动扫描变成空转，而读者只会看到"存活 0"）；清单为空（只主动那一轮 / 深度层关掉）
+   时原样返回，行为与 1.1.8 一致；`probe_note` 里把"N 个名字因为没有 A 记录没有探"与 cap
+   截断**分开说** —— cap 是我们自己设的上限，filter 是这些名字根本指不到一台机器，混成
+   一句读者只会去调 cap。
+
+### Added
+
+- **深度情报层 `app/services/deep/`**（新包）：`resolve.py`（主机名 → IP / CNAME）、
+  `ip_intel.py`（IP → ASN / 云 / PTR / InternetDB）、`whois.py`（域名 → 注册信息）、
+  `device.py`（证据 → 厂商 / 型号 / 类别，纯 CPU）、`banner.py`（端口 → 服务横幅 / SNMP）、
+  `active.py`（主动深度阶段）、`inventory.py`（上面全部 → 资产清单）。它不塞进
+  `app/services/` 是因为那一层每个模块对应**一次独立的网络动作**，而这一层是"把已有结果
+  并成一份可读的清单"。`__init__.py` 不 import 子模块，`import app.services.deep` 零副作用。
+- **服务横幅 `ServiceBanner` + 手写 SNMPv2c。** 横幅是"这台机器是什么"最便宜的证据 ——
+  `SSH-2.0-ROS` 一句话说明对面是 MikroTik，`220 Microsoft FTP Service` 说明是 Windows，
+  `+OK Dovecot ready` 说明是自建邮局，全程不需要登录。抓取只对**已经知道开着**的端口做
+  （端口来自 InternetDB / nmap / naabu / FOFA），白名单 26 个端口刻意不含 80/443（HTTP 由
+  探活那一步全量做过）；每端口只连一次，先被动读 0.8 秒，只有 Redis / Memcached /
+  Elasticsearch 这三个"等客户端先开口"的协议才发一个探针。连不上**静默跳过**，不产生条目：
+  端口清单本身可能就是三个月前别人扫到的结果，给它写一条 "connection refused" 等于让过期
+  数据看起来像刚验证过的资产。SNMP 只手写 `sysDescr` / `sysName` 两个 OID 的 BER 编解码
+  （一百来行，没有新依赖）—— pysnmp 为这件事要拖进 pyasn1 与整套传输层抽象，而 PyInstaller
+  对它的动态 import 一直打不平，发布包平白多几 MB，换来的能力这里一样用不上。编码/解码由
+  `tests/test_banner_service.py` 用手算的十六进制与逐字节手写的 GetResponse 钉住。
+- **自研技术指纹 `app/services/fingerprint.py`（零额外请求）。** 以前 `LiveAsset.tech` 只能
+  由外部工具（httpx -tech-detect / whatweb）填，没装工具的那台机器上这一栏永远是空的 ——
+  而这些信息其实已经在手里了：探活那一步已经把响应头与前 64 KiB 正文读进内存，以前只从中
+  抠了 `<title>`。现在从 Server / X-Powered-By / Set-Cookie **名字** / meta generator /
+  正文特征里认技术栈。三条边界：cookie 只留名字、绝不留值（值里可能是会话令牌，不该进报告
+  也不该落盘）；版本号能留就留（`nginx/1.18.0` 是 CVE 比对的唯一输入）；只做"证据 → 名字"
+  的映射，不因为"用了 nginx"就写一行 PHP。`LiveAsset` 同时新增 `powered_by` / `cookies` /
+  `device` 三个字段。
+- **DNS 深度 6 项**（`DnsIntel`）：`srv`（问 `_sip._tcp` / `_sip._udp` / `_ldap._tcp` /
+  `_imaps._tcp` / `_submission._tcp` / `_xmpp-server._tcp` 六个固定服务名，有记录即说明这家
+  组织自建了服务，而自建 SIP 往往连着一台没人看管的 PBX）、`dnssec`（`signed` / `unsigned` /
+  `unknown`）、`ptr`（主域 A 记录里最多 4 个 IPv4 的反解）、`mail_provider`（MX → Google
+  Workspace / Microsoft 365 / 腾讯企业邮 …）、`ns_provider`（NS → Cloudflare / 阿里云 /
+  Route 53 …）、`saas`（TXT 域校验令牌 → Atlassian / Docusign / Zoom …）。10 类查询仍然
+  一次并发，墙钟 ≈ 一次 DNS 往返；`dnssec` 的 `unknown` 与 `unsigned` 必须分开 —— 前者是
+  没查到（超时 / SERVFAIL），后者是权威侧明确说"这个域没签名"，把解析器抽风写成 `unsigned`
+  等于替用户下一个假结论。
+- **风险项 4 个新 code**（`risk_service`）：`DANGEROUS_PORT_EXPOSED`（不该出现在公网的服务
+  端口：1433 / 2375 / 2376 / 3306 / 3389 / 445 / 5432 / 5900 / 5984 / 6379 / 9200 / 11211 /
+  27017，Critical，3 分一个封顶 15 分 —— 权重不高是因为这条依赖"端口真的在监听"，而测绘引擎
+  的过期记录见过太多次）、`DOMAIN_EXPIRED`（Critical，+30）、`DOMAIN_EXPIRING`（距到期 ≤30 天，
+  Warning，+8）、`CVE_CANDIDATE`（Info，**不进分值** —— Shodan 按版本号匹配的候选结果没有
+  验证可利用性，让它拉高整份报告的等级是拿一个未经验证的猜测当结论）。另有
+  `risk_service.attach_flags()`：把端口 / 证书 / 响应头等级写成 `PORT_<n>`、`TLS_EXPIRED`、
+  `TLS_UNVERIFIED`、`TLS_EXPIRING`、`TLS_SELF_SIGNED`、`HEADERS_D|F` 落到每一行的
+  `risk_flags` 上，回答"**这一台**主机有什么问题"（`RiskSummary.items` 回答的是另一件事：
+  这次扫描整体有什么问题）。
+- **四个输出面都跟上了**：CSV **+17 列**（`status` / `cname` / `ips` / `device_vendor` /
+  `device_model` / `device_category` / `device_confidence` / `device_note` / `asn` / `asn_name` /
+  `country` / `cloud` / `ptr` / `tech` / `roles` / `sources` / `services`，**只追加在末尾** ——
+  这张表已经有人用 `cut -d, -f1-5`、`usecols=[0,1,2]` 这类按列位置解析的方式消费了）；
+  Markdown **5 个新段**（域名注册 / DNS 深度 / 资产清单 / 主机型号 / IP 画像）+ 概览 2 行
+  （资产清单、识别到型号，只在真的算了清单时出现）；CLI 三段（`_print_inventory` /
+  `_print_whois` / `_print_dns_depth`）；WebUI 新增「资产清单」标签页（5 个计数块 + 9 列主表 +
+  点开看单台主机详情，懒构建 —— 几百行一开始就全铺成 DOM 会把首屏拖住）。
+- **29 个新开关**（`config.py` 的"深度情报（1.1.9）"一段 + `.env.example` 同段）：
+  `DEEP_SCAN_ENABLED` 总闸、`DEEP_IP_INTEL_ENABLED` / `DEEP_WHOIS_ENABLED`（不碰目标）、
+  `DEEP_BANNER_ENABLED`（会碰目标）、`INVENTORY_*`（解析预算与清单行数）、`DEEP_*`（IP 画像 /
+  域名注册 / 横幅 / SNMP / PTR 各自的开关、上限与超时）。0 值校验也补齐了：
+  `INVENTORY_MAX_RESOLVE=0`、`DEEP_MAX_BANNER_HOSTS=0` 这类值会让整层静默失效（表现为清单里
+  全是 unchecked），所以进 `_POSITIVE_INTS` / `_POSITIVE_FLOATS`，启动时直接拒绝。
+- 测试 **1116 → 1559**。`tests/conftest.py` 把深度层的四个出口（`resolve_hosts` /
+  `ip_intel.collect` / `whois.lookup` / `collect_services`+`collect_snmp`）默认离线打桩 ——
+  没有这道桩，任何跑 `scan` 的测试都会去问公网解析器、连 192.0.2.1（不可路由，每次都要等
+  超时）：在 CI 上挂，在有网的开发机上"碰巧能过"，而那种测试等于没有。
+
+### Changed
+
+- **探活目标收敛（见上面第 4 条）**：自研探活的目标数从"全部发现的子域"降到"本轮解析出 IP
+  的那批"，`probe_note` 多一句说明跳过了多少名字。Basic 阶段的主机名解析放在**适配器跑的
+  同时**（解析与"名字有多少个"无关，串在适配器后面等于把两次等待叠起来），IP 画像随后
+  一次做完；适配器补进来的那几十个名字再补一轮解析，预算取总量的三分之一。
+- `LiveAsset.tech` 的语义扩了：1.1.0 起它由外部工具填，1.1.9 起自研探活也从响应里认基础
+  指纹。空列表的含义不变 —— 仍然是"没跑或未识别"，不是"没有技术栈"。
+- 报告的概览表只在**这一轮真的算了清单**时多出"资产清单""识别到型号"两行。1.1.8 的老结果
+  没有 `inventory` 键，凭空多出两行 `0` 会被读成"扫了但没有资产"，而真相是"这个版本还没有
+  清单这一层" —— 老报告的字节级回归靠这个判断保住。
+- `DEEP_RDAP_URL` 的默认值是**空**（= 用 IANA 官方引导），不是某个写死的注册局端点。需要
+  内网自建 RDAP 网关时再填，支持 `{domain}` 与 `{tld}` 两个占位符。
+
+### Fixed
+
+- **CLI `--csv` 落盘时换行被二次转换，每一行后面多一个空行。** `csv` 模块自己产出 `\r\n`
+  行尾，而文本写盘默认会把 `\n` 再翻译成 `\r\n`，于是 5005 行的 CSV 落盘成 10010 行；
+  `csv.reader` 与 pandas 都会把它读成"隔一行是空记录"。写盘改用 `newline=""`（三个格式
+  一起改，导出文件应当与 `render()` 产出的内容逐字节一致）。
+
+**`risk_flags` 为什么必须真的被填上**：`attach_flags()` 一开始只写了函数、没接进三条管线，
+于是 `HostAsset.risk_flags` 恒为空、WebUI 详情里的「风险标记」是一格空白。这种"函数写了但没人
+调"的缺陷不会让任何测试变红 —— 所以补了一组回归：跑完 Basic 管线后直接断言那一列**有内容**
+（`PORT_6379` 落在行上、`DANGEROUS_PORT_EXPOSED` 出现在 `risk.items` 里）。**
+一个空列比没有这一列更糟：它会被读成"这台主机没有问题"。
+
 ## [1.1.8] - 2026-12-03
 
 **让"装好了"变成"真的在干活"，再加一个工具。** 17 个工具的健康表一直显示"就绪"，

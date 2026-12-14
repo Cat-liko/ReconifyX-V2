@@ -381,3 +381,95 @@ pre.raw {
   display: flex; gap: 9px; justify-content: flex-end;
   margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--border);
 }
+
+/* ---------- 资产清单(1.1.9) ---------- */
+
+/* 设备型号列的置信度三档,刻意用三种颜色:
+   high   硬件级证据(SNMP sysDescr / 硬件 CPE / 厂商专属 SSH 横幅)→ 可以当结论,绿
+   medium 厂商级证据(Server 头 / 证书 O= / 标题里的品牌)→ 只定到厂商,黄
+   low    只有端口组合等弱信号 → 只是类别,灰
+   三档同色的话,"Cisco C2960S" 和"像是台打印机"会被读成同一件事。 */
+td.dev-high { color: var(--ok); font-weight: 600; }
+td.dev-medium { color: var(--warn); }
+td.dev-low { color: var(--muted); }
+
+/* 没有型号时这一格放的是"为什么没有"(device_note),它是解释不是结论,压暗 */
+td.inv-note { color: var(--muted); font-size: 12px; }
+
+/* 端口列表只能在逗号处断行。td.mono 的 word-break:break-all 会把 "993" 拆成
+   "9" + "93" 两行,而这一栏里的数字全都被读成端口 —— 断错位置等于报了一个不存在的端口。 */
+td.ports-cell { white-space: normal; word-break: normal; overflow-wrap: break-word; }
+
+.inv-note-line {
+  color: var(--muted); font-size: 12.5px; line-height: 1.55; margin: 6px 0 12px;
+}
+.inv-note-line strong { color: var(--warn); font-weight: 600; }
+
+.inv-muted { color: var(--muted); font-size: 12.5px; }
+.inv-danger { color: var(--err); font-weight: 600; }
+.inv-warn { color: var(--warn); font-weight: 600; }
+
+/* 技术栈列里的 X-Powered-By:和指纹回答同一个问题,换行跟着它显示,不另开一列 */
+.tech-cell .pb { display: block; color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+
+/* 可展开行(资产清单)。整行可点,首列用 CSS 三角形做 ▸/▾ 标记 ——
+   不用 ▸ 字符:那个字形在部分 Windows 字体里缺失或极小,而离线工具不能指望
+   系统字体一定带这个符号。::before 的内容不进 textContent,过滤匹配不受影响。 */
+tr.has-detail { cursor: pointer; }
+tr.has-detail > td:first-child::before {
+  content: ''; display: inline-block;
+  width: 0; height: 0; margin-right: 7px;
+  border-left: 4px solid var(--muted);
+  border-top: 4px solid transparent;
+  border-bottom: 4px solid transparent;
+  vertical-align: middle;
+}
+tr.has-detail.is-open > td:first-child::before {
+  border-left-color: var(--accent);
+  transform: rotate(90deg);
+}
+tr.has-detail.is-open > td { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+
+/* 展开详情时把表格盒子拉高:详情区常常 300px 以上,620px 的滚动盒里只看得到开头
+   几行,而其余部分正是用户点开这一行想看的东西。:has() 在这个文件里已经用过(弹窗)。
+   仍然留一个上限,否则 800 行的清单会把整页拉成一条细线。 */
+.table-wrap:has(tr.detail-row:not([hidden])) { max-height: min(80vh, 1200px); }
+
+/* 概览里的数字块只有一两块。不设上限时一块会横跨整页,看着像横幅而不是指标。 */
+.metrics.narrow { grid-template-columns: repeat(auto-fit, minmax(118px, 200px)); }
+
+/* 详情行的单元格不能有内边距:内层 .inv-detail 自己控制留白,否则内容会缩进两次。
+   父行 hover 的高亮也不能漏到详情区(详情不是一个可点的行)。 */
+tbody td.detail-cell {
+  padding: 0; background: var(--bg-soft); border-bottom: 1px solid var(--border);
+}
+tbody tr.detail-row:hover > td { background: var(--bg-soft); }
+tr.detail-row[hidden] { display: none; }
+
+.inv-detail {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 12px 14px 14px 12px;
+  border-left: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.inv-detail h4 {
+  margin: 8px 0 0; font-size: 12px; font-weight: 650;
+  color: var(--muted); letter-spacing: .03em;
+}
+.inv-detail h4:first-child { margin-top: 0; }
+/* 详情里的 kv 比顶部窄:它是嵌在表格里的,列宽给太长会把值挤成一条竖线 */
+.inv-detail .kv { grid-template-columns: minmax(84px, 132px) 1fr; gap: 3px 12px; font-size: 12.5px; }
+
+.inv-ip {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 9px; padding: 9px 11px; margin-bottom: 8px;
+}
+.inv-ip-head {
+  display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  margin-bottom: 6px; font-weight: 650;
+}
+
+.inv-detail ul.inv-list {
+  margin: 4px 0 0; padding-left: 16px;
+  font-family: var(--mono); font-size: 12px; color: var(--muted);
+}
+.inv-detail ul.inv-list li { margin: 2px 0; word-break: break-all; }

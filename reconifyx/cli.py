@@ -103,6 +103,27 @@ def _fmt_wait(seconds: Any) -> str:
     return f"{left / 3600:.1f}h"
 
 
+def _as_dict(value: Any) -> Dict[str, Any]:
+    """把"应该是 dict"的字段收敛成 dict。
+
+    深情报这一层的字段在 1.1.8 的老结果里根本不存在(读到 None),在半次写入的
+    文件里可能是别的类型。终端输出不能因为翻一份旧报告就崩。
+    """
+    return value if isinstance(value, dict) else {}
+
+
+def _clip(text: Any, width: int) -> str:
+    """按**字符数**截断并补空格。
+
+    中文是双宽字符,所以含中文的列在终端里仍不会严格对齐 —— 这是终端对齐的老问题,
+    为它引入 wcwidth 不值得;能截断、不撑破版面就够用了。
+    """
+    value = "" if text is None else str(text)
+    if len(value) > width:
+        return value[: max(1, width - 1)] + "…"
+    return value.ljust(width)
+
+
 def _section(title: str, p: _Painter, stream: Any = None) -> None:
     """打印一个小节标题。``stream`` 默认 stdout;给 stderr 时用于"stdout 已被
     机器可读内容占用"的场合(见 _do_scan 里的「已写出」段)。"""
@@ -205,6 +226,19 @@ def _print_summary(
         print()
         print(p("⚠ 数据源降级:结果可能不完整(骨干证书透明度源全部失败)", "yellow"))
 
+    # ---- 资产清单 / 域名注册(1.1.9)----
+    #
+    # 位置在概览之后、风险项之前:风险项回答"要修什么",这两段回答"我扫到了什么"。
+    # 顺序反过来,读者会先看到一串待办,再回头找它们各自对应哪台机器。
+    # 老 payload(1.1.8 及更早)没有这两个键,这里一个字都不打 —— 输出与升级前
+    # 逐字节相同。
+    inventory = _as_dict(result.get("inventory"))
+    if inventory:
+        _print_inventory(inventory, p)
+    whois = _as_dict(result.get("whois"))
+    if whois:
+        _print_whois(whois, p)
+
     # ---- 风险项 ----
     items: List[Dict[str, Any]] = risk.get("items") or []
     if items:
@@ -259,6 +293,9 @@ def _print_summary(
         print("  记录   " + (", ".join(flags) if flags else p("无 SPF/DMARC/CAA", "yellow")))
         if dns.get("null_mx"):
             print(p("  Null MX 该域声明不接收邮件(RFC 7505)", "dim"))
+        # SRV / DNSSEC / 服务商 / SaaS 与记录在同一段里打印:它们来自同一次查询,
+        # 分开成两个小节反而让人以为这是两次探测的结果。
+        _print_dns_depth(dns, p)
 
     # ---- 数据源 ----
     if sources:
@@ -541,6 +578,204 @@ def _print_identity(identity: Any, p: "_Painter") -> None:
             "dim",
         )
     )
+
+
+# ==================== 深度情报(1.1.9) ====================
+
+#: 资产清单表格最多打几行。CLI 是"扫一眼"的出口,完整清单在 md/csv/json 里,
+#: 和子域名样本(15 行)同一个口径。
+_INVENTORY_ROWS = 20
+
+
+def _device_label(row: Dict[str, Any]) -> str:
+    """一行资产 → ``Cisco C2960S`` / ``Cisco`` / ``""``。
+
+    厂商能认出来、型号认不出来是有价值的结论("这是一台 Cisco,型号未知"),
+    所以这里不要求 model 存在。
+    """
+    device = _as_dict(row.get("device"))
+    label = " ".join(
+        str(part) for part in (device.get("vendor"), device.get("model")) if part
+    )
+    # CDN 边缘要显式标注:否则表格里出现"Cloudflare"会被读成"这台设备的型号是
+    # Cloudflare",而它真正的意思是"你看到的不是原站"。
+    if label and str(device.get("category") or "").strip().lower() == "cdn":
+        return f"{label} (CDN 边缘)"
+    return label
+
+
+def _missing_model_reasons(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    """没有型号的主机**为什么**没有(按 device_note 聚合)。
+
+    只打一行"未识别"而不给原因,用户会以为是功能没生效;而真相通常是
+    "它们全在 CDN 后面,型号本来就看不到"。原因由 inventory.py 写在 device_note 里。
+    """
+    reasons: Dict[str, int] = {}
+    for row in rows:
+        device = _as_dict(row.get("device"))
+        if device.get("vendor") or device.get("model"):
+            continue
+        note = str(row.get("device_note") or "").strip() or "未给出未识别原因"
+        reasons[note] = reasons.get(note, 0) + 1
+    return reasons
+
+
+def _print_inventory(inventory: Dict[str, Any], p: _Painter) -> None:
+    """资产清单(1.1.9):一行一台主机的合并视图。
+
+    这一段真正的价值在第一行,而不是下面的表格:5503 个头里多少解析到了 IP、
+    多少"无记录"、多少 DNS 不存在、多少因为预算用尽**没查**。只看清单长度会把
+    "我们没查"读成"目标没有" —— 那正是这份清单最容易撒的谎。
+    """
+    if not inventory:
+        return
+
+    total = inventory.get("total") or 0
+    rows = [_as_dict(row) for row in (inventory.get("rows") or []) if isinstance(row, dict)]
+    counts = (
+        f"解析 {_fmt_int(inventory.get('resolved', 0))}"
+        f" / 无记录 {_fmt_int(inventory.get('unresolved', 0))}"
+        f" / 不存在 {_fmt_int(inventory.get('nxdomain', 0))}"
+        f" / 未查 {_fmt_int(inventory.get('unchecked', 0))}"
+    )
+    _section("资产清单", p)
+    print(f"  资产清单: {p(_fmt_int(total), 'bold')} 台({counts})")
+
+    if rows:
+        print("  " + p(_clip("主机", 40) + _clip("IP", 18) + _clip("型号", 24) + "标题", "dim"))
+        for row in rows[:_INVENTORY_ROWS]:
+            device = _as_dict(row.get("device"))
+            model = _device_label(row)
+            if not model and device.get("category"):
+                # 只有类别没有厂商:端口组合能定"这是台打印机",定不了是谁家的
+                model = f"({device['category']})"
+            ips = [str(ip) for ip in (row.get("ips") or [])]
+            http = _as_dict(row.get("http"))
+            title = str(http.get("title") or http.get("server") or "")
+            print(
+                "  "
+                + _clip(row.get("host"), 40)
+                + _clip(ips[0] if ips else "", 18)
+                + _clip(model or "—", 24)
+                + p(title or "—", "dim")
+            )
+        shown = min(len(rows), _INVENTORY_ROWS)
+        if len(rows) > shown or inventory.get("truncated"):
+            parts = []
+            if len(rows) > shown:
+                parts.append(f"仅显示前 {shown} 行(共 {len(rows)} 行)")
+            if inventory.get("truncated"):
+                # "报告只列前 N 行"和"清单本身被上限截断"是两件事,必须分别说:
+                # 只有前者时数据是全的,只有后者时连 JSON 里都只有一部分。
+                parts.append(f"清单已按上限截断,全量主机 {_fmt_int(total)} 台")
+            print("  " + p(",".join(parts), "dim"))
+
+    reasons = _missing_model_reasons(rows)
+    if reasons:
+        ordered = sorted(reasons.items(), key=lambda item: (-item[1], item[0]))
+        shown_reasons = "、".join(f"{note} ×{count}" for note, count in ordered[:3])
+        if len(ordered) > 3:
+            shown_reasons += " 等"
+        print("  " + p(f"— 表示未识别型号:{shown_reasons}", "dim"))
+
+    # 型号分布单独一行:它回答的是"这份清单里有几台是能叫出名字的设备"。
+    # devices_identified 由 inventory.py 计数(纯 CDN 不算),这里只补类别分布。
+    identified = inventory.get("devices_identified") or 0
+    categories: Dict[str, int] = {}
+    for row in rows:
+        device = _as_dict(row.get("device"))
+        if not (device.get("vendor") or device.get("model")):
+            continue
+        name = str(device.get("category") or "未知")
+        categories[name] = categories.get(name, 0) + 1
+    if identified:
+        dist = " / ".join(
+            f"{name} {count}"
+            for name, count in sorted(categories.items(), key=lambda item: (-item[1], item[0]))
+        )
+        line = f"识别到型号: {_fmt_int(identified)} 台" + (f"(其中 {dist})" if dist else "")
+        print("  " + p(line, "cyan"))
+    else:
+        print("  " + p("识别到型号: 0 台(没有任何主机给出厂商/型号证据)", "dim"))
+
+    if inventory.get("note"):
+        # 英文的覆盖度说明(截断 / 解析预算),与 probe_note 同调性:
+        # 它是"这份清单有多可信"的唯一一句话,不能只留在 json 里。
+        print("  " + p(inventory["note"], "dim"))
+
+
+def _print_whois(whois: Dict[str, Any], p: _Painter) -> None:
+    """域名注册信息(RDAP / WHOIS,1.1.9)。
+
+    只打四行:注册商 / 到期 / 剩余天数 / 来源。到期日是这一层里唯一**每天都在
+    变坏**的数字(域名过期比任何服务器漏洞都更致命),所以负数必须染红。
+    """
+    if not whois:
+        return
+
+    _section("域名注册", p)
+    _kv("注册商", whois.get("registrar") or "-", p)
+    _kv("到期", whois.get("expires") or "-", p)
+    days = whois.get("expires_in_days")
+    if days is None:
+        _kv("剩余天数", "-", p)
+    elif days < 0:
+        # 保留负数的原义:"已过期 3 天"和"今天到期"是两件不同的事
+        _kv("剩余天数", f"已过期 {-days} 天", p, "critical")
+    elif days <= 30:
+        _kv("剩余天数", f"{days} 天", p, "warn")
+    else:
+        _kv("剩余天数", f"{days} 天", p)
+    source = str(whois.get("source") or "")
+    _kv("来源", source or "-", p, "dim")
+    if source == "none":
+        # 查不到**不是**"没有注册信息":RDAP 和 WHOIS 都失败时读者必须能看到
+        # 失败原因,否则会以为这个域干净到连注册商都没有。
+        print(
+            "  "
+            + p(
+                f"查询失败:{whois.get('error') or 'RDAP 与 WHOIS 都没有返回可用字段'}",
+                "yellow",
+            )
+        )
+
+
+def _print_dns_depth(dns: Dict[str, Any], p: _Painter) -> None:
+    """DNS 深度(1.1.9):SRV / DNSSEC / 邮件服务商 / DNS 托管商 / SaaS 令牌 / PTR。
+
+    这几项几乎都是同一次查询里顺带问出来的,但后果不小:自建 SIP 记录往往连着
+    一台没人看管的 PBX;NS 托管商决定了改一条记录要去谁家后台;TXT 里的域校验
+    令牌是"这家组织确实在用这个 SaaS"的直接证据。空值不打印 —— 这里的"没有"
+    只意味着没配置/没查到,写一行空的除了让输出更长没有任何信息量。
+    """
+    if not dns:
+        return
+
+    def emit(label: str, text: str, level: str = "") -> None:
+        print(f"  {label:<8} {p(text, level) if level else text}")
+
+    srv = [str(item) for item in (dns.get("srv") or []) if item]
+    for index, value in enumerate(srv[:6]):
+        emit("SRV" if index == 0 else "", value)
+    dnssec = str(dns.get("dnssec") or "")
+    if dnssec == "signed":
+        emit("DNSSEC", "signed(已启用)", "green")
+    elif dnssec == "unsigned":
+        emit("DNSSEC", "unsigned(未启用)")
+    elif dnssec == "unknown":
+        # unknown 不是"没启用":一次解析器抽风就会把它写成那个结论,而运维
+        # 会照着它去关掉一个其实已经配好的 DNSSEC。措辞必须留着。
+        emit("DNSSEC", "unknown(没查到,不等于未启用)", "yellow")
+    if dns.get("mail_provider"):
+        emit("邮件服务商", str(dns["mail_provider"]))
+    if dns.get("ns_provider"):
+        emit("DNS 托管商", str(dns["ns_provider"]))
+    saas = [str(item) for item in (dns.get("saas") or []) if item]
+    if saas:
+        emit("SaaS 令牌", "、".join(saas[:10]))
+    ptr = [str(item) for item in (dns.get("ptr") or []) if item]
+    if ptr:
+        emit("反解(PTR)", "、".join(ptr[:6]))
 
 
 # ==================== 子命令 ====================
@@ -1010,7 +1245,11 @@ def _do_scan(args: argparse.Namespace) -> int:
             )
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            # newline="" 必须写:csv 模块自己产出 `\r\n` 行尾,而文本模式默认会把
+            # `\n` 再翻译成 `\r\n`,于是每一行后面多出一个空行(实测 5005 行的 CSV
+            # 落盘成 10010 行)。`csv.reader` 与 pandas 都会把它读成"隔一行是空记录"。
+            # 三个格式都用 newline="":导出文件应当与 render() 产出的内容逐字节一致。
+            path.write_text(content, encoding="utf-8", newline="")
         except OSError as exc:
             print(f"error: cannot write {path}: {exc}", file=sys.stderr)
             return EXIT_ERROR
@@ -1260,6 +1499,9 @@ def _do_dns(args: argparse.Namespace) -> int:
     # 单独一行,否则只有一行 "MX 0 ." 时没人看得懂那个点是什么意思
     if getattr(intel, "null_mx", False):
         print(p("  Null MX:该域声明不接收邮件(RFC 7505)", "dim"))
+    # 深度项单独打印:它们在这里是"顺手多问了几句"的结果,和上面的记录同源,
+    # 但更新的字段(1.1.9 之前没有这些键)在旧版本里是空的,不能假设存在。
+    _print_dns_depth(intel.model_dump(), p)
     return EXIT_OK
 
 

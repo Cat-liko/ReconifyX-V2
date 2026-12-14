@@ -30,6 +30,11 @@ EXPORT_FORMATS = {
 }
 
 # CSV 列顺序:先身份(host/ip),再存活证据,再风险信号,最后来源
+#
+# 1.1.9 的深度情报列**只能追加在末尾**:这张表已经有人用
+# `cut -d, -f1-5` / pandas `usecols=[0,1,2]` 这类按列位置解析的方式消费了,
+# 往中间插一列等于悄悄改掉所有下游脚本的意思。所以 `in_assets` 之后才是
+# 资产清单那一组列,而老版本导出的行在新代码下仍然落在同样的位置上。
 _CSV_COLUMNS = [
     "host",
     "ip",
@@ -51,7 +56,35 @@ _CSV_COLUMNS = [
     "email_risk",
     "in_subdomains",
     "in_assets",
+    # ---- 资产清单(1.1.9 追加,位置固定,勿再前移)----
+    "status",
+    "cname",
+    "ips",
+    "device_vendor",
+    "device_model",
+    "device_category",
+    "device_confidence",
+    "device_note",
+    "asn",
+    "asn_name",
+    "country",
+    "cloud",
+    "ptr",
+    "tech",
+    "roles",
+    "sources",
+    "services",
 ]
+
+#: 一格里最多列几条服务横幅。全塞进去(某些主机 40+ 端口)在 Excel 里就没法看了,
+#: 而 CSV 的价值恰恰是"能一眼扫过"。完整列表在 json 的 inventory.rows[].services。
+_BANNER_CELL_MAX = 6
+
+#: Markdown 各段的明细上限。报告给人"扫一眼",完整数据在 json/csv —— 这个分工
+#: 从 1.1.0 起就是这份文件的既定口径,新加的三张表沿用同一套数字。
+_MD_INVENTORY_ROWS = 60
+_MD_DEVICE_ROWS = 30
+_MD_IP_INTEL_ROWS = 25
 
 
 def _md_cell(value: Any) -> str:
@@ -61,6 +94,71 @@ def _md_cell(value: Any) -> str:
 
 def _limit(items: List[Any], n: int) -> List[Any]:
     return items[:n]
+
+
+def _as_dict(value: Any) -> Dict[str, Any]:
+    """把"应该是 dict"的字段收敛成 dict。
+
+    为什么值得有:导出层的输入是**落盘的旧 JSON**,不是当轮 Pydantic 对象。
+    1.1.8 及更早的文件里 `inventory` / `whois` 根本不存在(读到的是 None),
+    而手改过的、或半次写入残留的文件里它们可能是别的类型。渲染器不能因此抛异常 ——
+    导出一份三个月前的报告是常规操作,不是边界情况。
+    """
+    return value if isinstance(value, dict) else {}
+
+
+def _str_list(value: Any) -> List[str]:
+    """标量 / 列表 → 字符串列表。老 payload 里这些键可能是 None,也可能压根没有。"""
+    if not value:
+        return []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value if item not in (None, "")]
+    return [str(value)]
+
+
+def _join(value: Any) -> str:
+    return ",".join(_str_list(value))
+
+
+def _ip_intel_map(result: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """把 IP 画像索引成 ``{ip: intel}``。
+
+    唯一的落点是 ``result["inventory"]["ip_intel"]``(1.1.9 起由 Inventory 带着走):
+    它按 IP 索引,不挂在任何一台主机上 —— 一台主机解析到多个 IP 时共用同一份画像。
+    读不到就是空字典:1.1.8 的结果里没有这个键,此时 asn/country/cloud/ptr 那几列
+    留空、Markdown 的「IP 画像」段不出现,而不是渲染失败。
+    """
+    raw = _as_dict(_as_dict(result.get("inventory")).get("ip_intel"))
+    index: Dict[str, Dict[str, Any]] = {}
+    for ip, intel in raw.items():
+        entry = _as_dict(intel)
+        if entry:
+            index[str(entry.get("ip") or ip)] = entry
+    return index
+
+
+def _service_line(banner: Any) -> str:
+    """一条服务横幅 → ``22/ssh:OpenSSH 8.2``。
+
+    产品和版本都可能为空(只抓到端口、或者横幅里只有服务名):那时只留
+    ``端口/服务``,而不是拼出 ``22/ssh:`` 这种没人能读的半截东西。
+    """
+    entry = _as_dict(banner)
+    if not entry:
+        return ""
+    service = str(entry.get("service") or "?")
+    port = entry.get("port")
+    label = f"{port}/{service}" if port is not None else service
+    detail = " ".join(
+        part for part in (str(entry.get("product") or "").strip(), str(entry.get("version") or "").strip()) if part
+    )
+    return f"{label}:{detail}" if detail else label
+
+
+def _services_cell(services: Any) -> str:
+    """服务横幅列表 → ``22/ssh:OpenSSH 8.2; 3306/mysql:5.7.33``(最多 6 项)。"""
+    lines = [line for line in (_service_line(item) for item in (services or [])) if line]
+    return "; ".join(lines[:_BANNER_CELL_MAX])
 
 
 # ==================== JSON ====================
@@ -169,6 +267,52 @@ def render_csv(payload: Dict[str, Any]) -> str:
         row["host"] = row["host"] or primary["domain"]
         row["email_risk"] = primary.get("risk_level", "")
 
+    # 6) 资产清单(1.1.9)。它排在最后,因为前五段是**原始证据**,而这一段是
+    #    inventory.py 把名字 / IP / 端口 / HTTP / 型号 join 之后的合并视图:
+    #    同一个 host 落到已有行上(下游按 host 读,没理由多出重复行)。
+    #    段序也不能提前 —— "这一行来自哪张表"是靠 in_subdomains / in_assets
+    #    这些标记列回答的,而它们由上面的段落填写。
+    inventory = _as_dict(result.get("inventory"))
+    intel_by_ip = _ip_intel_map(result)
+    for asset in inventory.get("rows") or []:
+        entry = _as_dict(asset)
+        host = str(entry.get("host") or "")
+        if not host:
+            continue
+        row = row_for(host)
+        row["host"] = row["host"] or host
+        row["status"] = entry.get("status") or ""
+        row["cname"] = _join(entry.get("cname"))
+        ips = _str_list(entry.get("ips"))
+        row["ips"] = ",".join(ips)
+        device = _as_dict(entry.get("device"))
+        if device:
+            row["device_vendor"] = device.get("vendor") or ""
+            row["device_model"] = device.get("model") or ""
+            row["device_category"] = device.get("category") or ""
+            row["device_confidence"] = device.get("confidence") or ""
+        else:
+            # 没识别出型号时,"为什么"写在**独立的一列**(device_note)里,不写进形状列。
+            #
+            # 这版一开始把 `未识别:<原因>` 塞进 device_model,于是任何
+            # `COUNTIF(device_model<>"")` 的下游统计都会把"没型号"的算成"有型号"。
+            # 一列同时承载"型号"和"原因",机器就没法只按型号聚合了。
+            # 但空白也不能留:空白会被读成"漏采",所以原因必须出现在某处。
+            row["device_note"] = str(entry.get("device_note") or "")
+        # IP 画像只取第一个 IP:一列里塞多个 IP 的 ASN 会变成一坨 JSON,
+        # 而 Excel 里看的人只想知道"这台机器大致在谁家、在哪个国家"。
+        intel = intel_by_ip.get(ips[0]) if ips else None
+        if intel:
+            row["asn"] = intel.get("asn") or ""
+            row["asn_name"] = intel.get("asn_name") or ""
+            row["country"] = intel.get("country") or ""
+            row["cloud"] = intel.get("cloud") or ""
+            row["ptr"] = _join(intel.get("ptr"))
+        row["tech"] = _join(entry.get("tech"))
+        row["roles"] = _join(entry.get("roles"))
+        row["sources"] = _join(entry.get("sources"))
+        row["services"] = _services_cell(entry.get("services"))
+
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=_CSV_COLUMNS, extrasaction="ignore")
     writer.writeheader()
@@ -181,12 +325,52 @@ def render_csv(payload: Dict[str, Any]) -> str:
 # ==================== Markdown ====================
 
 
+def _ip_sort_key(ip: str) -> tuple:
+    """按数值排 IPv4(纯字符串排序会把 10.0.0.1 排到 9.0.0.1 前面)。
+
+    IPv6 不解析:它在报告里是少数,而且这里只需要一个稳定顺序 ——
+    为它引入 ipaddress 的失败分支不值得。
+    """
+    parts = ip.split(".")
+    if len(parts) == 4:
+        try:
+            return (0, tuple(int(part) for part in parts), "")
+        except ValueError:
+            pass
+    return (1, (), ip)
+
+
+def _devices_without_model_reasons(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+    """没有型号的主机**为什么**没有 —— 按 device_note 聚合计数。
+
+    只列一行"未识别"而不给原因,读者会去查一遍才发现"它们全在 CDN 后面"
+    (那本来就是这个工具该告诉我它的)。按出现次数排序,只展示前几条。
+    """
+    reasons: Dict[str, int] = {}
+    for row in rows:
+        device = _as_dict(row.get("device"))
+        if device.get("vendor") or device.get("model"):
+            continue
+        note = str(row.get("device_note") or "").strip() or "未给出未识别原因"
+        reasons[note] = reasons.get(note, 0) + 1
+    return reasons
+
+
+def _reason_line(reasons: Dict[str, int], limit: int = 3) -> str:
+    ordered = sorted(reasons.items(), key=lambda item: (-item[1], item[0]))
+    shown = "、".join(f"{note} ×{count}" for note, count in ordered[:limit])
+    if len(ordered) > limit:
+        shown += " 等"
+    return f"未识别型号 {sum(reasons.values())} 台:{shown}"
+
+
 def render_markdown(payload: Dict[str, Any]) -> str:
     """人读报告。刻意限制明细条数:报告是给人"扫一眼"的,完整数据在 json/csv 里。"""
     result: Dict[str, Any] = payload.get("result") or {}
     info = payload.get("info") or {}
     domain = payload.get("domain") or info.get("domain") or "unknown"
     plan = payload.get("plan") or info.get("plan") or "?"
+    inventory = _as_dict(result.get("inventory"))
     lines: List[str] = []
 
     lines.append(f"# ReconifyX 扫描报告 — `{domain}`")
@@ -258,6 +442,20 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     lines.append(f"| IP 资产 | {result.get('total_assets', 0)} |")
     if "total_live" in result:
         lines.append(f"| 存活主机 | {result.get('total_live', 0)} |")
+    # 1.1.9 的两行只在**这一轮真的算了清单**时出现:1.1.8 的老结果没有 inventory,
+    # 凭空多出两行 "资产清单 0 / 识别到型号 0" 会被读成"扫了但没有资产",
+    # 而真相是"这个版本还没有清单这一层"。老报告的字节级回归靠这个判断保住。
+    if inventory:
+        rows_total = len(inventory.get("rows") or [])
+        # `or 0`:手改过 / 半次写入的 json 里这些计数可能是 null,而 "None 台"
+        # 会让整张概览表失去可信度。
+        cell = f"{inventory.get('total') or 0} 台"
+        if inventory.get("truncated"):
+            # 截断时两个数字都要给:只有 total 会让人以为明细也是全的,
+            # 只有行数会让人以为总共就这么多主机。
+            cell += f"(已截断,共 {rows_total} 行明细)"
+        lines.append(f"| 资产清单 | {cell} |")
+        lines.append(f"| 识别到型号 | {inventory.get('devices_identified') or 0} |")
     takeover = result.get("takeover") or {}
     if takeover:
         lines.append(f"| 可接管子域(高危) | {takeover.get('vulnerable_count', 0)} |")
@@ -283,6 +481,52 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             )
         lines.append("")
 
+    # ---- 域名注册(WHOIS / RDAP,1.1.9)----
+    #
+    # 放在 DNS 之前:它回答的是"这个域是谁的、还能用多久",而到期日是这个工具里
+    # 唯一一个**每天都在倒计时**的指标 —— 域名过期比任何服务器漏洞都更致命。
+    # source == "none"(RDAP 与 WHOIS 都没给出可用字段)**不跳过**:查询失败本身
+    # 就是要给读者看的信息,静默省略会让人以为"没有注册信息这回事"。
+    whois = _as_dict(result.get("whois"))
+    if whois:
+        lines.append("## 域名注册(WHOIS)")
+        lines.append("")
+        lines.append("| 项目 | 值 |")
+        lines.append("|---|---|")
+        # 这六项**空值也照写**(用 "-"):它们有"查了但没有"和"压根没查"两种语义,
+        # 而 schema 用 source 区分这两者 —— 少写一行就少一条证据。
+        for label, key in (
+            ("注册商", "registrar"),
+            ("注册人", "registrant"),
+            ("创建", "created"),
+            ("到期", "expires"),
+        ):
+            lines.append(f"| {label} | {_md_cell(whois.get(key)) or '-'} |")
+        days = whois.get("expires_in_days")
+        if days is None:
+            lines.append("| 距到期天数 | - |")
+        elif days < 0:
+            # 负数保留原义(不要 clamp 成 0):"已过期 3 天"和"今天到期"是两件事
+            lines.append(f"| 距到期天数 | **已过期**(过期 {-days} 天) |")
+        else:
+            lines.append(f"| 距到期天数 | {days} 天 |")
+        statuses = _str_list(whois.get("statuses"))
+        if statuses:
+            lines.append(f"| 状态 | {_md_cell(', '.join(statuses))} |")
+        nameservers = _str_list(whois.get("nameservers"))
+        if nameservers:
+            lines.append(f"| NS | {_md_cell(', '.join(nameservers))} |")
+        source = str(whois.get("source") or "")
+        lines.append(f"| 数据来源 | {_md_cell(source) or '-'} |")
+        if whois.get("abuse_email"):
+            lines.append(f"| 滥用举报 | {_md_cell(whois['abuse_email'])} |")
+        if whois.get("note"):
+            lines.append(f"| 备注 | {_md_cell(whois['note'])} |")
+        if source == "none":
+            reason = whois.get("error") or "RDAP 与 WHOIS 都没有返回可用字段"
+            lines.append(f"| 查询失败 | {_md_cell(reason)} |")
+        lines.append("")
+
     # ---- DNS ----
     dns = result.get("dns") or {}
     if dns:
@@ -304,6 +548,44 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         for value in _limit(list(dns.get("txt") or []), 10):
             lines.append(f"| TXT | `{_md_cell(value)}` |"
                          )
+        lines.append("")
+
+    # ---- DNS 深度(1.1.9,同一次查询里顺带问的)----
+    #
+    # 这一段的每一项都是"零成本但能直接画出对方 IT 栈"的推断:自建 SIP 说明有台
+    # 没人看管的 PBX,NS 指向 Cloudflare 说明改记录得去别人家后台,TXT 里的
+    # Zoom/Docusign 令牌说明这家组织确实在用那些 SaaS。空值一律不写行 ——
+    # 与上面 WHOIS 段相反:这里缺一项只说明"没配置/没查到",没有"查了没有"的语义。
+    deep_rows: List[tuple[str, str]] = []
+    srv = _str_list(dns.get("srv"))
+    if srv:
+        for value in _limit(srv, 6):
+            deep_rows.append(("SRV", _md_cell(value)))
+    dnssec = str(dns.get("dnssec") or "")
+    if dnssec:
+        cell = dnssec
+        if dnssec == "unknown":
+            # 单独解释:unknown 是"没查到",不是"没启用"。少这一句,一次解析器
+            # 抽风就会被读成"这个域没做 DNSSEC"。
+            cell = "unknown(没查到,不等于未启用)"
+        deep_rows.append(("DNSSEC", cell))
+    if dns.get("mail_provider"):
+        deep_rows.append(("邮件服务商", _md_cell(dns["mail_provider"])))
+    if dns.get("ns_provider"):
+        deep_rows.append(("DNS 托管商", _md_cell(dns["ns_provider"])))
+    saas = _str_list(dns.get("saas"))
+    if saas:
+        deep_rows.append(("SaaS 令牌", _md_cell("、".join(_limit(saas, 12)))))
+    dns_ptr = _str_list(dns.get("ptr"))
+    if dns_ptr:
+        deep_rows.append(("反解(PTR)", _md_cell("、".join(_limit(dns_ptr, 6)))))
+    if deep_rows:
+        lines.append("## DNS 深度")
+        lines.append("")
+        lines.append("| 项目 | 值 |")
+        lines.append("|---|---|")
+        for label, cell in deep_rows:
+            lines.append(f"| {label} | {cell} |")
         lines.append("")
 
     # ---- 接管 ----
@@ -352,6 +634,123 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         if len(live) > 50:
             lines.append("")
             lines.append(f"*(其余 {len(live) - 50} 条见 CSV / JSON 导出)*")
+        lines.append("")
+
+    # ---- 资产清单(1.1.9 的主产出)----
+    #
+    # 这一段是整份报告里唯一"一行就是一台机器"的表:前面几段各回答一个问题
+    # (名字 / IP / 存活),而这里把答案并到一起。它排在三张原始表之后 ——
+    # 先看证据,再看结论。
+    inv_rows = [_as_dict(row) for row in (inventory.get("rows") or []) if isinstance(row, dict)]
+    if inventory:
+        lines.append("## 资产清单")
+        lines.append("")
+        if inv_rows:
+            lines.append("| 主机 | IP | 端口 | 型号 | 类别 | 标题/Server | 角色 |")
+            lines.append("|---|---|---|---|---|---|---|")
+            for row in _limit(inv_rows, _MD_INVENTORY_ROWS):
+                device = _as_dict(row.get("device"))
+                model = " ".join(
+                    part
+                    for part in (str(device.get("vendor") or ""), str(device.get("model") or ""))
+                    if part
+                )
+                http = _as_dict(row.get("http"))
+                title = str(http.get("title") or http.get("server") or "")
+                lines.append(
+                    f"| `{_md_cell(row.get('host'))}` "
+                    f"| {_md_cell(', '.join(_str_list(row.get('ips')))) or '-'} "
+                    f"| {_md_cell(', '.join(str(p) for p in (row.get('ports') or []))) or '-'} "
+                    f"| {_md_cell(model) or '-'} "
+                    f"| {_md_cell(device.get('category')) or '-'} "
+                    f"| {_md_cell(title) or '-'} "
+                    f"| {_md_cell(', '.join(_str_list(row.get('roles')))) or '-'} |"
+                )
+        else:
+            lines.append("*本轮没有可展示的主机(清单为空)。*")
+        # 清单自己也可能被 INVENTORY_MAX_ROWS 截断,和"报告只列前 60 行"是两件事,
+        # 必须分别说清楚:一个说"这里只展示一部分",另一个说"数据本身只有一部分"。
+        parts: List[str] = []
+        if inventory.get("truncated"):
+            parts.append(f"清单本身已截断(全量 {inventory.get('total') or 0} 台)")
+        if len(inv_rows) > _MD_INVENTORY_ROWS:
+            parts.append(f"仅显示前 {_MD_INVENTORY_ROWS} 行 / 共 {len(inv_rows)} 行")
+        if parts:
+            lines.append("")
+            lines.append("> " + ",".join(parts + ["完整数据见 json/csv"]))
+        if inventory.get("note"):
+            # inventory.note 是英文的覆盖度说明(截断 / 解析预算),和 probe_note 同调性:
+            # 它是"这份清单有多可信"的唯一一句话,不能只留在 json 里。
+            lines.append("")
+            lines.append(f"> {_md_cell(inventory['note'])}")
+        lines.append("")
+
+    # ---- 主机型号 / 设备 ----
+    #
+    # 这一段刻意**永远出现**(只要有 inventory):一份"型号全空"的清单不给解释,
+    # 读者会以为功能坏了;而真相通常是"这些主机都在 CDN 后面"或"没有开放端口证据"。
+    # 理由来自 device_note,由 inventory.py 在组装时写好。
+    if inventory:
+        lines.append("## 主机型号 / 设备")
+        lines.append("")
+        identified = [
+            row
+            for row in inv_rows
+            if _as_dict(row.get("device")).get("vendor") or _as_dict(row.get("device")).get("model")
+        ]
+        if identified:
+            lines.append("| 主机 | 厂商 | 型号 | 类别 | 置信度 |")
+            lines.append("|---|---|---|---|---|")
+            for row in _limit(identified, _MD_DEVICE_ROWS):
+                device = _as_dict(row.get("device"))
+                lines.append(
+                    f"| `{_md_cell(row.get('host'))}` "
+                    f"| {_md_cell(device.get('vendor')) or '-'} "
+                    f"| {_md_cell(device.get('model')) or '-'} "
+                    f"| {_md_cell(device.get('category')) or '-'} "
+                    f"| {_md_cell(device.get('confidence')) or '-'} |"
+                )
+            if len(identified) > _MD_DEVICE_ROWS:
+                lines.append("")
+                lines.append(
+                    f"> 仅显示前 {_MD_DEVICE_ROWS} 行 / 共 {len(identified)} 行,完整数据见 json/csv"
+                )
+        else:
+            lines.append("*本轮没有任何主机给出厂商/型号证据。*")
+        reasons = _devices_without_model_reasons(inv_rows)
+        if reasons:
+            lines.append("")
+            lines.append(_reason_line(reasons))
+        lines.append("")
+        lines.append("> 型号由 SNMP/CPE/横幅/响应头推断,置信度 low 的行仅供参考。")
+        lines.append("")
+
+    # ---- IP 画像 ----
+    #
+    # 数据来自 Team Cymru(ASN/国家)与 Shodan InternetDB(端口)。后者是**别人**
+    # 扫到的结果,措辞必须写清楚:它不是本次扫描的结论,只是"这个 IP 上曾有这些端口"。
+    intel_by_ip = _ip_intel_map(result)
+    if intel_by_ip:
+        lines.append("## IP 画像")
+        lines.append("")
+        lines.append("| IP | ASN | 国家 | 云/CDN | PTR | 第三方端口 |")
+        lines.append("|---|---|---|---|---|---|")
+        ordered_ips = sorted(intel_by_ip, key=_ip_sort_key)
+        for ip in _limit(ordered_ips, _MD_IP_INTEL_ROWS):
+            intel = intel_by_ip[ip]
+            ports = ",".join(str(port) for port in (intel.get("internetdb_ports") or []))
+            lines.append(
+                f"| `{_md_cell(ip)}` | {_md_cell(intel.get('asn')) or '-'} "
+                f"| {_md_cell(intel.get('country')) or '-'} "
+                f"| {_md_cell(intel.get('cloud')) or '-'} "
+                f"| {_md_cell(', '.join(_str_list(intel.get('ptr')))) or '-'} "
+                f"| {_md_cell(ports) or '-'} |"
+            )
+        lines.append("")
+        notes = ["第三方端口来自 Shodan InternetDB,非本次扫描结果"]
+        if len(ordered_ips) > _MD_IP_INTEL_ROWS:
+            notes.append(f"仅显示前 {_MD_IP_INTEL_ROWS} 个 IP / 共 {len(ordered_ips)} 个")
+        lines.append("> " + ",".join(notes))
         lines.append("")
 
     # ---- 邮件 ----

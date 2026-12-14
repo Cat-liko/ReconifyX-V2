@@ -5,7 +5,9 @@
 **Local, self-hosted attack surface management (ASM).** Give it one domain and a single
 scan returns subdomains, live assets, TLS certificate and security-header intel, SPF/DMARC
 spoofing risk, subdomain-takeover risk, a weighted risk score, and a diff against the
-previous scan of the same domain.
+previous scan of the same domain. Since 1.1.9 it also returns an **inventory**: one row per
+host, joining its names, IPs, ports, HTTP evidence, device model, IP ownership and domain
+registration.
 
 ```bash
 pip install -r requirements.txt
@@ -18,7 +20,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-284%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1559%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -58,9 +60,15 @@ result instead of pretending the scan finished.
 
 | Plan | What it does | Additional output |
 |---|---|---|
-| **Basic** | Passive subdomain discovery (Certificate Transparency + optional FOFA) + DNS intel | Subdomains, IP assets, A/AAAA/NS/MX/TXT/CAA/SOA |
-| **Pro** | Basic + high-concurrency HTTP liveness probing + TLS certificates + security headers + domain-wide SPF/DMARC audit | Live assets, certificate validity/trust chain, missing security headers, spoofable mail domains |
-| **Ultra** | Pro + subdomain takeover detection (CNAME × dangling-page fingerprint, two signals) | High/Low confidence takeover verdicts |
+| **Basic** | Passive subdomain discovery (Certificate Transparency + optional FOFA) + DNS intel | Subdomains, IP assets, A/AAAA/NS/MX/TXT/CAA/SOA; **asset inventory (names / IPs / ports / provenance), IP intel (ASN / country / PTR / cloud), domain registration (RDAP/WHOIS), DNS depth (SRV / DNSSEC / mail & DNS providers / SaaS tokens)** (1.1.9) |
+| **Pro** | Basic + high-concurrency HTTP liveness probing + TLS certificates + security headers + domain-wide SPF/DMARC audit | Live assets, certificate validity/trust chain, missing security headers, spoofable mail domains; **probes narrowed to hosts that resolve, service banners, host device models (inferred, with confidence and evidence), home-grown tech fingerprints** (1.1.9) |
+| **Ultra** | Pro + subdomain takeover detection (CNAME × dangling-page fingerprint, two signals) | High/Low confidence takeover verdicts (same depth layer as Pro) |
+
+**Device models only appear in Pro/Ultra**, and only behind the active-probing gate
+(below): Basic is passive, so it has no banner or SNMP evidence, and every row says *why*
+it has no model (no IP resolved / behind a CDN / no open-port evidence). That is a
+deliberate boundary, not a gap — the model is inferred, and without evidence there should
+be no conclusion.
 
 Every plan additionally produces a **risk ledger** (0–100 weighted score + A–F grade +
 findings aggregated by severity), and Pro/Ultra results can be **diffed** against the
@@ -140,6 +148,98 @@ Design highlights (see `docs/ADAPTERS.md`):
 - **passive DNS memory** - a local SQLite of every hostname ever seen for a domain, so an
   upstream outage is never misread as "900 assets disappeared";
 - **a testable invariant** - with `ADAPTERS_ENABLED=false` the output is byte-identical to 1.0.
+
+## 1.1.9: an inventory — one row per host
+
+Until 1.1.8 the output came from three unconnected channels: the subdomain list said *which
+names exist*, the IP assets said *which machines exist*, and live assets said *which HTTP
+endpoints answered*. Joining the three was left to the human brain, and the join is the
+thing users actually wanted: "what is this machine, whose is it, what runs on it".
+
+1.1.9 joins them into one row per host and stacks three new kinds of evidence on top. Each
+one is marked with whether it **touches the target**:
+
+| Output | Answers | Comes from | Touches the target? |
+|---|---|---|---|
+| **Inventory** `inventory` | one row per host: names / IPs / ports / HTTP / model / roles / provenance | the join above (pure CPU) | no |
+| **Device model** `device` | vendor / model / category / **confidence** / **evidence** | SNMP sysDescr, hardware CPE, SSH banners, Server header, TLS, port combination | **yes** (banners + SNMP) |
+| **IP intel** `ip_intel` | whose IP is this: ASN / netblock / country / PTR / cloud or CDN | Team Cymru DNS, PTR, Shodan InternetDB | no |
+| **Domain registration** `whois` | who owns the domain, and **how long it stays owned** | IANA RDAP bootstrap → registry RDAP, WHOIS:43 as fallback | no |
+| **DNS depth** `dns.*` | the organisation's IT stack: self-hosted services / DNSSEC / mail & DNS providers / SaaS in use | the same DNS query (10 record types concurrently) | no |
+
+### The most important line of the inventory is not a table row
+
+`total` and `rows` are always reported together: `rows` is capped by `INVENTORY_MAX_ROWS`
+(default 800), and truncation sets `truncated` plus a note. The four states are counted
+separately and add up to `total`: `resolved` (an IP was found) / `unresolved` (queried, no
+address) / `nxdomain` (does not exist) / `unchecked` (not queried this round — budget or
+quota ran out). **`unchecked` must never read as `unresolved`**: one means "we did not
+look", the other means "the asset is gone", and they call for opposite responses. Merged
+together, "the budget ran out" looks exactly like "the assets disappeared".
+
+That matters because of a measured number: of example.com's 5503 subdomains, only 3 resolve
+to an IP. A per-name list overstates your exposure; a per-host list does not. Rows are
+ordered by evidence density (model > HTTP > IP > ports > roles) rather than alphabetically —
+a human only sees the first screen, and alphabetical order mixes thousands of name-only
+leftovers into it.
+
+### A model is an inference, so it carries confidence and evidence
+
+`confidence` has three tiers and is decided by the **strongest single piece of evidence**;
+weak signals never vote their way up:
+
+- `high`: SNMP sysDescr, hardware CPE (`cpe:/h:`), vendor-specific SSH banner
+  (`SSH-2.0-ROS` → MikroTik);
+- `medium`: Server header, page title, certificate CN/O, ASN;
+- `low`: port combination only — **enough for a category, never for a vendor**.
+
+With no evidence the whole `device` object is `null`, not a `vendor=unknown` shell; every
+row without a model carries a `device_note` saying why ("behind a CDN/cloud IP, model not
+visible" / "no open-port evidence" / "not resolved in this round"). That is more useful than
+a column of "unknown", which people simply switch off.
+
+**A CDN edge is not a cloud VM.** The former (Cloudflare / Akamai / Fastly ...) means the
+origin is hidden behind it, and "no model visible" is itself the finding; the latter (AWS /
+Linode / Alibaba Cloud ECS ...) is the customer's own machine, where a missing model only
+means we did not get far enough. Conflating them has a concrete cost: measured,
+`scanme.nmap.org` sits on Linode, and an early build reported its model as "Linode". Now the
+cloud vendor is kept only as IP ownership plus one evidence line — **never as a model**.
+
+### Probe targets narrowed: 5503 → 3
+
+1.1.8 measured: of example.com's 5503 subdomains only 3 resolve to an IP, yet probing still
+opened a connection to 1000 targets (the default `PRO_MAX_PROBE_TARGETS` cap) — 79.8 s for
+0 results. Those 79.8 s were not "a slow network"; they were TCP handshakes with hosts that
+do not exist. Since 1.1.9 the home-grown prober only targets hosts that resolved in this
+round (1.1.8 had already applied that rule to the external tools; the built-in prober had
+not caught up). When nothing in the inventory resolved, the full list is used again —
+filtering by resolution when resolution itself failed turns the whole active stage into a
+no-op while the report just says "0 live". The report states "N names were not probed
+because they have no A record" separately from the cap truncation.
+
+### Switches and the authorisation gate
+
+```bash
+DEEP_SCAN_ENABLED=true        # master switch. false = output identical to 1.1.8 (four tables)
+DEEP_IP_INTEL_ENABLED=true    # does not touch the target: Team Cymru / Shodan InternetDB
+DEEP_WHOIS_ENABLED=true       # does not touch the target: RDAP / WHOIS:43
+DEEP_BANNER_ENABLED=true      # touches the target: TCP banner + one SNMP query, still gated
+```
+
+**The half that touches the target goes through the same gate**: banners and SNMP only run
+when this scan is allowed to probe (that is `ADAPTER_ACTIVE_ENABLED=true` *and* you chose
+active probing — under `consent` that is the tick in the scan dialog, under `allowlist` the
+domain must also be on the list). When it is not authorised, not a single packet is sent and
+the inventory `note` says `active depth skipped: ...` instead of pretending it ran. It also
+only touches ports **already known to be open** (from InternetDB / nmap / naabu / FOFA); the
+whitelist deliberately excludes 80/443 (HTTP was already covered by probing), each port is
+connected once, and 0.8 s is spent reading passively before anything is sent.
+
+`DEEP_RDAP_URL` defaults to **empty**: empty means the official IANA bootstrap
+(`data.iana.org/rdap/dns.json`, TLD → each registry's RDAP base). Do not fill in
+`https://rdap.iana.org/domain/{domain}` — IANA's RDAP service only serves TLD objects and
+returns 404 for every real domain; that was a trap found during development. Fill it in only
+for an internal RDAP gateway; `{domain}` and `{tld}` are supported.
 
 ## 1.1.8: brand-side clues, and a faster active stage
 
@@ -267,9 +367,17 @@ are all implemented with the standard library.
 ### WebUI
 
 Open `http://127.0.0.1:8000`. Pick a plan → enter a domain → results are grouped into tabs
-(Overview / Subdomains / Live assets / DNS / Mail audit / Takeover / Certificates & headers
-/ Sources / Diff / Raw JSON). Every table has a filter box, and JSON / CSV / Markdown can
-be exported from the top-right corner.
+(Overview / Subdomains / Live assets / Inventory (1.1.9) / DNS / Mail audit / Takeover /
+Certificates & headers / Sources / Diff / Raw JSON). Every table has a filter box, and
+JSON / CSV / Markdown can be exported from the top-right corner.
+
+The **Inventory** tab is the first place where "one row is one machine": five counters
+(total hosts / resolved to an IP / models identified / hidden behind a CDN / not checked)
+plus a nine-column table (host / status / IPs / ports / device model / category /
+title·Server / roles / provenance). Clicking a row expands that host's detail — IP
+ownership, certificate, service banners, tech fingerprints, and why no model was produced.
+Detail rows are built lazily: expanding a few hundred rows into DOM up front would stall the
+first paint.
 
 Batch mode is supported (one domain per line, capped by `BATCH_MAX_DOMAINS`), as is a
 light/dark theme toggle.
@@ -375,6 +483,12 @@ The common ones:
 | `RESULT_DIR` | `res` | Directory for result JSON files |
 | `ADAPTER_ACTIVE_SCOPE` | `consent` | Active-scan authorisation: `consent` (decided per scan, no list checked) / `allowlist` (static `ADAPTER_ACTIVE_ALLOWLIST`, used for authorisation by that tier only) / `off` (no HTTP/TCP to the target) / `any` (nothing checked, unattended jobs only) |
 | `SHERLOCK_USERNAMES` / `SHERLOCK_SITES` | empty / 16 platforms | Brand-side leads. Empty usernames = derive from the domain (`{domain}` supported); site names must match Sherlock's `data.json` exactly |
+| `DEEP_SCAN_ENABLED` | `true` | Depth-layer master switch (1.1.9). `false` = output identical to 1.1.8: subdomains / IPs / live assets / risk only |
+| `DEEP_IP_INTEL_ENABLED` / `DEEP_WHOIS_ENABLED` | `true` / `true` | The half that **does not touch the target**: IP intel (Team Cymru / InternetDB) and domain registration (RDAP / WHOIS) |
+| `DEEP_BANNER_ENABLED` | `true` | The half that **does touch the target**: TCP service banners + one SNMP query. Still bound by the `ADAPTER_ACTIVE_*` gate (nothing is sent when unauthorised) |
+| `INVENTORY_MAX_RESOLVE` / `INVENTORY_RESOLVE_BUDGET_SECONDS` / `INVENTORY_MAX_ROWS` | `1200` / `8` / `800` | The inventory's three cost gates: how many names to resolve, how long to wait (the rest are marked `unchecked`, not "does not exist"), how many rows to list |
+| `DEEP_MAX_BANNER_HOSTS` / `DEEP_MAX_BANNER_PORTS` / `DEEP_MAX_SNMP_HOSTS` | `40` / `6` / `25` | Active-depth caps. SNMP uses `public`, sends once, never retries and never runs a dictionary |
+| `DEEP_RDAP_URL` | empty | Empty = the official IANA RDAP bootstrap. **Do not set** `rdap.iana.org/domain/{domain}` (TLD objects only; every real domain 404s) |
 
 The full list is in [`app/core/config.py`](app/core/config.py) — every entry carries a
 comment explaining why it exists (in Chinese).
@@ -400,6 +514,12 @@ To judge quickly whether this project is written seriously, these are the places
   the body matches that provider's dangling fingerprint. Single-signal cases land in `Low`
   for human review and do not count toward `vulnerable_count`. A bare `all` in SPF is
   treated as `+all` per RFC 7208 and judged Critical.
+- **Inference kept apart from observation**: the device model is the only field in this
+  output that is **inferred**, so it must carry `evidence` ("which signal said what") and
+  `confidence` (three tiers, decided by the strongest single signal), and returns `null`
+  rather than an empty shell when there is nothing to go on. What third parties saw keeps
+  the fact in the field name (`internetdb_ports`) and in the wording ("candidate" CVEs) and
+  is never mixed into this scan's observations.
 - **Trusted input boundary**: domains pass through `normalize_domain` (they end up in cache
   keys and file names); before writing to disk there is a second round of character
   sanitizing and a directory-containment check; `extra="forbid"` makes the Union
@@ -413,15 +533,19 @@ To judge quickly whether this project is written seriously, these are the places
 ```bash
 python -m pip install -r requirements-dev.txt
 
-python -m pytest -q                  # 284 tests, fully offline
+python -m pytest -q                  # 1559 tests, fully offline
 python -m ruff check .               # ruleset in ruff.toml (deliberately narrow: E/W/F/I)
 python -m pyflakes app launcher.py reconifyx tests
 python -m compileall -q app reconifyx tests launcher.py
 ```
 
 The tests **never touch the network**: the API is driven through `httpx.ASGITransport`,
-HTTP probing runs against a local `asyncio.start_server`, and DNS is stubbed. So CI needs
-no network and never goes red because an upstream flapped.
+HTTP probing runs against a local `asyncio.start_server`, and DNS is stubbed. Since 1.1.9
+the depth layer's four exits (hostname resolution / IP intel / domain registration / banners
+and SNMP) are stubbed by default in `tests/conftest.py` — without that stub any test that
+runs `scan` would query public resolvers and connect to `192.0.2.1` (unroutable, so every
+attempt waits for a timeout). So CI needs no network and never goes red because an upstream
+flapped.
 
 ```bash
 make test        # see Makefile: install / test / lint / run / build-exe / docker-*
@@ -433,7 +557,8 @@ Layout:
 app/
   core/      config domain cache jobs history singleflight metrics guards publicsuffix
   schemas/   every public pydantic model
-  services/  basic dns probe tls headers audit takeover risk diff export
+  services/  basic dns probe tls headers audit takeover risk diff export fingerprint (1.1.9)
+  services/deep/     the 1.1.9 depth layer - resolve ip_intel whois banner device active inventory
   static/    index.html app.js style.css favicon.svg
   main.py    FastAPI app + the three pipelines
 reconifyx/   CLI entry point (scan / dns / serve / version)
@@ -471,7 +596,12 @@ Listing them honestly beats pretending they don't exist:
 4. **Jobs are kept for 10 minutes**: after that `GET /scan/{id}` returns 404; the result
    JSON is already on disk under `res/`.
 5. **No port scanning, no brute force, no exploit packets.** This is passive mapping plus
-   security-configuration auditing, not a vulnerability scanner.
+   security-configuration auditing, not a vulnerability scanner. The 1.1.9 banner grab and
+   SNMP query do connect to the target, but only on ports **already known to be open**
+   (from InternetDB / nmap / naabu / FOFA), once per port, each with its own host and
+   concurrency cap, and behind the same active-probing authorisation gate as probing and
+   takeover body fetches. There is no full port scan — that is naabu's and nmap's job, and
+   doing it again only adds time and alerts.
 
 ## Contributing
 

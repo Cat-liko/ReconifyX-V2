@@ -23,7 +23,7 @@ import json
 import logging
 import math
 import re
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import httpx
 
@@ -364,6 +364,35 @@ def _single_source_fqdns(
     )
 
 
+def _fill_host_sources(
+    source_results: List[SourceResult],
+    domain: str,
+    out: Dict[str, List[str]],
+) -> None:
+    """把"这台主机是哪个源给出的"写进调用方传进来的字典(1.1.9)。
+
+    为什么需要它:资产清单里的每一行都要能回答"这条记录凭什么在这里"。
+    没有来源列,一份 5000 行的清单与一份 30 行的清单看起来一样权威 ——
+    而实际上前者可能有 80% 只来自一个可选源。
+
+    只记 ``ok=True`` 的源(与 `_evidence_ledger` 同一口径),只记通过归属与
+    FQDN 校验的主机(与最终清单同一口径)。冷却/失败的源不参与:
+    "它没被某个源看到"与"那个源这次没跑"是两件事。
+    """
+    for res in source_results:
+        if not getattr(res.health, "ok", False):
+            continue
+        name = str(getattr(res.health, "name", "") or "")
+        if not name:
+            continue
+        for host in res.fqdns:
+            if not _is_valid_fqdn(host, domain):
+                continue
+            bucket = out.setdefault(host, [])
+            if name not in bucket:
+                bucket.append(name)
+
+
 def _human_seconds(seconds: float) -> str:
     """把剩余秒数说成人话。给报告读的不是机器,`3120s` 需要心算。"""
     value = float(seconds or 0)
@@ -566,6 +595,7 @@ async def discover(
     settings: Settings,
     *,
     skip_backbone_sources: bool = False,
+    host_sources: Optional[Dict[str, List[str]]] = None,
 ) -> Tuple[List[str], List[AssetRecord], bool, List[SourceHealth], List[str]]:
     """异步入口:并发聚合免费被动源。
 
@@ -600,6 +630,13 @@ async def discover(
     为什么这个开关必须由调用方决定,而不是在这里自己判断:这里是纯发现逻辑,
     不该知道适配层的存在(否则 `basic.py` 与适配层互相依赖,以后谁都不敢改)。
     判定"谁该供数据"是编排层的职责。
+
+    ``host_sources``(1.1.9 新增,可选,默认 None)
+    -------------------------------------------------
+    传入一个字典,函数会把"每台主机被哪些源给出"填进去(``{host: [源名…]}``)。
+    用**出参**而不是第 6 个返回值,是为了不破坏现有五元组的解包约定 ——
+    改了返回值个数,所有调用方(含测试里的桩)都得跟着改一遍,而收益只是少一次传参。
+    资产清单的"来源"列读的就是它。
 
     ``PASSIVE_EXTRA_SOURCES``(1.1.1 新增,默认 auto)
     ----
@@ -704,6 +741,8 @@ async def discover(
     # 证据强度账本。放在 ``_annotate_unique`` 之后是因为它俩必须用同一批已采纳主机,
     # 否则"独有贡献"与"单源证据"会给出互相矛盾的结论(一个是好事,一个是弱信号)。
     support, backbone_seen = _evidence_ledger(source_results, domain)
+    if host_sources is not None:
+        _fill_host_sources(source_results, domain, host_sources)
     ok_sources = sum(1 for res in source_results if res.health.ok)
     single_source = _single_source_fqdns(
         clean_fqdns, support, backbone_seen, ok_sources

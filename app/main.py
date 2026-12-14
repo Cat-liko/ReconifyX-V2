@@ -89,6 +89,14 @@ from app.services.adapters import pipeline as adapter_pipeline
 from app.services.adapters import preflight as adapter_preflight
 from app.services.adapters import scope as adapter_scope
 
+# 深度情报层(1.1.9)—— 资产清单 / 主机型号 / IP 画像 / 域名注册。
+# 各子模块互不认识,只由本模块编排(见 app/services/deep/__init__.py 的分工说明)。
+from app.services.deep import active as deep_active
+from app.services.deep import inventory as deep_inventory
+from app.services.deep import ip_intel as deep_ip_intel
+from app.services.deep import resolve as deep_resolve
+from app.services.deep import whois as deep_whois
+
 settings = get_settings()
 
 logger = logging.getLogger("reconifyx")
@@ -258,22 +266,291 @@ def _effective_plan(
     return plan_norm, None
 
 
-def _probe_coverage_note(total: int, complete: bool, blocked: str = "") -> str:
+def _probe_coverage_note(
+    total: int, complete: bool, blocked: str = "", filtered: str = ""
+) -> str:
     """探活覆盖度的英文人读说明(始终带上限 cap,截断时给出跳过数)。
 
     ``blocked`` 非空表示**这一轮根本没探活**(未授权 / 主动扫描被关掉)。它必须
     走单独一句,不能落进"Partial coverage"——那会让人以为探了但被 cap 截断,
     于是去调大 cap,而真正该做的是加授权。
+
+    ``filtered``(1.1.9)是"目标清单先被解析结果筛过一遍"的说明。它必须与 cap 分开说:
+    cap 是**我们主动设的上限**,filter 是**这些名字根本指不到一台机器**。
+    两者混成一句,读者只会去调 cap,而真正该调的是 INVENTORY_MAX_RESOLVE。
     """
     if blocked:
         return f"Active probing skipped: {blocked}"
     cap = settings.PRO_MAX_PROBE_TARGETS
     if complete:
-        return f"Full coverage: probed all {total} targets (cap {cap})."
-    return (
-        f"Partial coverage: cap {cap} targets — probed the first {cap} of {total} "
-        f"({total - cap} skipped). Raise the cap or re-query for full coverage."
+        head = f"Full coverage: probed all {total} targets (cap {cap})."
+    else:
+        head = (
+            f"Partial coverage: cap {cap} targets — probed the first {cap} of {total} "
+            f"({total - cap} skipped). Raise the cap or re-query for full coverage."
+        )
+    return f"{head} {filtered}".strip() if filtered else head
+
+
+# ==================== 深度情报编排(1.1.9) ====================
+
+
+def _deep_enabled() -> bool:
+    """深度层总闸。关掉 = 输出与 1.1.8 完全一致(老的四张表)。"""
+    return bool(getattr(settings, "DEEP_SCAN_ENABLED", True))
+
+
+async def _lookup_whois(domain_key: str):
+    """域名注册信息。失败返回 None 而不是抛出 —— 一次 RDAP 超时不该毁掉整次扫描。
+
+    查不到与没查的区别由 `whois.lookup` 自己表达(它会返回 ``source="none"`` 的
+    对象),这里只兜住"连函数都炸了"这种更罕见的情况。
+    """
+    if not _deep_enabled() or not getattr(settings, "DEEP_WHOIS_ENABLED", True):
+        return None
+    try:
+        return await deep_whois.lookup(domain_key, settings)
+    except Exception:  # noqa: BLE001 - 注册信息是增强,不能影响主流程
+        logger.warning("whois lookup failed for %s", domain_key, exc_info=True)
+        return None
+
+
+async def _ip_intel_pass(resolutions: Dict[str, Any], assets: List[Any]) -> Dict[str, Any]:
+    """给 IP 做画像(ASN / 云厂商 / 反解 / Shodan 观测)。
+
+    挑 IP 的顺序有讲究:**先挑"挂的主机名最多"的**。一个 IP 挂着 300 个子域,
+    它的归属信息解释了 300 行清单;一个只挂 1 个名字的 IP 只解释 1 行。
+    测绘引擎(FOFA)给的 IP 排在后面 —— 它们没有主机名可挂,只是"这台机器存在"。
+    """
+    if not _deep_enabled() or not getattr(settings, "DEEP_IP_INTEL_ENABLED", True):
+        return {}
+
+    weight: Dict[str, int] = {}
+    for res in (resolutions or {}).values():
+        if not getattr(res, "resolved", False):
+            continue
+        for ip in getattr(res, "ips", []) or []:
+            weight[ip] = weight.get(ip, 0) + 1
+    ordered = [ip for ip, _n in sorted(weight.items(), key=lambda kv: (-kv[1], kv[0]))]
+    for asset in assets or []:
+        ip = str(getattr(asset, "ip", "") or "")
+        if ip and ip not in weight:
+            ordered.append(ip)
+
+    if not ordered:
+        return {}
+    try:
+        return await deep_ip_intel.collect(ordered, settings)
+    except Exception:  # noqa: BLE001 - 画像失败只是少几列,不能毁掉扫描
+        logger.warning("ip intel pass failed", exc_info=True)
+        return {}
+
+
+def _build_inventory(
+    domain_key: str,
+    subdomains: List[str],
+    assets: List[Any],
+    resolutions: Dict[str, Any],
+    intel: Dict[str, Any],
+    host_sources: Dict[str, List[str]],
+    resolve_note: str,
+) -> Optional[Any]:
+    """组装资产清单。任何异常都退化回 None(老的四张表照常可用)。"""
+    if not _deep_enabled():
+        return None
+    try:
+        return deep_inventory.build(
+            domain=domain_key,
+            subdomains=subdomains,
+            assets=assets,
+            live_assets=[],
+            resolutions=resolutions,
+            ip_intel=intel,
+            host_sources=host_sources,
+            resolve_note=resolve_note,
+            settings=settings,
+        )
+    except Exception:  # noqa: BLE001 - 清单是增强层,坏了也得先把子域清单交出去
+        logger.warning("inventory build failed for %s", domain_key, exc_info=True)
+        return None
+
+
+async def _inventory_for_active_only(domain_key: str) -> Optional[Any]:
+    """只勾主动探测时,清单里至少要有那一行 —— 而且要**能用来探测**。
+
+    没有这一行,「资产清单」页会是空的,而用户刚刚主动勾了"更深的探测"。
+
+    这一行必须解析出 IP,否则整条主动深度链在这里就断了:横幅要按 IP 找端口、
+    SNMP 要按 IP 发包、IP 画像要按 IP 查——全都是空列表,报告上就只剩一条
+    "没有开放端口证据"。所以这里补一次**单主机**解析(一次 DNS 查询的代价),
+    再做一次 IP 画像。它不构成"偷偷做被动发现":问的只有用户自己给的那一个名字。
+    """
+    if not _deep_enabled():
+        return None
+    resolutions, resolve_note = await deep_resolve.resolve_hosts(
+        [domain_key], domain_key, settings, budget=3.0
     )
+    intel = await _ip_intel_pass(resolutions, [])
+    inventory = _build_inventory(
+        domain_key,
+        [domain_key],
+        [],
+        resolutions,
+        intel,
+        {domain_key: ["user-input"]},
+        resolve_note,
+    )
+    if inventory is not None:
+        inventory.note = (
+            (inventory.note or "")
+            + "; passive discovery was not run in this scan (active only): "
+            "only the submitted domain was resolved, so the asset list has one row"
+        ).strip("; ")
+    return inventory
+
+
+def _probe_targets(
+    targets: List[str], inventory_in: Optional[Any]
+) -> Tuple[List[str], str]:
+    """从"所有发现的子域"收敛出"真的值得探活的那批"。
+
+    1.1.8 的实测:example.com 的 5503 个子域里只有 3 个能解析出 IP,而探活对着
+    全部 1000 个挨个发连接 —— 79.8 秒换回 0 条结果。那 79 秒不是"网络慢",
+    是**对不存在的主机做 TCP 握手**。
+
+    现在只探"本轮解析到 IP"的那批(顺序已经是按情报丰富度排好的)。三条边界:
+
+      - 清单里一个 resolved 都没有 → **退回全量**。解析整体失败时按解析结果过滤,
+        等于把整次主动扫描变成空转,而读者只会看到"存活 0";
+      - 清单为空(只主动那一轮 / 深度层关掉)→ 原样返回,行为与 1.1.8 一致;
+      - 返回的第二个值是给报告用的说明,它必须能回答"那 5000 个名字去哪了"。
+    """
+    if inventory_in is None or not getattr(inventory_in, "rows", None):
+        return list(targets), ""
+    by_status = {row.host: row.status for row in inventory_in.rows}
+    if set(by_status.values()) <= {"unchecked"}:
+        # 这一轮压根没做解析(只勾主动 / 解析器起不来):按解析结果过滤等于空转,
+        # 所以原样返回,也不写说明 —— 没有发生过的过滤不值得在报告里占一句。
+        return list(targets), ""
+    resolved = [host for host in targets if by_status.get(host) == "resolved"]
+    if not resolved:
+        return list(targets), (
+            "no discovered host resolved to an IP, so every name was probed "
+            "(that is usually a resolver problem, not a target problem)"
+        )
+    skipped = len(targets) - len(resolved)
+    note = (
+        f"Targets narrowed to {len(resolved)} host(s) known to resolve; "
+        f"{skipped} name(s) with no A record were not probed "
+        "(raise INVENTORY_MAX_RESOLVE to check more names)"
+    )
+    return resolved, note
+
+
+async def _deep_active_phase(
+    inventory: Optional[Any],
+    live_assets: List[Any],
+    assets: List[Any],
+    blocked: str,
+    discovered: int = 0,
+) -> Optional[Any]:
+    """主动深度:横幅 + SNMP + 型号识别,并把证据补进清单。
+
+    只在该跑的时候跑:未授权(`blocked` 非空)时一个包都不发,也不假装跑过 ——
+    清单上的 device_note 会如实写"没有开放端口证据",而 `Inventory.note` 会写明
+    这一轮跳过了主动深度。
+    """
+    if not _deep_enabled():
+        return inventory
+    if blocked:
+        if inventory is not None:
+            inventory.note = (
+                (inventory.note or "")
+                + f"; active depth skipped: {blocked}"
+            ).strip("; ")
+        return inventory
+    if inventory is None:
+        return None
+
+    intel = dict(getattr(inventory, "ip_intel", {}) or {})
+    alive = deep_active.live_hosts(live_assets)
+    banner_on = bool(getattr(settings, "DEEP_BANNER_ENABLED", True))
+    ports = deep_active.ports_by_ip(inventory.rows, assets, intel, settings) if banner_on else {}
+    candidates = (
+        deep_active.candidate_ips(inventory.rows, ports, alive, settings) if ports else []
+    )
+
+    # SNMP 目标:活着的主机,或已知挂着端口的 IP —— 但**剔掉 CDN / 云厂商的地址**。
+    # 那些地址是别人的边缘节点,既不会回 SNMP,也不可能是"目标主机";
+    # 对它们发 25 个 UDP 包只会白等 3 秒,再把"没响应"写进报告。
+    live_ips: List[str] = []
+    for row in inventory.rows:
+        if not row.ips:
+            continue
+        if row.host not in alive and not row.ports:
+            continue
+        for ip in row.ips:
+            info = intel.get(ip)
+            if info is not None and getattr(info, "cloud", None):
+                continue
+            if ip not in live_ips:
+                live_ips.append(ip)
+
+    services_by_ip: Dict[str, Any] = {}
+    snmp_by_ip: Dict[str, str] = {}
+    notes: List[str] = []
+    if candidates or live_ips:
+        # 两条线并发:横幅(TCP)与 SNMP(UDP)互不依赖,串行等于白等一轮。
+        tasks = []
+        if candidates:
+            tasks.append(
+                deep_active.collect_services(candidates, ports, settings)
+            )
+        if live_ips and getattr(settings, "DEEP_SNMP_ENABLED", True):
+            tasks.append(deep_active.collect_snmp(live_ips, settings))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        idx = 0
+        if candidates:
+            result = results[idx] if idx < len(results) else None
+            idx += 1
+            if isinstance(result, tuple):
+                services_by_ip, note = result
+                if note:
+                    notes.append(note)
+        if len(tasks) > idx:
+            result = results[idx] if idx < len(results) else None
+            if isinstance(result, tuple):
+                snmp_by_ip, note = result
+                if note:
+                    notes.append(note)
+
+    services_by_host = deep_active.host_keyed(services_by_ip, inventory.rows)
+    snmp_by_host = deep_active.host_keyed(snmp_by_ip, inventory.rows)
+    try:
+        enriched = deep_active.enrich_inventory(
+            inventory,
+            live_assets=live_assets,
+            services_by_host=services_by_host,
+            snmp_by_host=snmp_by_host,
+            intel=intel,
+            settings=settings,
+        )
+    except Exception:  # noqa: BLE001 - 补细节失败不该毁掉已算好的清单
+        logger.warning("inventory enrichment failed", exc_info=True)
+        return inventory
+    if enriched is not None and notes:
+        enriched.note = (enriched.note or "") + "; " + "; ".join(notes)
+    # 主动工具(httpx / katana / gau 等)可能在清单已经组装完之后又发现新的主机名。
+    # 那时报告里会同时出现"子域名 5,961"与"资产清单 5,507" —— 两个数字并列却没人
+    # 解释,读者只能怀疑其中一个是 bug。所以差多少就写多少。
+    if enriched is not None and discovered and enriched.total < discovered:
+        missing = discovered - enriched.total
+        enriched.note = (
+            (enriched.note or "")
+            + f"; {missing} name(s) were discovered by active tools after the inventory "
+            "was built, so they are not listed here"
+        ).strip("; ")
+    return enriched
 
 
 def _epoch_to_iso(ts: Optional[float]) -> Optional[str]:
@@ -350,11 +627,23 @@ async def _run_discovery(domain_key: str):
     """
     replaced_by = await adapter_pipeline.builtin_replacement(settings)
 
-    (subdomains, assets, degraded, sources, single_source), dns_intel = await asyncio.gather(
+    # 出参字典:basic.discover 会把"每台主机被哪些源看到"填进来(1.1.9 资产清单的来源列)。
+    host_sources: Dict[str, List[str]] = {}
+
+    # 域名注册信息(RDAP / WHOIS)与子域发现完全独立,放进同一个 gather 等于免费。
+    (
+        (subdomains, assets, degraded, sources, single_source),
+        dns_intel,
+        whois_info,
+    ) = await asyncio.gather(
         basic.discover(
-            domain_key, settings, skip_backbone_sources=bool(replaced_by)
+            domain_key,
+            settings,
+            skip_backbone_sources=bool(replaced_by),
+            host_sources=host_sources,
         ),
         dns_service.collect(domain_key, settings),
+        _lookup_whois(domain_key),
     )
 
     if replaced_by:
@@ -368,9 +657,49 @@ async def _run_discovery(domain_key: str):
             )
         ]
 
+    # 深度被动第一段:主机名解析在**适配器跑的同时**进行。
+    # 为什么能并行:适配器只往清单里加名字,而"名字 -> IP"的解析与名字有多少个无关。
+    # 让它串在适配器后面,等于把解析预算与适配器的 20~60 秒叠成两次串行等待。
+    resolve_task: Optional[asyncio.Task] = None
+    if _deep_enabled():
+        resolve_task = asyncio.create_task(
+            deep_resolve.resolve_hosts(subdomains, domain_key, settings)
+        )
+
     enrichment, subdomains, assets, sources, degraded = await adapter_pipeline.augment_passive(
         domain_key, subdomains, assets, degraded, sources, settings
     )
+
+    inventory = None
+    if resolve_task is not None:
+        resolutions, resolve_note = await resolve_task
+        # 适配器后加进来的主机补一轮解析(通常几十个)。这是唯一一次二次解析:
+        # 它们本来就是"另一条通道"的产物,不值得为它们再开一次 8 秒预算。
+        delta = [host for host in subdomains if host not in resolutions]
+        if delta:
+            # 第二轮也要有自己的说明。早先这里写的是 "+N name(s) ... were checked",
+            # 而 N 是**返回的条数**(含没轮到的 unchecked)—— 实测 example.com 时
+            # 报告上出现"of 4 host(s)"与"+5000 were checked"并存,两句话互相否认。
+            second_budget = max(1.0, float(settings.INVENTORY_RESOLVE_BUDGET_SECONDS) / 3)
+            extra, extra_note = await deep_resolve.resolve_hosts(
+                delta, domain_key, settings, budget=second_budget
+            )
+            resolutions.update(extra)
+            resolve_note = f"{resolve_note}; second pass over {len(delta)} later name(s): {extra_note}"
+
+        intel = await _ip_intel_pass(resolutions, assets)
+        # 来源补白:走到这里仍没有来源记录的主机,来自**被动发现之后**才出现的那两条通道:
+        # 外部工具适配器,或被动 DNS 记忆库(上一轮见过、这一轮所有源都没给出)。
+        # 两者对读者的意义完全不同,所以按实际是哪一条来标注 —— 一律写 "adapter"
+        # 会让"这 5000 个名字是记忆库补回来的"被读成"某个工具刚发现的"。
+        memory = getattr(enrichment, "dns_memory", None) if enrichment is not None else None
+        recalled = int(getattr(memory, "recalled", 0) or 0) if memory is not None else 0
+        later_label = "dns-memory" if recalled else "adapter"
+        for host in subdomains:
+            host_sources.setdefault(host, [later_label])
+        inventory = _build_inventory(
+            domain_key, subdomains, assets, resolutions, intel, host_sources, resolve_note
+        )
 
     data = ScanData(
         total_found=len(subdomains),
@@ -382,8 +711,14 @@ async def _run_discovery(domain_key: str):
         assets=assets,
         dns=dns_intel,
         enrichment=enrichment,
+        whois=whois_info,
+        inventory=inventory,
     )
     data.risk = risk_service.assess(data)
+    # 把风险代码写回清单的每一行(1.1.9)。`assess` 的 items 是**跨主机聚合**的,
+    # 它回答"这次扫描整体有什么问题";看清单的人问的是"这一台有什么问题"。
+    # 两个视图共用一份数据,但必须都产出 —— 早先漏了这一步,`risk_flags` 恒为空。
+    risk_service.attach_flags(data)
     await _store_cached(domain_key, (data, degraded, sources), degraded)
     return data, degraded, sources
 
@@ -459,12 +794,20 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
             enrichment_in = base.enrichment.model_copy(deep=True) if base.enrichment else None
             single_source_in = list(base.single_source_subdomains or [])
             dns_in = base.dns
+            # 清单与注册信息同样来自缓存,而本阶段要在清单上补主动证据,
+            # 所以必须深拷贝:改到缓存里那份,下一次读 Basic 会看到没跑过的主动结果。
+            inventory_in = base.inventory.model_copy(deep=True) if base.inventory else None
+            whois_in = base.whois
         else:
             subdomains_in = [domain_key]
             assets_in = []
             enrichment_in = None
             single_source_in = []
             dns_in = None
+            whois_in = None
+            # 只勾主动:这一轮没有被动发现,就没有"清单"可言。但仍然造一份只有一行的
+            # 清单挂上 HTTP 证据 -- 否则用户勾了主动,反而什么都看不到。
+            inventory_in = await _inventory_for_active_only(domain_key)
             degraded, sources = False, _skipped_passive_sources(domain_key)
 
         targets = subdomains_in or [domain_key]
@@ -473,12 +816,16 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
         else:
             allowed, blocked = False, _ACTIVE_NOT_REQUESTED
 
+        # 探活目标收敛(1.1.9):只打"真的解析出 IP"的名字。理由与实测数据见
+        # _probe_targets 的 docstring -- 那 79 秒换 0 条结果的探活,大头就在这一步。
+        probe_targets, probe_filter_note = _probe_targets(targets, inventory_in)
+
         email_report = None
         live_assets, probe_complete = [], False
         if allowed:
             if passive:
                 (live_assets, probe_complete), email_report = await asyncio.gather(
-                    probe_service.probe_liveness(targets, settings),
+                    probe_service.probe_liveness(probe_targets, settings),
                     audit_service.audit_email_security_full(
                         domain_key, subdomains_in, settings
                     ),
@@ -512,6 +859,11 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
             )
         )
 
+        # 主动深度阶段(1.1.9):横幅 / SNMP / 型号,并把证据补进清单。
+        inventory = await _deep_active_phase(
+            inventory_in, live_assets, assets, blocked, len(subdomains)
+        )
+
         data = ProScanData(
             total_found=len(subdomains),
             subdomains=subdomains,
@@ -523,7 +875,11 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
             total_live=len(live_assets),
             live_assets=live_assets,
             probe_complete=probe_complete,
-            probe_note=_probe_coverage_note(len(targets), probe_complete, blocked),
+            probe_note=_probe_coverage_note(
+                len(probe_targets), probe_complete, blocked, probe_filter_note
+            ),
+            whois=whois_in,
+            inventory=inventory,
             # 授权结论挂在**扫描结果**上(1.1.4)。以前只在 EnrichmentReport 里,而适配层
             # 关闭时 enrichment 是 None —— 于是 `--no-adapters` 跑出来的报告一条授权记录
             # 都没有。那恰恰是最需要说清"这一轮到底有没有被允许向目标发包"的场合:
@@ -532,6 +888,7 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
             email_audit=email_report,
         )
     data.risk = risk_service.assess(data)
+    risk_service.attach_flags(data)
     key = _plan_cache_key(domain_key, "pro", modes)
     await _store_cached(key, (data, degraded, sources), degraded)
     return data, degraded, sources
@@ -567,12 +924,16 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
             enrichment_in = base.enrichment.model_copy(deep=True) if base.enrichment else None
             single_source_in = list(base.single_source_subdomains or [])
             dns_in = base.dns
+            inventory_in = base.inventory.model_copy(deep=True) if base.inventory else None
+            whois_in = base.whois
         else:
             subdomains_in = [domain_key]
             assets_in = []
             enrichment_in = None
             single_source_in = []
             dns_in = None
+            whois_in = None
+            inventory_in = await _inventory_for_active_only(domain_key)
             degraded, sources = False, _skipped_passive_sources(domain_key)
 
         targets = subdomains_in or [domain_key]
@@ -581,6 +942,8 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
         else:
             allowed, blocked = False, _ACTIVE_NOT_REQUESTED
 
+        probe_targets, probe_filter_note = _probe_targets(targets, inventory_in)
+
         email_report = None
         cname_fanout: Any = {}
         # 注意分支条件是 `allowed`(政策+本次确认),不是 `active`(用户勾了):
@@ -588,14 +951,14 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
         # 都不能发 —— 这一条是 1.1.3 那次回归的同一个坑,别退回去。
         if allowed and passive:
             probe_result, email_report, cname_fanout = await asyncio.gather(
-                probe_service.probe_liveness_with_bodies(targets, settings),
+                probe_service.probe_liveness_with_bodies(probe_targets, settings),
                 audit_service.audit_email_security_full(domain_key, subdomains_in, settings),
                 takeover_service.fanout_cname(domain_key, subdomains_in, settings),
             )
             live_assets, probe_bodies, probe_complete = probe_result
         elif allowed:
             live_assets, probe_bodies, probe_complete = (
-                await probe_service.probe_liveness_with_bodies(targets, settings)
+                await probe_service.probe_liveness_with_bodies(probe_targets, settings)
             )
         else:
             # 未授权 / 只被动:不发 HTTP。CNAME 扇出与邮件审计都是纯 DNS,照跑 ——
@@ -636,6 +999,10 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
                 domain_key, subdomains, enrichment, settings
             )
 
+        inventory = await _deep_active_phase(
+            inventory_in, live_assets, assets, blocked, len(subdomains)
+        )
+
         data = UltraScanData(
             total_found=len(subdomains),
             subdomains=subdomains,
@@ -647,12 +1014,17 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
             total_live=len(live_assets),
             live_assets=live_assets,
             probe_complete=probe_complete,
-            probe_note=_probe_coverage_note(len(targets), probe_complete, blocked),
+            probe_note=_probe_coverage_note(
+                len(probe_targets), probe_complete, blocked, probe_filter_note
+            ),
+            whois=whois_in,
+            inventory=inventory,
             active_scope=adapter_pipeline.active_scope_summary(domain_key, settings),
             email_audit=email_report,
             takeover=takeover_report,
         )
     data.risk = risk_service.assess(data)
+    risk_service.attach_flags(data)
     key = _plan_cache_key(domain_key, "ultra", modes)
     await _store_cached(key, (data, degraded, sources), degraded)
     return data, degraded, sources
@@ -1296,6 +1668,10 @@ def _api_meta() -> ApiMeta:
                     "证书透明度(crt.sh + CertSpotter 互为热备)",
                     "FOFA 增强(IP / 端口 / 指纹,可选)",
                     "A / AAAA / NS / MX / TXT / CAA / SOA",
+                    "SRV / DNSSEC / PTR / 邮件与 DNS 服务商 / SaaS 令牌",
+                    "资产清单(主机 / IP / 端口 / 角色 / 来源)",
+                    "IP 画像(ASN / 网段 / 国家 / 云厂商 / 反解)",
+                    "域名注册信息(RDAP / WHOIS,含到期倒计时)",
                 ],
             ),
             PlanCapability(
@@ -1307,6 +1683,9 @@ def _api_meta() -> ApiMeta:
                     "TLS 证书情报(有效期 / 信任链)",
                     "安全响应头评估(HSTS / CSP / Cookie)",
                     "SPF + DMARC 全域邮件伪造审计",
+                    "主机型号识别(SNMP / CPE / SSH 横幅 / Server 头,带证据与置信度)",
+                    "服务横幅与端口指纹(只打已知开放的端口)",
+                    "技术栈指纹(自研识别,不依赖外部工具)",
                 ],
             ),
             PlanCapability(
@@ -1317,6 +1696,7 @@ def _api_meta() -> ApiMeta:
                     "CNAME 链解析与托管商识别",
                     "悬空页面指纹交叉验证",
                     "High / Low 置信度分级,严控误报",
+                    "以上全部 + 资产清单里的型号 / 画像 / 角色",
                 ],
             ),
         ],
@@ -1327,6 +1707,10 @@ def _api_meta() -> ApiMeta:
             "takeover_targets": settings.ULTRA_MAX_TAKEOVER_TARGETS,
             "tls_targets": settings.PROBE_TLS_MAX_TARGETS,
             "batch_domains": settings.BATCH_MAX_DOMAINS,
+            "inventory_max_rows": settings.INVENTORY_MAX_ROWS,
+            "inventory_max_resolve": settings.INVENTORY_MAX_RESOLVE,
+            "deep_max_ip_enrich": settings.DEEP_MAX_IP_ENRICH,
+            "deep_max_banner_hosts": settings.DEEP_MAX_BANNER_HOSTS,
             "job_ttl_seconds": settings.JOB_TTL_SECONDS,
             "cache_ttl_seconds": settings.CACHE_TTL_SECONDS,
             "cache_stale_max_seconds": settings.CACHE_STALE_MAX_SECONDS,

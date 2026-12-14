@@ -12,6 +12,9 @@ Pro 对发现的每个子域名真实发起 HTTP 请求,确认哪些当下可访
   - 状态码白名单过滤:只有白名单内(默认含 200/301/302 + 401/403)才进 live_assets。
     401/403 = "有服务但需授权",在 ASM/红队里是高价值打点,刻意保留。
   - 每目标同时探 https 与 http:https 优先,失败再退 http。抓 status/title/server/len。
+  - 1.1.9 起顺便从**已经读到的**响应头与正文里认技术栈(fingerprint.analyze):
+    Server / X-Powered-By / Set-Cookie 名字 / meta generator 都是零成本证据,
+    以前全部丢掉了。不装任何外部工具时 tech 也不再是空的。
   - 单目标失败(超时/连不上/TLS 错)完全隔离,不影响其他目标,不抛到上层。
 """
 
@@ -25,7 +28,7 @@ import httpx
 
 from app.core.config import Settings
 from app.schemas.scan import LiveAsset
-from app.services import headers_service, tls_service
+from app.services import fingerprint, headers_service, tls_service
 
 # 从 HTML 里抠 <title>,尽量宽松(跨行、大小写、属性)
 _TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
@@ -192,6 +195,11 @@ async def _probe_one(
             if content_length is None and read_bytes < s.PROBE_READ_MAX_BYTES:
                 content_length = read_bytes
 
+            # 技术指纹:纯 CPU,输入就是已经读进来的响应头与正文(前 64 KiB)。
+            # 放在这里而不是探活之后单独跑一遍,是因为**正文只在这一个作用域里存在** ——
+            # 出了这个函数就只剩 title 了,再想认 WordPress 就得重新发请求。
+            fp = fingerprint.analyze(resp_headers, text)
+
             # 安全响应头评估:纯 CPU,复用已经拿到的响应头,零额外网络成本
             security = None
             if s.SECURITY_HEADERS_ENABLED:
@@ -210,6 +218,9 @@ async def _probe_one(
                 content_length=content_length,
                 content_type=resp_headers.get("content-type"),
                 redirect_to=redirect_to,
+                tech=fp.tech,
+                powered_by=fp.powered_by,
+                cookies=fp.cookies,
                 security=security,
             )
             return ProbeOutcome(

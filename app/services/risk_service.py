@@ -34,6 +34,30 @@ SEV_INFO = "Info"
 #: 聚合项最多返回多少条(按严重度 + 命中数排序后的头部)
 _MAX_ITEMS = 20
 
+#: 不该出现在公网的服务端口(1.1.9)。命中即 Critical,理由是这些端口的共同特征:
+#: **它们默认就没有认证,或者认证是后来才加上的**。Redis 无密码、Docker API 无认证、
+#: Elasticsearch 无认证、Kafka/Zookeeper 无认证 —— 它们是 2020 年代最大规模的数据泄露来源。
+#: 刻意不收 8080/8443 这类 Web 端口:那里暴露的是"一个网站",是否危险取决于它是什么,
+#: 不是端口号能回答的。
+_DANGEROUS_PORTS = {
+    1433: "MSSQL",
+    2375: "Docker API (plaintext)",
+    2376: "Docker API",
+    3306: "MySQL",
+    3389: "RDP",
+    445: "SMB",
+    5432: "PostgreSQL",
+    5900: "VNC",
+    5984: "CouchDB",
+    6379: "Redis",
+    9200: "Elasticsearch",
+    11211: "Memcached",
+    27017: "MongoDB",
+}
+
+#: 域名到期预警阈值(天)。域名过期比任何服务器漏洞都更致命,而它每天都静默倒计时。
+_DOMAIN_EXPIRY_WARN_DAYS = 30
+
 
 def _grade(score: int) -> str:
     if score <= 10:
@@ -193,6 +217,75 @@ def assess(data: Any) -> RiskSummary:
                 header_warnings += 1
                 acc.add(finding.code, finding.severity, asset.url, finding.message)
 
+    # ---------- 5) 深度情报:暴露端口 / CVE 候选 / 域名到期(1.1.9)----------
+    #
+    # 三者的证据强度完全不同,所以分级也不同,这一点必须写清楚:
+    #   - 暴露端口是**观测**:有人在那个端口上回了话(我们或 Shodan)。Critical。
+    #   - CVE 候选是**别人的结论**:Shodan 按版本号匹配了 CVE 库,没有验证可利用性。
+    #     所以只给 Info 且**不进分值** —— 把它算进风险分,等于让一个未经验证的
+    #     第三方匹配结果拉高整份报告的等级。
+    #   - 域名到期是**我们自己的计算**:RDAP 给了日期,我们数了天数。
+    inventory = getattr(data, "inventory", None)
+    dangerous_hits = 0
+    cve_hosts = 0
+    cve_total = 0
+    if inventory is not None:
+        for row in getattr(inventory, "rows", []) or []:
+            for port in getattr(row, "ports", []) or []:
+                try:
+                    number = int(port)
+                except (TypeError, ValueError):
+                    continue
+                label = _DANGEROUS_PORTS.get(number)
+                if not label:
+                    continue
+                dangerous_hits += 1
+                acc.add(
+                    "DANGEROUS_PORT_EXPOSED",
+                    SEV_CRITICAL,
+                    row.host,
+                    f"{label} service exposed on port {number}; "
+                    "this class of service usually ships without authentication.",
+                )
+        for ip, intel in (getattr(inventory, "ip_intel", {}) or {}).items():
+            vulns = getattr(intel, "vulns", []) or []
+            if not vulns:
+                continue
+            cve_hosts += 1
+            cve_total += len(vulns)
+            acc.add(
+                "CVE_CANDIDATE",
+                SEV_INFO,
+                ip,
+                f"Shodan lists {len(vulns)} candidate CVE(s) for this IP "
+                "(version-match only, not verified).",
+            )
+
+    whois = getattr(data, "whois", None)
+    domain_expired = False
+    domain_expiring = 0
+    if whois is not None:
+        days = getattr(whois, "expires_in_days", None)
+        domain = getattr(whois, "domain", "") or "domain"
+        if days is not None:
+            if days < 0:
+                domain_expired = True
+                acc.add(
+                    "DOMAIN_EXPIRED",
+                    SEV_CRITICAL,
+                    domain,
+                    f"Domain registration expired {-int(days)} day(s) ago; "
+                    "anyone can register it and take over every host under it.",
+                )
+            elif days <= _DOMAIN_EXPIRY_WARN_DAYS:
+                domain_expiring = 1
+                acc.add(
+                    "DOMAIN_EXPIRING",
+                    SEV_WARNING,
+                    domain,
+                    f"Domain registration expires in {int(days)} day(s).",
+                )
+
     # ---------- 评分 ----------
     score = 0
     if primary is not None:
@@ -208,6 +301,14 @@ def assess(data: Any) -> RiskSummary:
     score += min(9, 3 * tls_unverified)
     score += min(6, 2 * tls_expiring)
     score += min(15, header_warnings)
+    # 暴露的危险端口:3 分一个、封顶 15 分。不给更高的权重,是因为这条信号的
+    # 证据强度依赖"端口真的在监听",而我们见过太多次测绘引擎的过期记录。
+    score += min(15, 3 * dangerous_hits)
+    if domain_expired:
+        score += 30
+    elif domain_expiring:
+        score += 8
+    # CVE 候选**不进分值**(理由见上面那段注释),只出现在 items 里供人核对。
     score = max(0, min(100, score))
 
     return RiskSummary(
@@ -216,3 +317,41 @@ def assess(data: Any) -> RiskSummary:
         counts=acc.counts,
         items=acc.sorted_items(),
     )
+
+
+def attach_flags(data: Any) -> None:
+    """把风险代码写回资产清单的每一行(1.1.9)。
+
+    为什么要单独一步:`RiskSummary.items` 是**跨主机聚合**的(同一 code 只留一条,
+    带命中数),它回答"这次扫描整体有什么问题";而看清单的人问的是另一个问题 ——
+    "**这一台**主机有什么问题"。两个问题都需要答案,共用一份数据但视图不同。
+
+    只写确定的东西:端口 / 证书 / 响应头等级。不写"可能有 CVE"、不写"看起来像摄像头"
+    —— 标记列一旦开始装猜测,就没人再看它了。
+    """
+    inventory = getattr(data, "inventory", None)
+    if inventory is None:
+        return
+    for row in getattr(inventory, "rows", []) or []:
+        flags: List[str] = []
+        for port in getattr(row, "ports", []) or []:
+            try:
+                number = int(port)
+            except (TypeError, ValueError):
+                continue
+            if number in _DANGEROUS_PORTS:
+                flags.append(f"PORT_{number}")
+        tls = getattr(row, "tls", None)
+        if tls is not None:
+            if getattr(tls, "expired", False):
+                flags.append("TLS_EXPIRED")
+            elif getattr(tls, "verification_error", None):
+                flags.append("TLS_UNVERIFIED")
+            elif getattr(tls, "expiring_soon", False):
+                flags.append("TLS_EXPIRING")
+            if getattr(tls, "self_signed", False):
+                flags.append("TLS_SELF_SIGNED")
+        grade = getattr(getattr(row, "http", None), "grade", None)
+        if grade in ("D", "F"):
+            flags.append(f"HEADERS_{grade}")
+        row.risk_flags = flags

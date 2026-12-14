@@ -326,6 +326,55 @@ def test_stdout_stays_pure_json_when_a_file_is_also_written(scan_env, tmp_path, 
     assert "已写出" in captured.err
 
 
+def test_stdout_stays_pure_json_with_deep_intel(monkeypatch, capsys):
+    """1.1.9 的「资产清单」「域名注册」也只能进人类摘要,不能混进 ``--json -``。
+
+    新段最容易踩的坑是这个:为了让终端好看,顺手在渲染前 print 一行,
+    管道里的 jq 就整段解析失败。JSON 必须一次解析成功,新字段在里面齐全。
+    """
+    from app.schemas.scan import HostAsset, Inventory, WhoisInfo
+
+    inventory = Inventory(
+        total=2,
+        rows=[
+            HostAsset(
+                host="a.example.com",
+                status="resolved",
+                ips=["192.0.2.1"],
+                device_note="没有开放端口证据,未做横幅/SNMP",
+            )
+        ],
+        resolved=1,
+        unresolved=1,
+        note="showing 1 of 2 row(s)",
+    )
+
+    async def fake_scan(domain, plan, modes=None):
+        data = ScanData(
+            total_found=1,
+            subdomains=["a.example.com"],
+            total_assets=0,
+            assets=[],
+            inventory=inventory,
+            whois=WhoisInfo(
+                domain="example.com", registrar="Example Registrar",
+                expires_in_days=-1, source="rdap:rdap.verisign.com",
+            ),
+        )
+        return domain, "basic", data, False, []
+
+    monkeypatch.setattr(app_main, "scan_domain", fake_scan)
+    code = cli.main(["scan", "example.com", "--json", "-", "--no-save", "--no-color"])
+    out = capsys.readouterr().out
+
+    assert code == cli.EXIT_OK
+    payload = json.loads(out)  # 整段 stdout 必须能被一次解析
+    assert payload["result"]["inventory"]["rows"][0]["host"] == "a.example.com"
+    assert payload["result"]["whois"]["registrar"] == "Example Registrar"
+    assert "资产清单" not in out  # 人类摘要不能出现在 stdout 上
+
+
+
 # ---------------------------------------------------------------------------
 # 5) 默认落盘失败不能假装成功
 # ---------------------------------------------------------------------------

@@ -114,7 +114,18 @@ function toCell(value) {
   return el('td', null, value === undefined || value === null ? '' : value);
 }
 
-function makeTable(headers, rows) {
+/**
+ * opts.detail(row, index) -> Node|null:该行的展开详情区(见 searchableTable)。
+ *
+ * 详情行是懒构建的:几百行资产里可能一行都没被点开,一开始就全铺成 DOM 会把首屏
+ * 拖住(每个详情都有十几个节点);但"这行有没有详情"必须现在就定,所以只有真正
+ * 点下去时才调回调,回调返回 null 就把可展开标记摘掉(不能留着标记点下去没反应)。
+ *
+ * 状态(哪些行已展开)留在表格自己身上:过滤时必须同时决定"父行 + 详情行"的去留,
+ * 挂在 DOM class 或全局变量上都会在面板重建后错位。
+ */
+function makeTable(headers, rows, opts) {
+  const options = opts || {};
   const wrap = el('div', 'table-wrap');
   const table = el('table');
   const thead = el('thead');
@@ -125,20 +136,64 @@ function makeTable(headers, rows) {
   });
   thead.append(headRow);
   const tbody = el('tbody');
-  const rowEls = rows.map((cells) => {
+  const rowEls = [];
+  const detailEls = [];
+  const expanded = [];
+  rows.forEach((cells, index) => {
     const tr = el('tr');
     cells.forEach((cell) => tr.append(toCell(cell)));
     tbody.append(tr);
-    return tr;
+    rowEls.push(tr);
+    detailEls.push(null);
+    expanded.push(false);
+
+    if (typeof options.detail !== 'function') return;
+    let built = false;
+    tr.className = 'has-detail';
+    tr.setAttribute('aria-expanded', 'false');
+    // 只绑 click:表格是鼠标检索的场景,给几百行各加一个 tabIndex 会造出几百个
+    // Tab 停靠点,键盘用户反而更难走到过滤框。
+    tr.addEventListener('click', () => {
+      if (!built) {
+        built = true;
+        const body = options.detail(cells, index);
+        if (!body) {
+          // 没有详情就别继续显示"可展开":标记摘掉之后这一行就只是一行数据。
+          tr.className = '';
+          return;
+        }
+        const td = el('td', 'detail-cell');
+        td.colSpan = headers.length;
+        td.append(body);
+        const detail = el('tr', 'detail-row');
+        detail.append(td);
+        // 紧贴父行插入:过滤时两行成对隐藏,中间不能夹进别的行。
+        tr.after(detail);
+        detailEls[index] = detail;
+      }
+      const detail = detailEls[index];
+      if (!detail) return;
+      expanded[index] = !expanded[index];
+      detail.hidden = !expanded[index];
+      tr.classList.toggle('is-open', expanded[index]);
+      tr.setAttribute('aria-expanded', expanded[index] ? 'true' : 'false');
+      // 不自动滚动:详情常常比滚动盒还高,scrollIntoView 会把刚点的那一行推出视野,
+      // 于是"点了一下"和"点错了一行"长得一模一样。表格盒子已经通过 :has() 变高,
+      // 剩下那点滚动交给用户,行为才可预期。
+    });
   });
   table.append(thead, tbody);
   wrap.append(table);
-  return { root: wrap, rowEls };
+  return { root: wrap, rowEls, detailEls, expanded };
 }
 
 /**
  * 带过滤框的表格。过滤直接按行的 textContent 做子串匹配 —— 简单、可预期,
  * 而且天然覆盖所有列(用户不用记"该在哪个框里搜")。
+ *
+ * opts.detail(row, index) 返回详情区节点时,该行可点击展开。
+ * 详情的文本**不参与**过滤:它默认是藏起来的,让藏起来的内容决定一行是否命中,
+ * 用户会看到一行明明不含关键字却留在表里,没法解释。
  */
 function searchableTable(headers, rows, opts) {
   const options = opts || {};
@@ -157,14 +212,18 @@ function searchableTable(headers, rows, opts) {
   const count = el('span', 'count', `${rows.length}`);
   bar.append(input, count);
 
-  const { root, rowEls } = makeTable(headers, rows);
+  const { root, rowEls, detailEls, expanded } = makeTable(headers, rows, options);
   const apply = () => {
     const q = input.value.trim().toLowerCase();
     let shown = 0;
-    rowEls.forEach((tr) => {
+    rowEls.forEach((tr, index) => {
       const hit = !q || tr.textContent.toLowerCase().indexOf(q) !== -1;
       tr.hidden = !hit;
       if (hit) shown += 1;
+      const detail = detailEls[index];
+      // 父行被过滤掉时详情行必须一起藏:否则屏幕上会留下一条孤立的画像,
+      // 而它上头那行主机已经不见了,读者只能把这份画像安到上一台主机头上。
+      if (detail) detail.hidden = !hit || !expanded[index];
     });
     count.textContent = `${shown} / ${rows.length}`;
   };
@@ -185,6 +244,27 @@ function kv(pairs) {
     dl.append(dd);
   });
   return dl;
+}
+
+/**
+ * 一个数字块(.metrics > .metric)。结果卡顶部的指标与「资产清单」页共用同一份结构 ——
+ * 各写一遍的话,两处的字号与留白迟早会对不上,而它们是同一类东西。
+ */
+function metricNode(label, value, sub, kind) {
+  const box = el('div', 'metric' + (kind ? ' ' + kind : ''));
+  box.append(el('div', 'k', label));
+  box.append(el('div', 'v', value));
+  if (sub) box.append(el('div', 's', sub));
+  return box;
+}
+
+// 有些 kv 对是空值时才需要保留的占位(如"未识别"),而 kv() 会跳过空串/null。
+// 用它判断"这一整片 kv 值不值得画",免得留下一排只有标题的空表。
+function hasValue(pairs) {
+  return pairs.some((pair) => {
+    const value = pair[1];
+    return value !== undefined && value !== null && value !== '';
+  });
 }
 
 function findingList(findings) {
@@ -703,13 +783,7 @@ function renderMetrics(job, data) {
   const host = $('metrics');
   host.replaceChildren();
 
-  const add = (label, value, sub, kind) => {
-    const box = el('div', 'metric' + (kind ? ' ' + kind : ''));
-    box.append(el('div', 'k', label));
-    box.append(el('div', 'v', value));
-    if (sub) box.append(el('div', 's', sub));
-    host.append(box);
-  };
+  const add = (label, value, sub, kind) => host.append(metricNode(label, value, sub, kind));
 
   add('子域名', fmtInt(data.total_found), '去重 FQDN');
   add('IP 资产', fmtInt(data.total_assets), '测绘元数据');
@@ -786,6 +860,15 @@ function buildTabs() {
   if ((data.live_assets || []).length) {
     tabs.push({ id: 'live', label: '存活资产', count: data.live_assets.length, build: () => panelLive(data) });
   }
+  // 资产清单紧跟存活资产:两者回答同一个问题(哪些机器活着),但清单是"按主机"把
+  // 名字 / IP / 端口 / HTTP / 型号并成一行之后的版本。深度层被关掉时这一页也要出现 ——
+  // 直接把入口藏起来的话,用户只会以为功能没做,而不是"这次被关掉了"。
+  tabs.push({
+    id: 'inventory',
+    label: '资产清单',
+    count: data.inventory ? data.inventory.total : undefined,
+    build: () => panelInventory(data),
+  });
   if (data.dns) tabs.push({ id: 'dns', label: 'DNS', build: () => panelDns(data.dns) });
   if (data.email_audit) tabs.push({ id: 'email', label: '邮件审计', build: () => panelEmail(data.email_audit) });
   if (data.takeover) {
@@ -851,8 +934,88 @@ function buildTabs() {
 
 // ==================== 渲染:各面板 ====================
 
+/**
+ * WHOIS 来源 → 人读标签。
+ *
+ * 必须写明数据出自 RDAP 还是 WHOIS:两者的字段完整度差很多(前者有结构化事件与
+ * 注册状态,后者是自由文本),读者需要知道自己看的是哪一种,才能判断"这里没写
+ * 注册商"到底是对方没给,还是我们没解析出来。
+ */
+function whoisSourceLabel(source) {
+  const text = String(source || '');
+  if (text.indexOf('rdap') === 0) return 'RDAP';
+  if (text.indexOf('whois') === 0) return 'WHOIS';
+  if (!text || text === 'none') return '未取得（RDAP 与 WHOIS 都没给出）';
+  return text;
+}
+
+/**
+ * 域名注册摘要一行:谁管着、什么时候到期、还有几天。
+ *
+ * 到期天数为负是 schema 有意保留的(不 clamp 到 0),这里必须画成危险色 ——
+ * "还剩 -1234 天"和"还剩 0 天"是两个完全不同的世界:前者域名已经可以被人抢注。
+ */
+function whoisLine(whois) {
+  const wrap = el('span');
+  const head = [`注册商 ${whois.registrar || '未提供'}`, `到期 ${whois.expires || '未知'}`];
+  wrap.append(document.createTextNode(head.join(' · ')));
+
+  const days = whois.expires_in_days;
+  if (typeof days === 'number' && Number.isFinite(days)) {
+    wrap.append(document.createTextNode(' · '));
+    if (days < 0) {
+      wrap.append(el('span', 'inv-danger', `已过期 ${fmtInt(Math.abs(days))} 天`));
+    } else if (days <= 30) {
+      // 30 天是有依据的提醒线:自动续费失败通常就是在这一个月里才被发现的,
+      // 而多数注册商在到期后还会短暂进入赎回期。
+      wrap.append(el('span', 'inv-warn', `还剩 ${fmtInt(days)} 天`));
+    } else {
+      wrap.append(document.createTextNode(`还剩 ${fmtInt(days)} 天`));
+    }
+  } else if (whois.expires) {
+    wrap.append(el('span', 'inv-muted', ' · 距到期天数未知'));
+  }
+
+  const from = el('span', 'inv-muted', ` · 数据来自 ${whoisSourceLabel(whois.source)}`);
+  from.title = whois.source || 'unknown';
+  wrap.append(from);
+  if (whois.error) wrap.append(el('span', 'inv-danger', ` · ${whois.error}`));
+  return wrap;
+}
+
 function panelOverview(job, data) {
   const box = el('div');
+
+  // 概览的第一块不是风险,而是"这次一共看清了多少台机器":风险项里那句"命中 3 次"
+  // 没有分母就没法读。深度层关掉时旧结果里没有 inventory 字段,这里就什么都不画。
+  const inv = data.inventory;
+  if (inv) {
+    // narrow:概览只有这一两块数字,不设宽度上限的话一块会横跨整页。
+    const grid = el('div', 'metrics narrow');
+    grid.append(
+      metricNode(
+        '资产清单',
+        fmtInt(inv.total),
+        `已识别型号 ${fmtInt(inv.devices_identified)} 台`,
+        inv.devices_identified ? 'good' : ''
+      )
+    );
+    box.append(grid);
+  }
+
+  // 域名注册:到期日比任何单台服务器的漏洞都更致命(域名一过期,整个攻击面换主人),
+  // 所以它属于概览,不该藏在任何一层详情里。
+  // whois 为 null 是"本轮没查"(schema 里与"查了没有信息"严格区分),旧版结果里则
+  // 根本没这个键 —— 两种情况都不能画成"没有注册信息"。
+  if (data.whois) {
+    box.append(el('h2', null, '域名注册'));
+    box.append(kv([['注册商 / 到期', whoisLine(data.whois)]]));
+  } else if (data.whois === null) {
+    box.append(el('h2', null, '域名注册'));
+    box.append(
+      kv([['注册商 / 到期', el('span', 'inv-muted', '本轮未查询（数据来自 RDAP / WHOIS）')]])
+    );
+  }
 
   const risk = data.risk;
   if (risk && (risk.items || []).length) {
@@ -989,23 +1152,452 @@ function tlsCell(tls) {
 function panelLive(data) {
   const box = el('div');
   const assets = data.live_assets || [];
-  const rows = assets.map((asset) => [
-    { text: asset.url, cls: 'mono' },
-    asset.status_code,
-    { text: asset.title || '-', title: asset.title || '' },
-    { text: asset.server || '-', cls: 'nowrap' },
-    // 技术指纹（1.1.0）：由外部工具（httpx -td / whatweb）补齐；空表示没跑或未识别
-    { text: (asset.tech || []).join(', ') || '-', cls: 'tech-cell' },
-    tlsCell(asset.tls),
-    asset.security ? pill(asset.security.grade, asset.security.score >= 75 ? 'ok' : asset.security.score >= 60 ? 'warning' : 'critical') : '-',
-  ]);
+  // 每条都先兜一个空对象:这一页只要有一行是坏数据(后端异常 / 手改过的 JSON),
+  // 整张表就不该白屏 —— 其它行仍然有情报价值。
+  const rows = assets.map((item) => {
+    const asset = item || {};
+    return [
+      { text: asset.url || '-', cls: 'mono' },
+      asset.status_code === undefined || asset.status_code === null ? '-' : asset.status_code,
+      { text: asset.title || '-', title: asset.title || '' },
+      { text: asset.server || '-', cls: 'nowrap' },
+      // 技术指纹（1.1.0）：由外部工具（httpx -td / whatweb）补齐；空表示没跑或未识别
+      techCell(asset.tech, asset.powered_by),
+      // 型号结论（1.1.9）：探活 + 横幅 + TLS 证据融合后的推断，没有结论时为空
+      deviceCell(asset.device, ''),
+      tlsCell(asset.tls),
+      asset.security
+        ? pill(
+            asset.security.grade,
+            asset.security.score >= 75 ? 'ok' : asset.security.score >= 60 ? 'warning' : 'critical'
+          )
+        : '-',
+    ];
+  });
   box.append(
     searchableTable(
-      ['URL', '状态', '标题', 'Server', '技术栈', '证书', '安全头'],
+      ['URL', '状态', '标题', 'Server', '技术栈', '设备', '证书', '安全头'],
       rows,
-      { placeholder: '过滤 URL / 标题 / Server / 技术栈…', empty: '没有存活资产' }
+      { placeholder: '过滤 URL / 标题 / Server / 技术栈 / 型号…', empty: '没有存活资产' }
     )
   );
+  return box;
+}
+
+// ==================== 渲染:资产清单(1.1.9) ====================
+
+/**
+ * 主机解析状态 → pill。四态不能画成同一个颜色,因为它们回答的是不同的问题:
+ *   resolved   本轮真的解析到了 A/AAAA
+ *   unresolved 解析过了,但没有记录
+ *   nxdomain   DNS 明确说不存在
+ *   unchecked  这一轮压根没查它(预算 / 配额用尽)
+ * 把 unchecked 混进 unresolved,就等于把"额度不够"显示成"资产消失" ——
+ * 这正是这份清单最容易撒的谎,所以 schema 宁可把状态做成字符串也不用 bool。
+ */
+const HOST_STATUS = {
+  resolved: ['已解析', 'ok', '本轮解析到 A/AAAA'],
+  unresolved: ['未解析', 'warning', '解析过了，但没有 A/AAAA 记录'],
+  nxdomain: ['不存在', 'muted', 'DNS 明确返回 NXDOMAIN'],
+  unchecked: ['未查', 'muted', '本轮没来得及解析（预算 / 配额用尽），不等于不存在'],
+};
+
+function hostStatusPill(status) {
+  const spec = HOST_STATUS[status] || [status || '未知', 'muted', ''];
+  const node = pill(spec[0], spec[1]);
+  if (spec[2]) node.title = spec[2];
+  return node;
+}
+
+// 设备类别是 schema 里定死的英文 token,界面是中文 —— 在这里翻一次。
+// 认不出的原样显示:后端以后加了新类别,这张表也不会把它吞掉。
+const CATEGORY_LABELS = {
+  router: '路由器',
+  switch: '交换机',
+  firewall: '防火墙',
+  nas: 'NAS',
+  camera: '摄像头',
+  printer: '打印机',
+  ipmi: '带外管理',
+  ups: 'UPS',
+  pbx: '电话交换',
+  iot: 'IoT',
+  server: '服务器',
+  cdn: 'CDN',
+  appliance: '专用设备',
+};
+
+function categoryLabel(category) {
+  if (!category) return '-';
+  return CATEGORY_LABELS[category] || category;
+}
+
+/**
+ * 型号单元格的 title:把"为什么是这个结论"完整写出来。
+ * 置信度放第一行 —— 它是读者决定要不要相信这条结论的唯一依据。
+ */
+function deviceTitle(device) {
+  const lines = [`置信度 ${device.confidence || 'unknown'}`];
+  if (device.category) lines.push(`类别 ${categoryLabel(device.category)}`);
+  if (device.os) lines.push(`系统 ${device.os}`);
+  const evidence = Array.isArray(device.evidence) ? device.evidence : [];
+  evidence.forEach((line) => lines.push(`证据 ${line}`));
+  return lines.join('\n');
+}
+
+/**
+ * 设备型号单元格。
+ *   有结论 → `厂商 型号`,按置信度上色:high 才是"已确认",medium 只到厂商级,
+ *            low 是端口组合猜出来的类别。三档同色会把"像台打印机"读成"这是台打印机"。
+ *   没结论 → 显示 device_note(为什么没识别)。它是解释不是结论,所以压暗。
+ * 绝不能留空:空单元格会被读成"这台机器没有型号这回事"。
+ */
+function deviceCell(device, note) {
+  if (!device || (!device.vendor && !device.model)) {
+    const text = note || '未识别';
+    return { text, cls: 'inv-note', title: note || '没有足够证据识别型号' };
+  }
+  const name = [device.vendor, device.model].filter(Boolean).join(' ');
+  // 云 / CDN 的边缘节点也走 device(category=cdn),但它不是"这台机器的型号" ——
+  // 不加说明的话,"Cloudflare" 会被读成"原站装的是 Cloudflare 设备"。
+  const text = device.category === 'cdn' ? `${name}（CDN 边缘）` : name;
+  const cls =
+    device.confidence === 'high' ? 'dev-high' : device.confidence === 'medium' ? 'dev-medium' : 'dev-low';
+  return { text, cls, title: deviceTitle(device) };
+}
+
+/**
+ * 技术栈单元格。X-Powered-By 紧跟指纹显示:它常是最能说明问题的一条
+ * (ThinkPHP 3.2.3 这种),但为它单开一列会把本来就很宽的表挤爆 ——
+ * 而且它和 tech 回答的本来就是同一个问题。
+ */
+function techCell(tech, poweredBy) {
+  const wrap = el('div', 'tech-cell');
+  const list = Array.isArray(tech) ? tech : [];
+  wrap.append(document.createTextNode(list.join(', ') || '-'));
+  if (poweredBy) wrap.append(el('span', 'pb', `X-Powered-By: ${poweredBy}`));
+  return wrap;
+}
+
+/**
+ * 安全响应头等级 → pill。HostHttp 刻意只带等级不带分数(schema 为压缩响应体),
+ * 所以这里只能按等级上色,不能假装有细粒度分数。
+ */
+function gradePill(grade) {
+  const text = String(grade || '');
+  if (!text) return null;
+  const upper = text.toUpperCase();
+  if (upper === 'A' || upper === 'B') return pill(text, 'ok');
+  if (upper === 'C') return pill(text, 'warning');
+  return pill(text, 'critical');
+}
+
+function httpTooltip(http) {
+  const lines = [];
+  if (http.url) lines.push(http.url);
+  if (http.status_code !== undefined && http.status_code !== null) lines.push(`HTTP ${http.status_code}`);
+  if (http.server) lines.push(`Server: ${http.server}`);
+  if (http.powered_by) lines.push(`X-Powered-By: ${http.powered_by}`);
+  if (http.content_type) lines.push(`Content-Type: ${http.content_type}`);
+  if (http.grade) lines.push(`安全头等级: ${http.grade}`);
+  if (http.redirect_to) lines.push(`跳转 → ${http.redirect_to}`);
+  return lines.join('\n');
+}
+
+/**
+ * 某个 IP 的画像。
+ *
+ * 1.1.9 的 schema 里 IpIntel **没有**挂到 HostAsset 上(Inventory 只有计数字段),
+ * 所以这里按"外层 data.ip_intel → 行上 row.ip_intel"的顺序找,两种都允许是
+ * {ip: IpIntel} 字典或 [IpIntel] 数组。找不到返回 null,由调用方明写"没返回" ——
+ * 静默留空是最坏的:空白会被读成"这个 IP 没有 ASN / 云厂商",而真相是这次没拿到。
+ */
+function ipIntelFor(data, asset, ip) {
+  // 画像存在**清单**上(result.inventory.ip_intel,{ip: IpIntel}),不挂在每一行里:
+  // 一个 IP 可能被几十台主机共用(CDN 边缘、共享虚拟主机),按行复制会让响应体
+  // 膨胀几倍,而且一个 IP 的归属跟它挂了几台主机无关。
+  // 后面两个池子是老结果/将来挪位置时的兜底 —— 找不到就明写"没返回",不留空白。
+  const pools = [
+    data && data.inventory ? data.inventory.ip_intel : null,
+    data ? data.ip_intel : null,
+    asset ? asset.ip_intel : null,
+  ];
+  for (let i = 0; i < pools.length; i += 1) {
+    const pool = pools[i];
+    if (!pool) continue;
+    if (Array.isArray(pool)) {
+      const hit = pool.find((item) => item && item.ip === ip);
+      if (hit) return hit;
+    } else if (typeof pool === 'object' && pool[ip]) {
+      return pool[ip];
+    }
+  }
+  return null;
+}
+
+function ipCard(data, asset, ip) {
+  const card = el('div', 'inv-ip');
+  const head = el('div', 'inv-ip-head');
+  head.append(el('span', 'mono', ip));
+  const intel = ipIntelFor(data, asset, ip);
+  if (!intel) {
+    card.append(
+      head,
+      el('div', 'inv-muted', '本次结果没有带这个 IP 的画像（ASN / 网段 / 云厂商 / PTR 都没返回）。')
+    );
+    return card;
+  }
+  // 云厂商单独做成 pill 放标题行:在 ASM 里它不是顺带信息,而是"你看到的这台机器
+  // 可能不是原站"的告示 —— 它会改变上面"存活 1 个"该怎么读。
+  if (intel.cloud) head.append(pill(intel.cloud, 'info'));
+  card.append(head);
+
+  const ptr = Array.isArray(intel.ptr) ? intel.ptr : [];
+  const ports = Array.isArray(intel.internetdb_ports) ? intel.internetdb_ports : [];
+  const cpes = Array.isArray(intel.cpes) ? intel.cpes : [];
+  const vulns = Array.isArray(intel.vulns) ? intel.vulns : [];
+  const tags = Array.isArray(intel.tags) ? intel.tags : [];
+  const sources = Array.isArray(intel.sources) ? intel.sources : [];
+  const errors = Array.isArray(intel.errors) ? intel.errors : [];
+
+  const pairs = [
+    ['ASN', [intel.asn, intel.asn_name].filter(Boolean).join(' · ')],
+    ['网段', intel.netblock],
+    ['国家 / 注册局', [intel.country, intel.registry].filter(Boolean).join(' · ')],
+    ['云厂商', intel.cloud],
+    ['PTR', ptr.join(' / ')],
+    // 措辞必须写明"第三方观测":这些端口不是我们扫到的,拿来当结论会误导。
+    ['第三方端口', ports.length ? `${ports.join(', ')}（Shodan 观测，非本次扫描）` : null],
+    ['CPE', cpes.join(', ')],
+    ['CVE 候选', vulns.length ? `${vulns.join(', ')}（未验证）` : null],
+    ['标签', tags.join(', ')],
+    ['来源', sources.join(', ')],
+    ['失败', errors.join('; ')],
+  ];
+  if (hasValue(pairs)) card.append(kv(pairs));
+  return card;
+}
+
+/**
+ * 「资产清单」一行的详情。
+ *
+ * 分块按**证据来源**排,不按字段顺序排:型号是推断出来的,横幅 / CPE / 证书是观测到的,
+ * 读者要能一眼看出"这条结论是从哪条观测推出来的"。schema 里的 DeviceInfo 强制带
+ * evidence 就是为了这件事,详情区不把它露出来等于白留那个字段。
+ *
+ * 所有字段都可能缺(services / tls / device / http / ips / cname 都能是 null 或 []):
+ * 每一块都先判空再画,空块直接不出现,而不是留一个只有标题的空壳。
+ */
+function inventoryDetail(data, asset) {
+  const row = asset || {};
+  const box = el('div', 'inv-detail');
+  const section = (title, node) => {
+    if (!node) return;
+    box.append(el('h4', null, title));
+    box.append(node);
+  };
+
+  // ---- IP 画像 ----
+  const ips = Array.isArray(row.ips) ? row.ips : [];
+  const cname = Array.isArray(row.cname) ? row.cname : [];
+  if (ips.length || cname.length) {
+    const wrap = el('div');
+    ips.forEach((ip) => wrap.append(ipCard(data, row, ip)));
+    if (cname.length) wrap.append(kv([['CNAME', cname.join(' → ')]]));
+    section('IP 画像', wrap);
+  } else {
+    box.append(el('div', 'inv-muted', '没有解析到 IP：这一行只有名字本身的情报。'));
+  }
+
+  // ---- 服务横幅 ----
+  const services = Array.isArray(row.services) ? row.services : [];
+  if (services.length) {
+    const ul = el('ul', 'inv-list');
+    services.forEach((item) => {
+      const svc = item || {};
+      const li = el('li');
+      const port = svc.port === undefined || svc.port === null ? '?' : svc.port;
+      const who = [svc.service, svc.product, svc.version].filter(Boolean).join(' ');
+      li.append(el('span', null, `${port}/${svc.protocol || 'tcp'}` + (who ? ` ${who}` : '')));
+      if (svc.banner) li.append(el('span', 'inv-muted', ` — ${svc.banner}`));
+      ul.append(li);
+    });
+    section('服务横幅', ul);
+  }
+
+  // ---- 证书 ----
+  if (row.tls) {
+    const tls = row.tls;
+    const pairs = [
+      ['验证', tlsVerdict(tls)],
+      ['主体', tls.subject],
+      ['签发者', tls.issuer],
+      ['到期', tls.not_after],
+      ['剩余', tls.days_left === undefined || tls.days_left === null ? null : `${tls.days_left} 天`],
+      ['版本', tls.tls_version],
+      ['错误', tls.verification_error || tls.error],
+    ];
+    if (hasValue(pairs)) section('证书', kv(pairs));
+  }
+
+  // ---- 型号证据 ----
+  const device = row.device;
+  if (device) {
+    const pairs = [
+      ['厂商', device.vendor],
+      ['型号', device.model],
+      ['类别', categoryLabel(device.category)],
+      ['系统', device.os],
+      ['置信度', device.confidence],
+      ['说明', device.category === 'cdn' ? 'CDN / 云厂商边缘节点，不是原站设备' : null],
+    ];
+    const wrap = el('div');
+    if (hasValue(pairs)) wrap.append(kv(pairs));
+    const evidence = Array.isArray(device.evidence) ? device.evidence : [];
+    if (evidence.length) {
+      const ul = el('ul', 'inv-list');
+      evidence.forEach((line) => ul.append(el('li', null, line)));
+      wrap.append(ul);
+    } else {
+      // 按 schema,没有 evidence 就不该存在这个结论。真遇到就把话说出来,
+      // 而不是画一张看起来有依据的表。
+      wrap.append(el('div', 'inv-muted', '这条结论没有附证据。'));
+    }
+    section('型号证据', wrap);
+  } else if (row.device_note) {
+    section('型号', el('div', 'inv-muted', row.device_note));
+  }
+
+  // ---- 端口 / 角色 / 来源 / HTTP ----
+  const http = row.http || null;
+  const ports = Array.isArray(row.ports) ? row.ports : [];
+  const tech = Array.isArray(row.tech) ? row.tech : [];
+  const roles = Array.isArray(row.roles) ? row.roles : [];
+  const sources = Array.isArray(row.sources) ? row.sources : [];
+  const flags = Array.isArray(row.risk_flags) ? row.risk_flags : [];
+  const statusCode =
+    http && http.status_code !== undefined && http.status_code !== null ? `${http.status_code} ` : '';
+  const info = [
+    ['端口', ports.length ? ports.join(', ') : null],
+    ['角色', roles.length ? roles.join('、') : null],
+    ['来源', sources.length ? sources.join(', ') : null],
+    ['HTTP', http ? `${statusCode}${http.url || ''}`.trim() : null],
+    ['Server', http ? http.server : null],
+    ['X-Powered-By', http ? http.powered_by : null],
+    ['技术栈', tech.length ? tech.join(', ') : null],
+    ['安全头', http ? gradePill(http.grade) : null],
+    ['风险标记', flags.length ? flags.join(', ') : null],
+  ];
+  if (hasValue(info)) section('端口 / 角色 / 来源', kv(info));
+
+  // 上面每一块都是"有就画",所以走到底时至少已经有 IP 那一句 —— 不需要再兜一句话,
+  // 兜了也永远不会显示。
+  return box;
+}
+
+function panelInventory(data) {
+  const box = el('div');
+  // data 本身也兜一层:这一页的全部意义就是"没数据时也要把话说清楚",
+  // 它自己因为 data 是 undefined 而抛异常就太讽刺了。
+  const inv = data ? data.inventory : null;
+  // null 不是"没有资产",是"这一层没跑"(DEEP_SCAN_ENABLED=false)。画一张空表
+  // 等于告诉用户这个域干干净净 —— 所以这里只给一句话,并指到还能用的两页。
+  if (!inv) {
+    box.append(
+      el('div', 'empty', '深度情报已关闭（DEEP_SCAN_ENABLED=false），请用「子域名」「存活资产」两页。')
+    );
+    return box;
+  }
+
+  const assets = Array.isArray(inv.rows) ? inv.rows : [];
+  const total = Number.isFinite(Number(inv.total)) ? Number(inv.total) : assets.length;
+  const resolved = Number(inv.resolved) || 0;
+  const ratio = total ? `${Math.round((resolved / total) * 100)}%` : '-';
+
+  // 计数块回答"这份清单的证据密度有多高":5500 个子域里只有 3 个解析到 IP,
+  // 和 4000 个解析到 IP,是完全不同的两份资产。所以每块下面都要有一行解释。
+  const grid = el('div', 'metrics');
+  grid.append(
+    metricNode('主机总数', fmtInt(total), '子域发现去重后的主机'),
+    metricNode('解析到 IP', fmtInt(resolved), `占 ${ratio}`, resolved ? 'good' : ''),
+    metricNode(
+      '识别到型号',
+      fmtInt(inv.devices_identified),
+      '含厂商或型号（纯 CDN 不算）',
+      inv.devices_identified ? 'good' : ''
+    ),
+    metricNode('CDN 隐藏', fmtInt(inv.cdn_hosts), '原站不在看到的 IP 上', inv.cdn_hosts ? 'warn' : ''),
+    metricNode('未查', fmtInt(inv.unchecked), '预算 / 配额用尽', inv.unchecked ? 'warn' : '')
+  );
+  box.append(grid);
+
+  // 截断必须显式说出来:rows.length 与 total 对不上时不解释,就等于让人以为
+  // "扫到的就这么多"。
+  if (inv.truncated) {
+    const line = el('div', 'inv-note-line');
+    line.append(el('strong', null, '已截断'));
+    line.append(
+      document.createTextNode(
+        ` 只显示情报最丰富的 ${fmtInt(assets.length)} / ${fmtInt(total)} 行（受 INVENTORY_MAX_ROWS 限制）。`
+      )
+    );
+    box.append(line);
+  }
+  // 后端那句覆盖说明是英文的(它同时进导出报告),这里不翻译、原样放在等宽字体里:
+  // 它写的是"截断与解析覆盖"这类只有原话才精确的信息。
+  if (inv.note) box.append(el('div', 'inv-note-line mono', inv.note));
+
+  const headers = [
+    '主机',
+    '状态',
+    'IP',
+    '端口',
+    '设备型号',
+    '类别',
+    { label: '标题 / Server', cls: 'nowrap' },
+    '角色',
+    '来源',
+  ];
+  const cells = assets.map((asset) => {
+    const row = asset || {};
+    const http = row.http || null;
+    const ips = Array.isArray(row.ips) ? row.ips : [];
+    const cname = Array.isArray(row.cname) ? row.cname : [];
+    const ports = Array.isArray(row.ports) ? row.ports : [];
+    const roles = Array.isArray(row.roles) ? row.roles : [];
+    const sources = Array.isArray(row.sources) ? row.sources : [];
+    // CNAME 链平时藏在 title 里:它是"这台主机为什么解析到这个 IP"的解释,
+    // 单独占一列会让九列的表更挤,而它只有需要排查时才看。
+    const cnameTitle = cname.length ? `CNAME → ${cname.join(' → ')}` : '';
+    return [
+      { text: row.host || '-', cls: 'mono', title: cnameTitle },
+      hostStatusPill(row.status),
+      { text: ips.join(', ') || '-', cls: 'mono', title: cnameTitle },
+      // 端口与角色都不加 nowrap:九列的表一旦某几列不许换行,宽表就会横向溢出,
+      // 而溢出的那一列恰好是最右边的"来源" —— 用户看不到它,也不会想到要横向拖。
+      { text: ports.join(', ') || '-', cls: 'mono ports-cell' },
+      deviceCell(row.device, row.device_note),
+      { text: categoryLabel(row.device && row.device.category), cls: 'nowrap' },
+      {
+        text: http ? http.title || http.server || http.url || '-' : '-',
+        cls: 'tech-cell',
+        title: http ? httpTooltip(http) : '',
+      },
+      { text: roles.join('、') || '-' },
+      { text: sources.join(', ') || '-', cls: 'mono' },
+    ];
+  });
+
+  box.append(
+    searchableTable(headers, cells, {
+      placeholder: '过滤主机 / IP / 型号 / 角色 / 来源…',
+      empty: '清单里没有主机',
+      // 详情在这一个闭包里把"单元格下标 → 原始资产对象"配对好,不再传第二个等长的
+      // 数据数组:那种数组一旦错位,展开的就是另一台主机的画像,而界面上完全看不出来。
+      detail: (_cells, index) => inventoryDetail(data, assets[index]),
+    })
+  );
+
   return box;
 }
 
@@ -1274,6 +1866,24 @@ async function loadAdapterBar() {
   }
 }
 
+/**
+ * DNSSEC 三态。三者的差别是"结论 / 没结论",不是"好 / 坏":
+ *   signed   父区有 DS,签名链路存在
+ *   unsigned 父区明确没有 DS —— 这是结论
+ *   unknown  查询超时 / 无 NS,什么都没查到 —— **不是**"未启用"
+ * 把 unknown 画成 unsigned 的颜色,一次解析器抽风就会被读成"这个域没做 DNSSEC"。
+ */
+function dnssecPill(value) {
+  if (value === 'signed') return pill('已签名', 'ok');
+  if (value === 'unsigned') return pill('未签名', 'warning');
+  if (value === 'unknown') {
+    const node = pill('未知', 'muted');
+    node.title = '父区 DS 查询失败或被拒（不是"未启用 DNSSEC"）';
+    return node;
+  }
+  return pill('未查', 'muted');
+}
+
 function panelDns(dns) {
   const box = el('div');
   const rows = [];
@@ -1286,8 +1896,18 @@ function panelDns(dns) {
   push('MX', dns.mx);
   push('TXT', dns.txt);
   push('CAA', dns.caa);
+  // 1.1.9 的三个深度项:数量不定,所以进记录表而不是 kv ——
+  // 一条 SIP SRV 就说明这家组织自己跑语音(往往连着一个没人看管的 PBX 管理端),
+  // 而 SaaS 令牌是"它确实在用某个第三方"的直接证据,比端口猜测硬。
+  push('SRV', dns.srv);
+  push('PTR', dns.ptr);
+  push('SaaS', dns.saas);
   if (dns.soa) rows.push([pill('SOA', 'muted'), { text: dns.soa, cls: 'mono' }]);
 
+  // 字段存在但值为 null = "从已有记录里认不出来";字段根本不存在 = 旧版结果。
+  // 前者给一句灰字"未识别",后者干脆不画这一行 —— 否则旧结果的 DNS 页会凭空
+  // 多出三行"未识别",读起来像这次查询坏了。
+  const hasField = (key) => Object.prototype.hasOwnProperty.call(dns, key);
   box.append(
     kv([
       ['解析状态', dns.resolved ? pill('已解析', 'ok') : pill('无 A/AAAA', 'critical')],
@@ -1303,6 +1923,11 @@ function panelDns(dns) {
             ? pill('有 MX', 'muted')
             : pill('未配置 MX', 'warning'),
       ],
+      // 邮件服务商与 DNS 托管商都是从本次已有的 MX / NS 记录里读出来的,
+      // 没有多花一次查询 —— 它们回答的是"这家组织的 IT 栈长什么样"。
+      ['邮件服务商', hasField('mail_provider') ? dns.mail_provider || pill('未识别', 'muted') : null],
+      ['DNS 托管商', hasField('ns_provider') ? dns.ns_provider || pill('未识别', 'muted') : null],
+      ['DNSSEC', hasField('dnssec') ? dnssecPill(dns.dnssec) : null],
     ])
   );
   box.append(el('h2', null, '记录'));

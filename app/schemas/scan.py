@@ -186,6 +186,13 @@ class DnsIntel(BaseModel):
     为什么它和子域名列表一起给:子域名回答"有哪些名字",DNS 记录回答"这些名字归谁管、
     邮件往哪投、谁能签发证书"。CAA 缺失 + NS 指向陌生服务商,往往比多一条子域更值得
     跟进。
+
+    1.1.9 起多了四类"不需要再发一个包"的推断(SRV / DNSSEC / PTR / 服务商与 SaaS):
+    它们全都是**同一次 DNS 查询里顺带问的**,或者纯 CPU 从已有记录里读出来的。
+    之所以值得加:NS 和 MX 指向谁,直接回答"这家组织的 IT 栈长什么样" ——
+    用 Google Workspace 还是 Exchange Online、把域名托管在 Cloudflare 还是阿里云、
+    TXT 里有没有 Atlassian / Docusign / Zoom 的域校验令牌。这些是 ASM 里
+    "先建立资产画像"那一半,而它们的成本是零。
     """
 
     domain: str
@@ -203,6 +210,41 @@ class DnsIntel(BaseModel):
     )
     resolved: bool = Field(False, description="A/AAAA 是否有任一解析结果")
     error: Optional[str] = Field(None, description="整体查询失败原因(单类记录失败不算)")
+    # ---- 1.1.9 深度项 ----
+    srv: List[str] = Field(
+        default_factory=list,
+        description=(
+            'SRV 记录(问的是几个固定服务名:_sip._tcp / _sip._udp / _ldap._tcp / '
+            '_imaps._tcp / _submission._tcp / _xmpp-server._tcp),'
+            '格式 "服务名 → 优先级 权重 端口 目标"。有记录即有服务:'
+            "SIP 记录说明这家组织自己跑语音,往往连着一个没人看管的 PBX 管理端"
+        ),
+    )
+    ptr: List[str] = Field(
+        default_factory=list, description="主域 A 记录的反向解析(PTR),形如 \"1.2.3.4 → host.example.net\""
+    )
+    dnssec: Optional[str] = Field(
+        None,
+        description=(
+            "signed / unsigned / unknown。signed = 父区有 DS 记录(该域已启用 DNSSEC)。"
+            "unknown 不是\"没启用\",而是\"没查到/被挡住\" —— 两者必须分开,"
+            "否则一次解析器抽风就会被读成\"这个域没做 DNSSEC\""
+        ),
+    )
+    mail_provider: Optional[str] = Field(
+        None, description="从 MX 推断的邮件服务商(Google Workspace / Microsoft 365 / …)"
+    )
+    ns_provider: Optional[str] = Field(
+        None, description="从 NS 推断的 DNS 托管商(Cloudflare / 阿里云 / Route53 …)"
+    )
+    saas: List[str] = Field(
+        default_factory=list,
+        description=(
+            "从 TXT 域校验令牌推断出的第三方服务(Atlassian / Docusign / Zoom / "
+            "Adobe / Shopify / Facebook …)。令牌是\"这家组织确实在用这个 SaaS\"的直接证据,"
+            "比端口猜测硬,而且零网络成本"
+        ),
+    )
 
 
 # ==================== TLS 证书情报 ====================
@@ -287,6 +329,247 @@ class RiskSummary(BaseModel):
     items: List[RiskItem] = Field(
         default_factory=list, description="按严重度排序的聚合风险项(最多 20 条)"
     )
+
+
+# ==================== 深度情报(1.1.9) ====================
+#
+# 这一层的共同问题:"扫描完了,但我到底发现了什么?"
+#
+# 1.1.8 及之前的输出是三张互不相干的表:subdomains(名字)、assets(IP+端口)、
+# live_assets(HTTP 存活)。三张表之间只能靠人脑 join,而 join 的结果正是用户要的
+# 那份东西 —— "这台机器是什么、它归谁、上面跑着什么"。
+#
+# 所以 1.1.9 加一个 HostAsset(一行 = 一台主机),把三张表并成一张,
+# 再往上叠三类新证据:IP 画像(ASN / PTR / 云厂商)、域名注册(WHOIS/RDAP)、
+# 服务横幅与设备型号(SSH/SNMP/CPE)。
+#
+# 三条刻意的边界,后面每个模型都据此设计:
+#   1) **"没查到"和"没有"必须能分开**。所以状态字段用字符串枚举而不是 bool:
+#      status="unchecked" 表示这一轮压根没查它,不等于"查了,不存在"。
+#   2) **结论必须带证据**。设备型号是这个仓库里第一个"推断"而非"观测"出来的字段,
+#      所以 DeviceInfo 强制带 evidence 列表 —— 没有证据的结论不写进报告。
+#   3) **不确定的结论要能降级**。confidence 三档(high/medium/low)不是装饰:
+#      low 只用于"有信号但不该当结论"的场合,前端按颜色区分。
+
+
+class ServiceBanner(BaseModel):
+    """一个端口上的服务横幅 / 版本证据。
+
+    为什么值得单独存:横幅是判断"这台机器是什么"最便宜的证据 ——
+    `SSH-2.0-ROS` 一句话就说明对面是 MikroTik,`220 Microsoft FTP Service` 说明是
+    Windows 主机,`+OK Dovecot ready` 说明是自建邮局。它们都不需要登录、不需要漏洞,
+    只需要连上去读第一行。
+    """
+
+    port: int = Field(..., description="端口号")
+    protocol: str = Field("tcp", description="tcp / udp")
+    service: Optional[str] = Field(None, description="服务名:ssh / ftp / smtp / mysql / redis …")
+    product: Optional[str] = Field(None, description="产品名:OpenSSH / Microsoft FTP / RouterOS")
+    version: Optional[str] = Field(None, description="版本号(横幅里能读出来才有)")
+    banner: str = Field("", description="横幅原文(单行、截断、控制字符已转义)")
+    source: str = Field("banner", description="证据来源:banner / snmp / internetdb / nmap / fofa")
+
+
+class DeviceInfo(BaseModel):
+    """一台主机的"型号"结论 —— 厂商 + 型号 + 设备类别 + 置信度 + 证据。
+
+    这是整个工具里唯一一个**推断**出来的字段,所以规则比别处严:
+
+      - ``evidence`` 至少一条,内容是"哪条信号说了什么"(如
+        ``snmp sysDescr: Cisco IOS Software, C2960S Software ...``)。
+        没有证据时整个对象为 None,而不是给一个"unknown"的空壳 ——
+        前端看到 None 会写"未识别",看到空壳会以为识别过。
+      - ``confidence`` 只取 high / medium / low:
+          high   硬件级证据(SNMP sysDescr、硬件 CPE `cpe:/h:`、厂商专属 SSH 横幅)
+          medium 厂商级证据(Server 头、证书 CN/O、页面标题里的品牌)
+          low    只有弱信号(端口组合、通用 HTTP 指纹)—— **不足以当结论**
+      - ``model`` 允许为 None:很多设备只能认出厂商(Cisco)认不出型号(C2960)。
+        "Cisco,型号未知"是有价值的结论,"Cisco C2960"是猜的就要写 None。
+    """
+
+    vendor: Optional[str] = Field(None, description="厂商:Cisco / H3C / 华为 / Synology / …")
+    model: Optional[str] = Field(None, description="型号:C2960S / RouterOS RB750Gr3 / DS920+")
+    category: Optional[str] = Field(
+        None,
+        description=(
+            "设备类别:router / switch / firewall / nas / camera / printer / "
+            "ipmi / ups / pbx / iot / server / cdn / appliance"
+        ),
+    )
+    os: Optional[str] = Field(None, description="操作系统:IOS 15.2 / RouterOS 7 / DSM 7.1")
+    confidence: str = Field("low", description="high / medium / low")
+    evidence: List[str] = Field(
+        default_factory=list, description="证据行(如 'snmp sysDescr: …'),至少一条"
+    )
+
+
+class IpIntel(BaseModel):
+    """一个 IP 的画像:归属(ASN/网段/国家)、反解、云厂商,以及 Shodan 的被动观测。
+
+    数据来源分三类,刻意都记在 ``sources`` 里,因为它们的新鲜度完全不同:
+
+      - **Team Cymru DNS**(ASN / 网段 / 国家):权威、实时、零成本,一个 TXT 查询;
+      - **反解 PTR**:经常能直接读出主机角色(``mail.`` / ``vpn.`` / ``db.``);
+      - **Shodan InternetDB**:别人已经扫过的结果(开放端口 / CPE / CVE 候选)。
+        它**不是我们扫的**,也不是我们验证过的 —— 所以端口放在 ``internetdb_ports``
+        而不是和"我们自己扫到的端口"混在一起,``vulns`` 的措辞一律是"候选"。
+    """
+
+    ip: str
+    ptr: List[str] = Field(default_factory=list, description="反向解析得到的主机名(可多条)")
+    asn: Optional[str] = Field(None, description="AS 号,形如 AS13335")
+    asn_name: Optional[str] = Field(None, description="AS 名称,形如 CLOUDFLARENET, US")
+    netblock: Optional[str] = Field(None, description="所属网段,形如 1.1.1.0/24")
+    country: Optional[str] = Field(None, description="注册国家/地区代码")
+    registry: Optional[str] = Field(None, description="注册局:arin / ripencc / apnic / lacnic / afrinic")
+    cloud: Optional[str] = Field(
+        None,
+        description=(
+            "云厂商 / CDN 判定(Cloudflare / AWS / Azure / 阿里云 / 腾讯云 / "
+            "Akamai …)。它不是「这台机器是云主机」的同义词:CDN 边缘上的 IP "
+            "说明你看到的不是原站 —— 这一条直接影响「存活 1 个」该怎么读"
+        ),
+    )
+    internetdb_ports: List[int] = Field(
+        default_factory=list, description="Shodan 看到过的开放端口(**第三方观测,非本次扫描结果**)"
+    )
+    cpes: List[str] = Field(default_factory=list, description="CPE 指纹(cpe:/h:… 是硬件,直接对应型号)")
+    tags: List[str] = Field(default_factory=list, description="Shodan 打的标签:cdn / cloud / database / vpn …")
+    vulns: List[str] = Field(
+        default_factory=list, description="Shodan 标注的 **候选** CVE(未验证,不能当漏洞结论)"
+    )
+    hostnames_seen: int = Field(0, description="Shodan 认为解析到该 IP 的主机名数量")
+    sources: List[str] = Field(default_factory=list, description="本 IP 用到了哪些来源")
+    errors: List[str] = Field(default_factory=list, description="各来源的失败原因(逐个隔离)")
+
+
+class WhoisInfo(BaseModel):
+    """域名注册信息(RDAP 优先,WHOIS:43 兜底)。
+
+    它回答的是 ASM 最基础的两个问题:**这个域名是谁的、还能用多久**。
+    到期时间是这里最容易被低估的一项 —— 域名过期比任何服务器漏洞都更致命,
+    而它每天都在静默倒计时。
+
+    ``source`` 必须写明数据来自 RDAP 还是 WHOIS:两者的字段完整度差别很大
+    (RDAP 有结构化事件与状态,WHOIS 是自由文本),读者要知道自己在看哪一种。
+    """
+
+    domain: str
+    registrar: Optional[str] = Field(None, description="注册商")
+    registrant: Optional[str] = Field(None, description="注册人/组织(隐私保护时可能为空)")
+    created: Optional[str] = Field(None, description="注册时间(ISO 日期)")
+    updated: Optional[str] = Field(None, description="最后变更时间")
+    expires: Optional[str] = Field(None, description="到期时间")
+    age_days: Optional[int] = Field(None, description="域名年龄(天);很小的数字意味着新上线,值得关注")
+    expires_in_days: Optional[int] = Field(None, description="距到期天数;负数=已过期")
+    statuses: List[str] = Field(default_factory=list, description="注册状态(clientTransferProhibited 等)")
+    nameservers: List[str] = Field(default_factory=list, description="注册信息里登记的 NS")
+    abuse_email: Optional[str] = Field(None, description="注册商/注册人滥用举报邮箱")
+    source: str = Field("", description="rdap:<server> / whois:<server> / none")
+    note: str = Field("", description="人读补充说明(如隐私保护导致注册人为空)")
+    error: Optional[str] = Field(None, description="整体失败原因")
+
+
+class HostHttp(BaseModel):
+    """一台主机上的一次 HTTP 观测(资产清单里的紧凑视图)。
+
+    刻意不复用 ``LiveAsset``:后者挂着证书、安全头、评分等一大坨,
+    清单里 1000 行各带一份会让响应体膨胀到几十 MB。这里只留"一眼要看的"。
+    """
+
+    url: str
+    status_code: int = Field(..., description="HTTP 状态码")
+    title: Optional[str] = Field(None, description="页面标题(截断)")
+    server: Optional[str] = Field(None, description="Server 响应头")
+    powered_by: Optional[str] = Field(None, description="X-Powered-By")
+    content_type: Optional[str] = Field(None, description="Content-Type")
+    content_length: Optional[int] = Field(None, description="响应体字节数")
+    redirect_to: Optional[str] = Field(None, description="3xx 的 Location")
+    grade: Optional[str] = Field(None, description="安全响应头等级 A-F")
+
+
+class HostAsset(BaseModel):
+    """**资产清单的一行** —— 一台主机的全部已知信息。
+
+    这是 1.1.9 的主产出。它把以前散在四处的信息按"主机"这个唯一键并到一起:
+    名字(来自 subdomains)、IP 与 CNAME(来自本轮 DNS 解析)、端口(来自 FOFA /
+    InternetDB / nmap / naabu)、HTTP 观测(来自探活)、服务横幅(来自横幅抓取)、
+    型号(来自 device 指纹融合)。
+
+    为什么 ``status`` 是字符串而不是 bool:
+      resolved(解析到 IP)/ unresolved(解析了但没记录)/ nxdomain(不存在)/
+      unchecked(这一轮没查它,比如配额用完)。
+    把 unchecked 混进 unresolved 会让"配额不够"看起来像"资产消失",
+    这正是这份清单最容易撒的谎。
+    """
+
+    host: str = Field(..., description="主机名(FQDN)")
+    status: str = Field(
+        "unchecked", description="resolved / unresolved / nxdomain / unchecked"
+    )
+    ips: List[str] = Field(default_factory=list, description="解析到的 IP(本轮 DNS)")
+    cname: List[str] = Field(default_factory=list, description="CNAME 链(有则记录,是接管与 CDN 判定的依据)")
+    sources: List[str] = Field(
+        default_factory=list, description="哪些被动源/工具见过这台主机(来源可追溯)"
+    )
+    ports: List[int] = Field(default_factory=list, description="已知开放端口(合并所有来源)")
+    http: Optional[HostHttp] = Field(None, description="HTTP 观测(仅主动探测有)")
+    tech: List[str] = Field(default_factory=list, description="技术指纹(自研识别 + 外部工具合并)")
+    tls: Optional[TlsInfo] = Field(None, description="证书情报")
+    services: List[ServiceBanner] = Field(
+        default_factory=list, description="端口横幅 / SNMP 等主动服务证据"
+    )
+    device: Optional[DeviceInfo] = Field(
+        None, description="主机型号结论;None = 没有足够证据,**不是**…unknown 设备…"
+    )
+    device_note: str = Field(
+        "", description="为什么没能识别型号(中文):CDN 边缘 / 无端口证据 / 仅弱信号 …"
+    )
+    roles: List[str] = Field(
+        default_factory=list,
+        description=(
+            "角色标签:mail / vpn / admin / api / dev / db / cdn / git / ci / nas / "
+            "camera / printer / iot。由主机名 + 端口 + 横幅推断,**是标签不是结论**"
+        ),
+    )
+    risk_flags: List[str] = Field(
+        default_factory=list, description="这条资产上的风险标记代码(与 risk.items 的 code 对齐)"
+    )
+
+
+class Inventory(BaseModel):
+    """一次扫描的资产总账(资产清单)。
+
+    ``total`` 是**本次发现的主机总数**,``rows`` 是其中的一部分(受
+    INVENTORY_MAX_ROWS 限制,排序规则见 inventory.py)。两个数字必须同时出现:
+    只给 ``len(rows)`` 会让人以为扫到的就这么多。
+
+    ``resolved``/``unresolved``/``nxdomain``/``unchecked`` 四个计数之和**等于**
+    ``total`` —— 这是内部一致性约束,由 inventory.py 保证并测试。
+    它们回答"这份清单的证据密度有多高":5500 个子域里只有 3 个解析到 IP,
+    和 5500 个里 4000 个解析到 IP,是完全不同的两份资产。
+    """
+
+    total: int = Field(0, description="本次发现的主机总数")
+    rows: List[HostAsset] = Field(default_factory=list, description="资产清单(按情报丰富度排序,可能被截断)")
+    ip_intel: Dict[str, IpIntel] = Field(
+        default_factory=dict,
+        description=(
+            "本次做过画像的 IP → 画像详情(键是 IP)。**单独放一份而不是只挂在行上**:"
+            "一个 IP 可能被几十台主机共用(CDN 边缘、共享虚拟主机),在每一行里复制一遍"
+            "会让 JSON 膨胀好几倍;而且一个 IP 的归属信息与它挂了几台主机无关。"
+            "行里的 ``ips`` 就是这里的键,读者按需 join"
+        ),
+    )
+    truncated: bool = Field(False, description="rows 是否因 INVENTORY_MAX_ROWS 被截断")
+    resolved: int = Field(0, description="解析到 IP 的主机数")
+    unresolved: int = Field(0, description="解析了但没有 A/AAAA 的主机数")
+    nxdomain: int = Field(0, description="DNS 明确不存在(NXDOMAIN)的主机数")
+    unchecked: int = Field(0, description="本轮没来得及查的主机数(配额/预算用尽)")
+    ips_total: int = Field(0, description="清单里出现的不同 IP 数")
+    devices_identified: int = Field(0, description="识别出型号/厂商的主机数")
+    cdn_hosts: int = Field(0, description="落在 CDN/云厂商 IP 上的主机数(原站被隐藏)")
+    note: str = Field("", description="覆盖度人读说明(英文):截断、预算、跳过原因")
 
 
 # ==================== 外部工具适配层(1.1.0) ====================
@@ -465,6 +748,21 @@ class ScanData(BaseModel):
     enrichment: Optional[EnrichmentReport] = Field(
         None, description="外部工具适配层的总账(未启用时为 None,与 1.0 输出完全一致)"
     )
+    whois: Optional[WhoisInfo] = Field(
+        None,
+        description=(
+            "域名注册信息(RDAP / WHOIS,1.1.9)。None = 本轮没查(DEEP_WHOIS_ENABLED=false "
+            "或没抢到预算),**不是**“查了没有信息”"
+        ),
+    )
+    inventory: Optional[Inventory] = Field(
+        None,
+        description=(
+            "**资产清单**(1.1.9):一行一台主机,把名字 / IP / 端口 / HTTP / 型号 / "
+            "IP 画像并到一起。None = 深度层被关掉(DEEP_SCAN_ENABLED=false)或本轮只跑了"
+            "主动那一段,此时用 subdomains + assets 两张老表"
+        ),
+    )
 
 
 class ScanResponse(BaseModel):
@@ -499,9 +797,25 @@ class LiveAsset(BaseModel):
     tech: List[str] = Field(
         default_factory=list,
         description=(
-            "技术 / 产品指纹(1.1.0 新增)。自研探活不产出这一项,由外部工具"
-            "(httpx -tech-detect / whatweb)补齐。空列表 = 没跑或未识别,不代表没有技术栈。"
+            "技术 / 产品指纹。1.1.0 起由外部工具(httpx -tech-detect / whatweb)补齐;"
+            "1.1.9 起自研探活也会从 Server / X-Powered-By / Set-Cookie / meta generator "
+            "里读出基础指纹 —— 不装任何外部工具时这一栏也不再全空。"
+            "空列表 = 没跑或未识别,不代表没有技术栈。"
         ),
+    )
+    powered_by: Optional[str] = Field(
+        None, description="X-Powered-By(1.1.9);常直接暴露框架与版本"
+    )
+    cookies: List[str] = Field(
+        default_factory=list,
+        description=(
+            "Set-Cookie 里出现的 cookie 名(1.1.9,只留名字不留值)。"
+            "名字本身就是指纹:PHPSESSID / JSESSIONID / ASP.NET_SessionId / "
+            "laravel_session / csrftoken 各自对应一套技术栈"
+        ),
+    )
+    device: Optional[DeviceInfo] = Field(
+        None, description="该主机的型号结论(1.1.9,主动证据融合后才有)"
     )
     tls: Optional[TlsInfo] = Field(None, description="该端点的 TLS 证书情报(仅 https)")
     security: Optional[SecurityHeaders] = Field(

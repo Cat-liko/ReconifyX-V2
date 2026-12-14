@@ -18,11 +18,44 @@ import pytest
 
 from app.core import cache
 from app.schemas.scan import DnsIntel
+from app.services.deep.resolve import STATUS_RESOLVED, HostResolution
 
 
 async def _fake_dns_collect(domain: str, settings) -> DnsIntel:
     """离线桩:固定返回一条 A 记录,让发现层有 dns 字段可断言。"""
     return DnsIntel(domain=domain, a=["192.0.2.1"], ns=["ns1.example.net"], resolved=True)
+
+
+async def _fake_resolve(hosts, domain, settings, *, budget=None):
+    """离线桩:所有主机名都"解析到" 192.0.2.1(TEST-NET-1,永远不可路由)。
+
+    为什么必须有个桩:1.1.9 的资产清单会对发现的每个子域做真实 DNS 查询。
+    没有这道桩,任何跑 `scan` 的测试都会去问公网解析器 —— 在 CI 上挂,
+    在有网的开发机上"碰巧能过",而那种测试等于没有。
+    """
+    out = {}
+    for host in hosts:
+        out[host] = HostResolution(host=host, status=STATUS_RESOLVED, ips=["192.0.2.1"])
+    return out, "stubbed resolve (offline)"
+
+
+async def _fake_ip_intel(ips, settings, *, budget=None):
+    """离线桩:不做任何第三方 IP 画像(InternetDB / Team Cymru 都不碰)。"""
+    return {}
+
+
+async def _fake_whois(domain, settings):
+    """离线桩:该域名没有注册信息可查(与真实失败区分由 whois 模块自己测试)。"""
+    return None
+
+
+async def _fake_banner_services(ips, ports, settings, *, budget=None):
+    """离线桩:横幅抓取会连真实 TCP 端口,测试里一律空手而归。"""
+    return {}, ""
+
+
+async def _fake_snmp(ips, settings, *, budget=None):
+    return {}, ""
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +89,17 @@ def _clean_process_state(monkeypatch):
 
     # 离线:DNS 情报查询一律走桩,避免测试依赖真实 DNS
     monkeypatch.setattr("app.main.dns_service.collect", _fake_dns_collect)
+
+    # 离线:1.1.9 深度情报层的四个出口全部打桩。逐个理由:
+    #   resolve_hosts   真实 DNS 查询(5500 个子域会让测试跑几分钟并依赖外网)
+    #   ip_intel.collect 真实 HTTPS 到 InternetDB / Team Cymru
+    #   whois.lookup    真实 RDAP / whois:43
+    #   collect_services / collect_snmp  真实 TCP / UDP 到 192.0.2.1(不可路由,每次都要等超时)
+    monkeypatch.setattr("app.services.deep.resolve.resolve_hosts", _fake_resolve)
+    monkeypatch.setattr("app.services.deep.ip_intel.collect", _fake_ip_intel)
+    monkeypatch.setattr("app.services.deep.whois.lookup", _fake_whois)
+    monkeypatch.setattr("app.services.deep.active.collect_services", _fake_banner_services)
+    monkeypatch.setattr("app.services.deep.active.collect_snmp", _fake_snmp)
 
     yield
 

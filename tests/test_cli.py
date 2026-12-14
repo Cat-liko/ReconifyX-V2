@@ -228,3 +228,256 @@ def test_summary_adds_primary_and_subdomains(capsys):
 
 def test_summary_is_zero_when_nothing_is_spoofable(capsys):
     assert _summary_for(capsys, False, 0) == "0"
+
+
+# ==================== 深度情报(1.1.9):资产清单 / WHOIS / DNS 深度 ====================
+
+
+def _inventory(**overrides):
+    inventory = {
+        "total": 5503,
+        "truncated": False,
+        "resolved": 1200,
+        "unresolved": 300,
+        "nxdomain": 4000,
+        "unchecked": 3,
+        "ips_total": 900,
+        "devices_identified": 2,
+        "cdn_hosts": 40,
+        "note": "",
+        "ip_intel": {},
+        "rows": [
+            {
+                "host": "r1.corp.example.com",
+                "status": "resolved",
+                "ips": ["192.0.2.10"],
+                "ports": [22],
+                "http": {"url": "https://r1", "status_code": 200, "title": "Router admin"},
+                "services": [{"port": 22, "service": "ssh", "product": "OpenSSH",
+                              "version": "8.2"}],
+                "device": {"vendor": "Cisco", "model": "C2960S", "category": "switch",
+                           "confidence": "high", "evidence": ["snmp sysDescr: Cisco IOS"]},
+                "device_note": "",
+            },
+            {
+                "host": "nas.corp.example.com",
+                "status": "resolved",
+                "ips": ["198.51.100.7"],
+                "ports": [445],
+                "http": None,
+                "services": [],
+                "device": {"vendor": "Synology", "model": "DS920+", "category": "nas",
+                           "confidence": "medium", "evidence": ["cpe: cpe:/h:synology:ds920+"]},
+                "device_note": "",
+            },
+            {
+                "host": "cdn.corp.example.com",
+                "status": "resolved",
+                "ips": ["203.0.113.9"],
+                "ports": [],
+                "http": {"url": "https://cdn", "status_code": 200, "title": None,
+                         "server": "cloudflare"},
+                "services": [],
+                "device": None,
+                "device_note": "落在 CDN/云厂商 IP 上,型号不可见",
+            },
+        ],
+    }
+    inventory.update(overrides)
+    return inventory
+
+
+def test_inventory_section_counts_by_resolution_status(capsys):
+    """一行数字必须把"没查"和"不存在"分开 —— 这是清单最容易撒的谎。"""
+    cli._print_inventory(_inventory(), cli._Painter(False))
+    out = capsys.readouterr().out
+
+    assert "资产清单: 5,503 台" in out
+    assert "解析 1,200 / 无记录 300 / 不存在 4,000 / 未查 3" in out
+
+
+def test_inventory_table_shows_model_and_explains_dashes(capsys):
+    cli._print_inventory(_inventory(), cli._Painter(False))
+    out = capsys.readouterr().out
+
+    assert "Cisco C2960S" in out
+    assert "Synology DS920+" in out
+    # 没识别的主机留破折号,原因单独一行说明(不然读者会以为是漏采)
+    assert "— 表示未识别型号:落在 CDN/云厂商 IP 上,型号不可见 ×1" in out
+
+
+def test_inventory_section_reports_the_category_mix(capsys):
+    cli._print_inventory(_inventory(), cli._Painter(False))
+    out = capsys.readouterr().out
+
+    assert "识别到型号: 2 台" in out
+    assert "nas 1" in out and "switch 1" in out
+
+
+def test_inventory_section_reports_truncation(capsys):
+    rows = _inventory()["rows"] * 9  # 27 行 > 20
+    cli._print_inventory(_inventory(rows=rows, truncated=True), cli._Painter(False))
+    out = capsys.readouterr().out
+
+    assert "仅显示前 20 行(共 27 行)" in out
+    # "报告只列前 20 行"和"清单被上限截断"是两件事,都要说
+    assert "清单已按上限截断,全量主机 5,503 台" in out
+
+
+def test_inventory_section_prints_the_coverage_note(capsys):
+    cli._print_inventory(
+        _inventory(note="showing 800 of 5503 row(s)"), cli._Painter(False)
+    )
+    assert "showing 800 of 5503 row(s)" in capsys.readouterr().out
+
+
+def test_inventory_section_survives_nulls(capsys):
+    """半次写入的 payload 里这些键可能是 None,终端输出不能崩。"""
+    cli._print_inventory(
+        {"total": None, "rows": [{"host": "a.example.com", "ips": None, "http": None}],
+         "ip_intel": None},
+        cli._Painter(False),
+    )
+    out = capsys.readouterr().out
+    assert "a.example.com" in out
+
+
+def test_summary_is_unchanged_for_a_legacy_payload(capsys):
+    """1.1.8 的老结果没有 inventory / whois,摘要里一个字都不该多出来。"""
+    cli._print_summary(
+        {"domain": "example.com", "plan": "Pro",
+         "result": {"total_found": 1, "subdomains": ["a.example.com"]}},
+        [],
+        cli._Painter(False),
+    )
+    out = capsys.readouterr().out
+
+    assert "资产清单" not in out
+    assert "域名注册" not in out
+
+
+def test_summary_prints_inventory_and_whois(capsys):
+    cli._print_summary(
+        {
+            "domain": "corp.example.com",
+            "plan": "Ultra",
+            "result": {
+                "total_found": 5503,
+                "subdomains": [],
+                "inventory": _inventory(),
+                "whois": {"domain": "corp.example.com", "registrar": "Example Registrar",
+                          "expires": "2026-12-01", "expires_in_days": 12,
+                          "source": "rdap:rdap.verisign.com"},
+            },
+        },
+        [],
+        cli._Painter(False),
+    )
+    out = capsys.readouterr().out
+
+    assert "资产清单: 5,503 台" in out
+    assert "域名注册" in out
+    assert "Example Registrar" in out
+    assert "12 天" in out
+
+
+def test_whois_section_marks_an_expired_domain(capsys):
+    cli._print_whois(
+        {"domain": "corp.example.com", "registrar": "Example Registrar",
+         "expires": "2026-12-01", "expires_in_days": -13, "source": "rdap:x"},
+        cli._Painter(False),
+    )
+    out = capsys.readouterr().out
+
+    assert "已过期 13 天" in out
+    assert "rdap:x" in out
+
+
+def test_whois_section_shows_a_failed_lookup(capsys):
+    cli._print_whois(
+        {"domain": "corp.example.com", "source": "none", "error": "rdap: timeout after 8s"},
+        cli._Painter(False),
+    )
+    out = capsys.readouterr().out
+
+    assert "查询失败:rdap: timeout after 8s" in out
+
+
+def test_dns_depth_prints_the_new_fields(capsys):
+    cli._print_dns_depth(
+        {
+            "srv": ["_sip._tcp → 10 5 5060 sip.corp.example.com"],
+            "dnssec": "unknown",
+            "mail_provider": "Microsoft 365",
+            "ns_provider": "Cloudflare",
+            "saas": ["Atlassian (TXT)"],
+        },
+        cli._Painter(False),
+    )
+    out = capsys.readouterr().out
+
+    assert "_sip._tcp → 10 5 5060 sip.corp.example.com" in out
+    # unknown 不是"没启用":一次解析器抽风就会被读成定论,措辞必须留着
+    assert "unknown(没查到,不等于未启用)" in out
+    assert "Microsoft 365" in out
+    assert "Cloudflare" in out
+    assert "Atlassian (TXT)" in out
+
+
+def test_dns_depth_prints_nothing_for_an_old_result(capsys):
+    cli._print_dns_depth({"a": ["192.0.2.1"]}, cli._Painter(False))
+    assert capsys.readouterr().out == ""
+
+
+def test_dns_command_prints_the_deep_items(monkeypatch, capsys):
+    from app.schemas.scan import DnsIntel
+    from app.services import dns_service
+
+    async def _fake_collect(domain, _settings):
+        return DnsIntel(
+            domain=domain,
+            a=["192.0.2.1"],
+            resolved=True,
+            srv=["_ldap._tcp → 0 100 389 dc.example.com"],
+            dnssec="signed",
+            mail_provider="Google Workspace",
+            ns_provider="AWS Route 53",
+            saas=["Zoom (TXT)"],
+            ptr=["192.0.2.1 → dc.example.com"],
+        )
+
+    monkeypatch.setattr(dns_service, "collect", _fake_collect)
+
+    assert cli.main(["dns", "example.com", "--no-color"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+
+    assert "_ldap._tcp → 0 100 389 dc.example.com" in out
+    assert "signed(已启用)" in out
+    assert "Google Workspace" in out
+    assert "AWS Route 53" in out
+    assert "Zoom (TXT)" in out
+    assert "192.0.2.1 → dc.example.com" in out
+
+
+def test_dns_json_output_carries_the_deep_fields(monkeypatch, capsys):
+    """``dns --json`` 是脚本接口,新字段不能只出现在人类输出里。"""
+    import json
+
+    from app.schemas.scan import DnsIntel
+    from app.services import dns_service
+
+    async def _fake_collect(domain, _settings):
+        return DnsIntel(
+            domain=domain, resolved=True, dnssec="unsigned", mail_provider="Zoho",
+            saas=["Atlassian (TXT)"],
+        )
+
+    monkeypatch.setattr(dns_service, "collect", _fake_collect)
+
+    assert cli.main(["dns", "example.com", "--json"]) == cli.EXIT_OK
+    body = json.loads(capsys.readouterr().out)
+
+    assert body["dnssec"] == "unsigned"
+    assert body["mail_provider"] == "Zoho"
+    assert body["saas"] == ["Atlassian (TXT)"]
+

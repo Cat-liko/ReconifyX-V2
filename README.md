@@ -2,11 +2,13 @@
 
 [English](README.en.md) | **简体中文**
 
-**本地自部署的攻击面管理（ASM）工具**：输入一个域名，一次扫描给出子域名、存活资产、TLS 证书与安全响应头、SPF/DMARC 邮件伪造风险、子域名接管风险、风险总账，以及与上一次扫描的差异。
+**本地自部署的攻击面管理（ASM）工具**：输入一个域名，一次扫描给出子域名、存活资产、TLS 证书与安全响应头、SPF/DMARC 邮件伪造风险、子域名接管风险、风险总账，以及与上一次扫描的差异。1.1.9 起还给出**资产清单**：一行一台主机，把名字、IP、端口、HTTP、设备型号、IP 归属与域名注册并到一起。
 
 > **Local, self-hosted attack surface management.** One domain in, one report out:
 > subdomains, live assets, TLS & security-header intel, SPF/DMARC spoofing risk,
 > subdomain takeover, a weighted risk score, and a diff against the previous scan.
+> Since 1.1.9 also an **inventory**: one row per host, joining its names, IPs, ports,
+> HTTP evidence, device model, IP ownership and domain registration.
 
 ```bash
 pip install -r requirements.txt
@@ -19,7 +21,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-284%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1559%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -53,9 +55,13 @@ ReconifyX 用三条逐层加深的管线回答这四个问题，并把"数据可
 
 | 计划 | 做什么 | 增量产出 |
 |---|---|---|
-| **Basic** | 被动子域名发现（证书透明度 + 13 个冗余源 + 可选 FOFA）+ DNS 情报 | 子域名、IP 资产、A/AAAA/NS/MX/TXT/CAA/SOA |
-| **Pro** | Basic + 高并发 HTTP 探活 + TLS 证书 + 安全响应头 + 全域 SPF/DMARC 审计 | 存活资产、证书有效期/信任链、缺失的安全头、可伪造的邮件域 |
-| **Ultra** | Pro + 子域名接管检测（CNAME × 悬空页面指纹双信号） | High/Low 置信度的接管结论 |
+| **Basic** | 被动子域名发现（证书透明度 + 13 个冗余源 + 可选 FOFA）+ DNS 情报 | 子域名、IP 资产、A/AAAA/NS/MX/TXT/CAA/SOA；**资产清单（名字/IP/端口/来源）、IP 画像（ASN/国家/PTR/云）、域名注册（RDAP/WHOIS）、DNS 深度（SRV/DNSSEC/邮件与 DNS 服务商/SaaS 令牌）**（1.1.9） |
+| **Pro** | Basic + 高并发 HTTP 探活 + TLS 证书 + 安全响应头 + 全域 SPF/DMARC 审计 | 存活资产、证书有效期/信任链、缺失的安全头、可伪造的邮件域；**探活只打本轮解析出 IP 的名字、服务横幅与主机型号（推断，带置信度与证据）、自研技术指纹**（1.1.9） |
+| **Ultra** | Pro + 子域名接管检测（CNAME × 悬空页面指纹双信号） | High/Low 置信度的接管结论（与 Pro 同一套深度情报） |
+
+**型号只在 Pro/Ultra 出现**，而且必须过主动探测那道闸（见下）：Basic 是纯被动，没有横幅
+与 SNMP 证据，清单里每一行会写明"为什么没有型号"（没解析到 IP / 落在 CDN 后面 / 没有开放
+端口证据）。这不是缺陷，是这一层刻意的边界 —— 型号是推断出来的，没有证据就不该有结论。
 
 所有计划都会额外产出**风险总账**（0-100 加权分 + A-F 等级 + 按严重度排序的聚合项），
 Ultra 与 Pro 的结果还能和该域名的上一次扫描做**差异对比**。
@@ -191,6 +197,82 @@ D:\Rx\
   半年后想知道"这个源到底有没有用"，看这个数就能决定删不删；
 - **可按源关闭**：`PASSIVE_EXTRA_SOURCES=none` 全关，或 `PASSIVE_EXTRA_SOURCES=otx,urlscan`
   只留点名的（点名却没配 key 的会以 `skipped` 出现在报告里，不会静默消失）。
+
+## 1.1.9：资产清单 —— 一行一台主机
+
+1.1.8 及之前的输出来自三条互不相干的通道：子域名清单说"有哪些名字"，IP 资产说"有哪些
+机器"，存活资产说"哪些 HTTP 回了话"。三张表之间的 join 只能由人脑完成，而 join 出来的
+那份东西才是用户真正要的："这台机器是什么、它归谁、上面跑着什么"。
+
+1.1.9 把三张表按"主机"并成一行，再往上叠三类新证据。每一类刻意标出它**会不会碰目标**：
+
+| 产出 | 回答什么 | 数据来自 | 碰目标？ |
+|---|---|---|---|
+| **资产清单** `inventory` | 一行一台主机：名字 / IP / 端口 / HTTP / 型号 / 角色 / 来源 | 前几段的 join（纯 CPU） | 否 |
+| **主机型号** `device` | 厂商 / 型号 / 类别 / **置信度** / **证据** | SNMP sysDescr、硬件 CPE、SSH 横幅、Server 头、TLS、端口组合 | **是**（横幅 + SNMP） |
+| **IP 画像** `ip_intel` | 这个 IP 归谁：ASN / 网段 / 国家 / 反解 / 云或 CDN | Team Cymru DNS、PTR、Shodan InternetDB | 否 |
+| **域名注册** `whois` | 这个域是谁的、**还能用多久** | IANA RDAP 引导 → 注册局 RDAP，兜底 whois:43 | 否 |
+| **DNS 深度** `dns.*` | 这家组织的 IT 栈：自建服务 / DNSSEC / 邮件与 DNS 托管商 / 在用的 SaaS | 同一次 DNS 查询（10 类并发） | 否 |
+
+### 清单里最重要的不是表格，是第一行
+
+`total` 与 `rows` 同时给：`rows` 受 `INVENTORY_MAX_ROWS`（默认 800）限制，截断时 `truncated`
+与说明一起写出来。四种状态分开计数，且四者之和等于 `total`：`resolved`（解析到 IP）/
+`unresolved`（查了，没有地址）/ `nxdomain`（明确不存在）/ `unchecked`（这一轮没查，预算或
+配额用尽）。**`unchecked` 不能被读成 `unresolved`** —— 一个是"我们没查"，一个是"资产没了"，
+处置方式相反，而混在一起时"配额不够"看起来就和"资产消失"一模一样。
+
+实测这一条有多要紧：example.com 的 5503 个子域里只有 3 个能解析出 IP。按名字列清单会让人
+高估自己的暴露面，按主机列不会。清单也按情报丰富度排序（有型号 > 有 HTTP > 有 IP > 有端口 >
+有角色），不按字母序 —— 人只看得到第一屏，字母序会把几千个只剩名字的历史残留混进来。
+
+### 型号是推断，所以带置信度、带证据，也允许不给结论
+
+`confidence` 三档，只由**最强的那条证据**决定，不让多条弱证据投票升级：
+
+- `high`：SNMP sysDescr、硬件 CPE（`cpe:/h:`）、厂商专属 SSH 横幅（`SSH-2.0-ROS` → MikroTik）；
+- `medium`：Server 头、页面标题、证书 CN/O、ASN；
+- `low`：只有端口组合 —— **只够给类别，不够给厂商**。
+
+没有证据时整个 `device` 是 `null`，不是一个 `vendor=unknown` 的空壳；没识别出型号的每一行
+都带一句 `device_note` 说明原因（"落在 CDN/云厂商 IP 上，型号不可见" / "没有开放端口证据" /
+"本轮没来得及解析"）。这比一列"未知"有用：一列"未知"只会让人关掉这一列。
+
+**CDN 边缘 ≠ 云主机。** 前者（Cloudflare / Akamai / Fastly …）说明原站被藏在后面，看不到
+型号本身就是结论；后者（AWS / Linode / 阿里云 ECS …）是客户自己的机器，看不到型号只是没
+打探到。混为一谈的后果很具体：实测里 `scanme.nmap.org` 落在 Linode 上，早先的实现把它写成
+"型号 Linode"。现在云厂商只作为 IP 归属与一行证据保留，**不给型号结论**。
+
+### 探活目标收敛：5503 → 3
+
+1.1.8 的实测：example.com 的 5503 个子域里只有 3 个能解析出 IP，而探活仍对着 1000 个目标
+（`PRO_MAX_PROBE_TARGETS` 的默认上限）挨个发连接 —— 79.8 秒换回 0 条结果。那 79.8 秒不是
+"网络慢"，是在给不存在的主机做 TCP 握手。
+1.1.9 起自研探活只打本轮解析出 IP 的那批名字（1.1.8 已经把这条规则给了外部工具，自研探活
+当时还没跟上）。清单里一个 resolved 都没有时退回全量 —— 解析整体失败时按解析结果过滤，等于
+把主动扫描变成空转，而读者只会看到"存活 0"。报告里会把"N 个名字因为没有 A 记录没有探"与
+cap 截断分开写。
+
+### 开关与授权闸
+
+```bash
+DEEP_SCAN_ENABLED=true        # 总闸。false = 输出与 1.1.8 一致（只有子域/IP/存活/风险四张表）
+DEEP_IP_INTEL_ENABLED=true    # 不碰目标：Team Cymru / Shodan InternetDB
+DEEP_WHOIS_ENABLED=true       # 不碰目标：RDAP / WHOIS:43
+DEEP_BANNER_ENABLED=true      # 会碰目标：TCP 读横幅 + 一个 SNMP 查询，仍受主动探测授权闸约束
+```
+
+**会碰目标的那一半走的是同一道闸**：横幅与 SNMP 只在这一轮允许主动探测时才跑（
+`ADAPTER_ACTIVE_ENABLED=true` 且你在扫描时选了主动 —— `consent` 档下就是那一下勾选，
+`allowlist` 档下还要域名在清单里）。没被授权时一个包都不发，清单的 `note` 会写明
+`active depth skipped: ...`，而不是假装跑过。它还只碰**已经知道开着**的端口（端口来自
+InternetDB / nmap / naabu / FOFA），白名单里刻意没有 80/443（HTTP 由探活全量做过），
+每端口只连一次、先被动读 0.8 秒。
+
+`DEEP_RDAP_URL` 的默认值是**空**：空 = 用 IANA 官方引导（`data.iana.org/rdap/dns.json`，
+TLD → 各注册局的 RDAP 基址）。不要填 `https://rdap.iana.org/domain/{domain}` —— IANA 的
+RDAP 服务只提供 TLD 对象，对真实域名一律 404，那是开发期踩过的坑。要接内网自建 RDAP 网关
+时再填，支持 `{domain}` 与 `{tld}`。
 
 ## 1.1.8：品牌面线索，与一次"先解析、再探活"的提速
 
@@ -388,8 +470,13 @@ Windows 用户也可以直接双击 `start.bat`（首次运行会自动装依赖
 
 浏览器打开 `http://127.0.0.1:8000`。选计划 → 输入域名 → **点"开始扫描"先选探测方式**
 （被动 / 主动，可只选一个）→ 结果按标签页分组
-（概览 / 子域名 / 存活资产 / DNS / 邮件审计 / 接管 / 证书与响应头 / 数据源 / 对比 / 原始 JSON），
-每个表格都带过滤框，右上角可以导出 JSON / CSV / Markdown。
+（概览 / 子域名 / 存活资产 / 资产清单（1.1.9）/ DNS / 邮件审计 / 接管 / 证书与响应头 /
+数据源 / 对比 / 原始 JSON），每个表格都带过滤框，右上角可以导出 JSON / CSV / Markdown。
+
+「资产清单」页是本工具第一次"一行就是一台机器"：5 个计数块（主机总数 / 解析到 IP / 识别到
+型号 / CDN 隐藏 / 未查）+ 9 列主表（主机 / 状态 / IP / 端口 / 设备型号 / 类别 / 标题·Server /
+角色 / 来源），点任意一行展开这一台主机的详情（IP 归属、证书、服务横幅、技术指纹、为什么
+没识别出型号）。详情行是懒构建的 —— 几百行一开始就全铺成 DOM 会把首屏拖住。
 
 支持批量模式（每行一个域名，上限由 `BATCH_MAX_DOMAINS` 控制），以及明暗主题切换。
 
@@ -459,6 +546,12 @@ print(data.total_found, data.total_live, data.risk.risk_score)
 | `ADAPTER_TIMEOUT_SECONDS` / `ADAPTER_MAX_OUTPUT_BYTES` / `ADAPTER_MAX_CONCURRENCY` | `120` / `32 MiB` / `4` | 单个外部工具的成本上限。1.1.8 起超时按适配器分别声明，这个值只在适配器没声明时兜底 |
 | `SHERLOCK_USERNAMES` / `SHERLOCK_SITES` | 空 / 16 个平台 | 品牌面线索：用户名留空 = 从域名推导（支持 `{domain}`）；站名必须与 Sherlock `data.json` 完全一致 |
 | `ADAPTER_DNS_MEMORY_ENABLED` / `ADAPTER_DATA_DIR` | `true` / `data/adapters` | 被动 DNS 记忆（本地 SQLite，零网络） |
+| `DEEP_SCAN_ENABLED` | `true` | 深度情报总闸（1.1.9）。`false` = 输出与 1.1.8 一致，只有子域 / IP / 存活 / 风险四张表 |
+| `DEEP_IP_INTEL_ENABLED` / `DEEP_WHOIS_ENABLED` | `true` / `true` | **不碰目标**的那一半：IP 画像（Team Cymru / InternetDB）与域名注册（RDAP / WHOIS） |
+| `DEEP_BANNER_ENABLED` | `true` | **会碰目标**的那一半：TCP 读服务横幅 + 一个 SNMP 查询。仍受 `ADAPTER_ACTIVE_*` 那道闸约束（未授权时一个包都不发） |
+| `INVENTORY_MAX_RESOLVE` / `INVENTORY_RESOLVE_BUDGET_SECONDS` / `INVENTORY_MAX_ROWS` | `1200` / `8` / `800` | 清单的三道成本闸：最多解析多少个名字、最多等多久（没轮到的标 `unchecked`，不是"不存在"）、最多列多少行 |
+| `DEEP_MAX_BANNER_HOSTS` / `DEEP_MAX_BANNER_PORTS` / `DEEP_MAX_SNMP_HOSTS` | `40` / `6` / `25` | 主动深度的目标上限。SNMP 只发一次 `public`，不重试、不扫字典 |
+| `DEEP_RDAP_URL` | 空 | 空 = 用 IANA 官方 RDAP 引导。**别填** `rdap.iana.org/domain/{domain}`（只提供 TLD 对象，对真实域名一律 404） |
 | `SHODAN_API_KEY` 等 | 空 | 第三方数据源的 key，全部可选；以环境变量注入子进程，不进命令行 |
 
 完整清单见 [`app/core/config.py`](app/core/config.py) —— 每一项都带中文注释说明为什么存在。
@@ -479,6 +572,10 @@ print(data.total_found, data.total_live, data.risk.risk_score)
 - **判定从严**：接管只有"CNAME 指向托管商 **且** 正文命中该商悬空指纹"才判 High；
   单信号的进 Low 供人工复核，不计入 `vulnerable_count`。裸 `all` 按 RFC 7208 等价
   `+all` 判 Critical。
+- **推断与观测分开**：主机型号是这套输出里唯一一个**推断**出来的字段，所以它强制带
+  `evidence`（"哪条信号说了什么"）与 `confidence`（三档，只由最强那条证据决定），没有证据
+  就返回 `null` 而不是空壳。第三方看到的东西（Shodan 的端口与 CVE）字段名里就带
+  `internetdb_` / 措辞一律"候选"，绝不与本次扫描的观测混在一起。
 - **可信输入边界**：域名先过 `normalize_domain`（它会进缓存键与文件名）；落盘前再做一次
   字符消毒 + 目录包含性校验；`extra="forbid"` 让 Union 校验报错而不是静默丢字段。
 - **不拼 HTML**：前端全程 `createElement` + `textContent`。把目标页面标题塞进安全工具的
@@ -489,14 +586,17 @@ print(data.total_found, data.total_live, data.risk.risk_score)
 ```bash
 python -m pip install -r requirements-dev.txt
 
-python -m pytest -q                  # 284 个测试，全部离线
+python -m pytest -q                  # 1559 个测试，全部离线
 python -m ruff check .               # 规则集见 ruff.toml（刻意选窄：E/W/F/I）
 python -m pyflakes app launcher.py reconifyx tests
 python -m compileall -q app reconifyx tests launcher.py
 ```
 
 测试**不访问外网**：API 用 `httpx.ASGITransport`，HTTP 探活用本地
-`asyncio.start_server`，DNS 用桩。所以 CI 里不需要网络，也不会因为上游抖动而红。
+`asyncio.start_server`，DNS 用桩。1.1.9 起深度层的四个出口（主机名解析 / IP 画像 /
+域名注册 / 横幅与 SNMP）在 `tests/conftest.py` 里默认打桩 —— 没有这道桩，任何跑 `scan`
+的测试都会去问公网解析器、去连 `192.0.2.1`（不可路由，每次都要等超时）。所以 CI 里不需要
+网络，也不会因为上游抖动而红。
 
 ```bash
 make test        # 见 Makefile：install / test / lint / run / build-exe / docker-*
@@ -508,7 +608,8 @@ make test        # 见 Makefile：install / test / lint / run / build-exe / dock
 app/
   core/      config domain cache jobs history singleflight metrics guards publicsuffix
   schemas/   全部对外 pydantic 模型
-  services/  basic dns probe tls headers audit takeover risk diff export
+  services/  basic dns probe tls headers audit takeover risk diff export fingerprint(1.1.9)
+  services/deep/     1.1.9 深度情报层 —— resolve ip_intel whois banner device active inventory
   static/    index.html app.js style.css favicon.svg
   main.py    FastAPI 应用 + 三条管线编排
 reconifyx/   命令行入口（scan / dns / serve / version）
@@ -540,7 +641,10 @@ python -m PyInstaller --noconfirm --clean ReconifyX.spec
    `jobs.py` 已留好抽象层与注释）。历史库是 SQLite，支持多进程读但仍是单机文件。
 4. **job 保留 10 分钟**：过期后 `GET /scan/{id}` 返 404；结果 JSON 已落盘在 `res/`。
 5. **不做端口扫描、不做爆破、不发包试探漏洞**。这是被动测绘 + 安全配置审计工具，
-   不是漏洞扫描器。
+   不是漏洞扫描器。1.1.9 的横幅抓取与 SNMP 查询确实会连目标，但它只连**已经知道开着**
+   的端口（端口来自 InternetDB / nmap / naabu / FOFA），每端口只连一次，并发与目标数各有
+   上限，并且和探活、接管正文抓取走同一道主动探测授权闸；不做全端口探测 —— 那是 naabu /
+   nmap 的活，再做一遍只会变慢并拉高告警。
 
 ## 贡献
 

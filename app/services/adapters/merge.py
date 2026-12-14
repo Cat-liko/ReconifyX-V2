@@ -118,7 +118,21 @@ def collapse_versions(values: Iterable[str]) -> List[str]:
     **只折叠这种前缀关系**,不做任何模糊匹配:`PHP` 与 `PHP-FPM` 是两个组件,
     `Windows Server` 与 `Windows Server 2019` 才是简写关系。
     """
-    items = sorted({str(v).strip() for v in values if str(v).strip()}, key=lambda s: (-len(s), s))
+    # 先按小写去重,再做"简称合并"。
+    #
+    # 实测踩到:`Server: cloudflare`(HTTP 头的值本来就是小写)与我们自己从响应头
+    # 认出的 `Cloudflare`(厂商写法)会同时留在列表里,报告上就出现两个同名的技术栈。
+    # 保留大写更多的那个:厂商自己的写法几乎总带首字母大写,而 HTTP 头的值经常全小写。
+    by_lower: Dict[str, str] = {}
+    for raw in values:
+        item = str(raw).strip()
+        if not item:
+            continue
+        key = item.lower()
+        current = by_lower.get(key)
+        if current is None or _casing_score(item) > _casing_score(current):
+            by_lower[key] = item
+    items = sorted(by_lower.values(), key=lambda s: (-len(s), s))
     kept: List[str] = []
     for item in items:
         low = item.lower()
@@ -126,6 +140,11 @@ def collapse_versions(values: Iterable[str]) -> List[str]:
             continue
         kept.append(item)
     return sorted(kept)
+
+
+def _casing_score(value: str) -> int:
+    """大写字母的个数 —— 只用来在"同一个名字的不同写法"里挑一个。"""
+    return sum(1 for char in value if char.isupper())
 
 
 def _is_shorthand(shorter: str, longer: str) -> bool:

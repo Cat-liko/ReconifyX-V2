@@ -251,3 +251,36 @@ async def test_head_does_not_bypass_auth(path, monkeypatch):
         transport=httpx.ASGITransport(app=main.app), base_url="http://test"
     ) as client:
         assert (await client.head(path)).status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# 5) 1.1.8 的老结果导出必须与升级前逐字节相同
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_payload_export_is_byte_identical():
+    """没有 inventory / whois 的 payload,MD 与 CSV 的前 20 列必须一模一样。
+
+    金样 (``tests/fixtures/export_legacy_1_1_8.json``) 是**升级前**的代码渲染出来的。
+    这条用例挡的是 1.1.9 最容易犯的错:在概览里无条件加"资产清单 / 识别到型号"两行,
+    或者空段也打印小节标题 —— 那会让每一份老报告凭空多出几条零,读者会当成
+    "扫过,但这个域什么都没有",而真相是"这一版还没有清单这一层"。
+    """
+    import csv
+    import io
+    import json
+    from pathlib import Path
+
+    gold = json.loads(
+        (Path(__file__).resolve().parent / "fixtures" / "export_legacy_1_1_8.json").read_text(
+            encoding="utf-8"
+        )
+    )["minimal"]
+
+    assert export_service.render_markdown(_payload()) == gold["md"]
+
+    old = list(csv.reader(io.StringIO(gold["csv"][1:])))
+    new = list(csv.reader(io.StringIO(export_service.render_csv(_payload())[1:])))
+    assert [row[:20] for row in old[1:]] == [row[:20] for row in new[1:]]
+    assert all(cell == "" for row in new[1:] for cell in row[20:])
+
