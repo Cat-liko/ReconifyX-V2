@@ -332,6 +332,7 @@ def enrich_inventory(
     snmp_by_host: Optional[Dict[str, str]] = None,
     intel: Optional[Dict[str, IpIntel]] = None,
     settings: Optional[Settings] = None,
+    active: bool = True,
 ) -> Optional[Inventory]:
     """在被动清单之上补 HTTP / 横幅 / 型号。返回**新对象**,不改入参。
 
@@ -396,12 +397,22 @@ def enrich_inventory(
         for row in rows
         if any(intel.get(ip) is not None and intel[ip].cloud for ip in row.ips)
     )
-    extra = (
-        f"; active depth: banners on {len(services_by_host)} host(s), "
-        f"SNMP on {len(snmp_by_host)} host(s), "
-        f"device identified on {enriched.devices_identified}"
-    )
-    enriched.note = (enriched.note or "") + extra
+    # 被动阶段也会调这个函数(型号可以只靠 InternetDB 的 CPE 与云厂商判定),
+    # 那时横幅与 SNMP 根本没跑过 —— 写"banners on 0 host(s)"会被读成
+    # "跑了但一台都没有",而真相是"这一步不在这一轮里"。所以按调用方说明。
+    if active:
+        extra = (
+            f"; active depth: banners on {len(services_by_host)} host(s), "
+            f"SNMP on {len(snmp_by_host)} host(s), "
+            f"device identified on {enriched.devices_identified}"
+        )
+        enriched.note = (enriched.note or "") + extra
+    else:
+        extra = (
+            f"; model inference from passive evidence only "
+            f"(CPE / CDN); device identified on {enriched.devices_identified}"
+        )
+        enriched.note = (enriched.note or "") + extra
     return enriched
 
 

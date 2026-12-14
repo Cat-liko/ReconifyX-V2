@@ -700,6 +700,17 @@ async def _run_discovery(domain_key: str):
         inventory = _build_inventory(
             domain_key, subdomains, assets, resolutions, intel, host_sources, resolve_note
         )
+        # 被动阶段也做一次型号推断:InternetDB 的 `cpe:/h:` 本来就落在 intel 里,
+        # 那是**别人扫到的硬件指纹**,不需要我们向目标发一个包。不做的话,Basic 的
+        # 清单里"型号"一列永远是空的 —— 而这一列是用户最想先看到的东西。
+        if inventory is not None:
+            inventory = deep_active.enrich_inventory(
+                inventory,
+                live_assets=[],
+                intel=intel,
+                settings=settings,
+                active=False,
+            )
 
     data = ScanData(
         total_found=len(subdomains),
