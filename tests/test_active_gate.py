@@ -169,7 +169,7 @@ def _patch_offline_dns(monkeypatch, base: ScanData) -> None:
         ),
     )
 
-    async def fake_ensure(domain_key):
+    async def fake_ensure(domain_key, cfg=None):  # 1.1.10:管线会把本次生效的配置一起传下来
         return base, False, []
 
     monkeypatch.setattr("app.main._ensure_discovery", fake_ensure)

@@ -347,7 +347,15 @@ pre.raw {
   width: min(560px, 100%);
   background: var(--card); border: 1px solid var(--border-strong);
   border-radius: var(--radius); box-shadow: var(--shadow);
-  padding: 20px 22px 18px;
+  /* 下边距交给 .modal-actions:吸底元素必须贴到卡片最底边,否则滚动内容会从
+     卡片的内边距缝里露出来(截图上表现为按钮条下面还挂着半行胶囊)。 */
+  padding: 20px 22px 0;
+  /* 1.1.10:加入「扫描深度」后卡片变高了(深度档要列 14 条预算变更),在 1366×768
+     这类笔记本上会超出视口 —— 而两个按钮在最底下,超出就等于"点不到开始扫描"。
+     所以卡片自身滚动,按钮吸附在底部。 */
+  max-height: calc(100dvh - 40px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .modal-card h3 { margin: 0 0 4px; font-size: 16px; }
 .modal-sub { margin: 0 0 14px; color: var(--muted); font-size: 12.5px; }
@@ -378,9 +386,51 @@ pre.raw {
 .modal-warn[hidden] { display: none; }
 .modal-hint { margin: 6px 0 0; min-height: 18px; color: var(--muted); font-size: 12px; }
 .modal-actions {
-  display: flex; gap: 9px; justify-content: flex-end;
+  /* 1.1.10:警告 + 提示 + 按钮 一起吸在卡片底部。
+     卡片可滚动(深度档要列 14 条预算变更),而这几行正是"提交前要看的字" ——
+     留在滚动区里,人会在按下"开始扫描"之前从没看见过它们。 */
+  display: flex; flex-direction: column; align-items: stretch;
   margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--border);
+  position: sticky; bottom: 0;
+  background: var(--card);
+  padding-bottom: 16px;
 }
+.modal-buttons {
+  display: flex; gap: 9px; justify-content: flex-end; margin-top: 10px;
+}
+
+/* ---------- 扫描深度(1.1.10) ---------- */
+
+/* 深度块与上面的两个复选框拉开一点距离:它们不是同一组东西。
+   上面那组是"允不允许碰目标",这里是"每段挖多狠" —— 挤在一起会让人以为
+   深度也是一个"勾了就多多益善"的开关,而它其实是二选一。 */
+.depth-block {
+  margin-top: 4px; padding-top: 13px;
+  border-top: 1px dashed var(--border);
+}
+.depth-title {
+  display: flex; align-items: baseline; gap: 8px;
+  margin-bottom: 9px; font-size: 12.5px; font-weight: 700;
+  letter-spacing: .02em; color: var(--muted);
+}
+.depth-title .hint { font-weight: 400; font-size: 11.5px; }
+/* 二选一的两行比复选框那两行矮一点:它们是同一组的两个选项,视觉上不该比
+   上面那两段说明更抢眼。 */
+.opt-tight { padding: 9px 12px; margin-bottom: 7px; }
+.opt-more {
+  display: flex; flex-wrap: wrap; gap: 4px 6px; margin-top: 6px;
+}
+.opt-more[hidden] { display: none; }
+/* 每一项放大都是一个独立的小胶囊,而不是一坨逗号分隔的英文 ——
+   要传达的是"这里每一项都变大了",而不是让人逐字读完一串配置名。 */
+.depth-chip {
+  font-family: var(--mono); font-size: 10.5px; line-height: 1.5;
+  padding: 1px 6px; border-radius: 5px;
+  color: var(--muted); background: var(--bg-soft);
+  border: 1px solid var(--border);
+}
+.depth-chip b { color: var(--text); font-weight: 600; }
+
 
 /* ---------- 资产清单(1.1.9) ---------- */
 

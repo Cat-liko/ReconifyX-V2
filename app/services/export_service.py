@@ -392,6 +392,18 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         if requested:
             line += f"(计划由 {requested} 升为 {plan})"
         lines.append(line)
+    # 扫描深度(1.1.10):与「探测方式」同一类自述信息,而且更隐蔽 —— 深度档与
+    # 普通档可能给出**完全一样的子域清单**,差别只在清单里 unchecked 的数量。
+    # 不写这一行,两份报告在归档目录里就无法区分,也解释不了
+    # "为什么这次活了 40 台、上次只有 12 台"。
+    depth = str(payload.get("depth") or "normal")
+    if depth != "normal":
+        depth_text = "深度(预算放大)" if depth == "deep" else depth
+        line = f"- **扫描深度**: {depth_text}"
+        note = str(payload.get("depth_note") or "")
+        if note:
+            line += f"\n  - {note}"
+        lines.append(line)
     lines.append(f"- **任务**: `{payload.get('job_id', '-')}`")
     lines.append(f"- **创建时间**: {payload.get('created_at', '-')}")
     lines.append(f"- **完成时间**: {payload.get('finished_at', '-')}")
@@ -871,6 +883,10 @@ def suggested_filename(payload: Dict[str, Any], fmt: str) -> str:
     modes = payload.get("modes") or {}
     if modes and not (modes.get("passive") and modes.get("active")):
         plan += "-passive" if modes.get("passive") else "-active"
+    # 深度同样进文件名(1.1.10):同一天各导出一份普通档和深度档,
+    # 名字只差时间戳会让归档目录里分不清哪份是哪份。
+    if str(payload.get("depth") or "normal") == "deep":
+        plan += "-deep"
     stamp: Optional[str] = None
     finished = payload.get("finished_at") or payload.get("created_at")
     if isinstance(finished, str) and len(finished) >= 19:

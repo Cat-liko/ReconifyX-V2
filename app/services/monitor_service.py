@@ -62,6 +62,7 @@ async def scan_with_baseline(
     plan: str = "Basic",
     *,
     modes: Any = None,
+    depth: str = "normal",
     settings: Any = None,
     store: Any = None,
 ) -> Dict[str, Any]:
@@ -74,6 +75,10 @@ async def scan_with_baseline(
       - 实际跑哪几段管线(见 main._run_pro_discovery);
       - 历史基线分到哪条线 —— 只被动与两段全跑的结果不可比,混着比会让
         变化监控天天报"几百个存活主机消失了"。
+
+    ``depth``(1.1.10)同理,而且更容易踩:深度档解析的主机名多一个数量级,
+    如果和普通档共用一条历史基线,下一次巡检会把『这次多查了 3000 个名字』
+    报成"突然多了 3000 个资产"。所以它既进 plan_key,也原样回传。
     """
     from app.main import _plan_key, scan_domain
     from app.main import settings as api_settings
@@ -83,8 +88,10 @@ async def scan_with_baseline(
     started = time.time()
     # modes 原样传下去(None = 跟随计划)。不要在这里归一成 ScanModes():
     # 那会让 CLI 默认的 `-p basic` 被当成"勾了主动"而升到 pro。
-    domain_key, plan_norm, data, degraded, sources = await scan_domain(domain, plan, modes)
-    plan_key = _plan_key(plan_norm, modes)
+    domain_key, plan_norm, data, degraded, sources = await scan_domain(
+        domain, plan, modes, depth
+    )
+    plan_key = _plan_key(plan_norm, modes, depth)
     # scan_domain 已经做过计划升级,这里只回填"用户原本点的那个计划"(没升级则 None)。
     plan_requested = raw_plan if plan_norm != raw_plan else None
     finished = time.time()
@@ -137,6 +144,7 @@ async def scan_with_baseline(
         "plan_key": plan_key,
         "plan_requested": plan_requested,
         "modes": modes,
+        "depth": depth,
         "job_id": job_id,
         "data": data,
         "degraded": bool(degraded),
@@ -200,7 +208,12 @@ class DiffOutcome(NamedTuple):
 
 
 async def diff_latest(
-    domain: str, plan: str = "basic", *, modes: Any = None, settings: Any = None
+    domain: str,
+    plan: str = "basic",
+    *,
+    modes: Any = None,
+    depth: str = "normal",
+    settings: Any = None,
 ) -> DiffOutcome:
     """不算扫描:直接拿库里最近两次快照做差异(供 `reconifyx diff`)。
 
@@ -216,6 +229,9 @@ async def diff_latest(
     choices 是小写并显式传参 —— 任何库调用方都会踩。
 
     ``modes``(1.1.7)必须与当初扫描时一致,否则查到的是另一条基线。
+
+    ``depth``(1.1.10)也是基线的一部分:深度档单独一条历史线(见
+    ``scan_with_baseline``)。默认 normal,所以老脚本读到的还是老基线。
     """
     from app.main import _plan_key
     from app.main import settings as api_settings
@@ -224,7 +240,7 @@ async def diff_latest(
     settings = settings or api_settings
     modes = modes or ScanModes()
     plan_norm = (plan or "basic").strip().lower()
-    plan_key = _plan_key(plan_norm, modes)
+    plan_key = _plan_key(plan_norm, modes, depth)
     store = await open_store(settings)
     try:
         enabled = bool(getattr(store, "enabled", False))

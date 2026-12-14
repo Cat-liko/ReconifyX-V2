@@ -149,6 +149,69 @@ Design highlights (see `docs/ADAPTERS.md`):
   upstream outage is never misread as "900 assets disappeared";
 - **a testable invariant** - with `ADAPTERS_ENABLED=false` the output is byte-identical to 1.0.
 
+## 1.1.10: scan depth — one domain, two gears
+
+The dialog that already asks "passive or active?" now also asks **normal** or **deep**.
+The three axes are orthogonal:
+
+| Axis | Decides | Values |
+|---|---|---|
+| Plan | **which stages run** | Basic discovery / Pro +probe & audit / Ultra +takeover |
+| Modes | **whether the target may be touched** | passive (third-party DNS only) / active (direct HTTP/TCP) |
+| **Depth** | **how big each stage's budget is** | **normal** (same as 1.1.9) / **deep** (3–5×) |
+
+So "Ultra + passive-only + deep" is a meaningful combination: depth raises the resolve and
+IP-enrichment budgets, and not a single packet leaves the machine.
+
+Depth changes **14 budget numbers and nothing else** — no feature is added or removed. The
+visible difference is the number of `unchecked` rows in the inventory. Measured on
+example.com from the same machine:
+
+| | hosts | unchecked | row cap | wall clock |
+|---|---|---|---|---|
+| normal (= 1.1.9) | 5,004 | **4,287** (86%) | 800 | ~110 s |
+| **deep** | 5,508 | **902** (16%) | 3,000 | 57.7 s |
+
+In other words: **unchecked goes from 86% to 16%**. That is what the higher gear buys — the
+claim "only two names under this domain resolve" is only meaningful if all 5,500 were checked.
+
+| Setting | normal | deep |
+|---|---|---|
+| `INVENTORY_MAX_RESOLVE` | 1200 | **5000** |
+| `INVENTORY_RESOLVE_BUDGET_SECONDS` | 8 s | **25 s** |
+| `INVENTORY_MAX_ROWS` | 800 | **3000** |
+| `DEEP_MAX_IP_ENRICH` / `DEEP_IP_BUDGET_SECONDS` | 120 / 6 s | **400 / 20 s** |
+| `DEEP_MAX_BANNER_HOSTS` / `DEEP_MAX_BANNER_PORTS` | 40 / 6 | **200 / 10** |
+| `DEEP_MAX_SNMP_HOSTS` | 25 | **100** |
+| `DEEP_MAX_PTR` | 120 | **400** |
+| `PRO_MAX_PROBE_TARGETS` | 1000 | **2000** |
+
+Each of them is tunable through `DEPTH_DEEP_*`. The rule is `max(current value, DEPTH_DEEP_*)`:
+depth only ever *raises* a cap. If you already raised `INVENTORY_MAX_RESOLVE` to 9000 in
+`.env`, selecting deep will not clamp it back to 5000.
+
+Two things that would otherwise bite, and how they are handled:
+
+- **Cache and history keys are depth-scoped.** The cache key becomes
+  `deep:pro::example.com` and the history key `pro-deep`. Without that split, selecting
+  "deep" would return a cached result that still has 3,800 unchecked rows — exactly the
+  problem deep exists to solve. The normal keys are byte-for-byte unchanged, so existing
+  caches and baselines stay valid.
+- **The global settings object is never mutated.** Depth builds a per-scan `settings`
+  *copy* (`model_copy`) and threads it down the pipeline. Mutating the global would silently
+  speed up (or rather, slow down) a concurrent normal scan whose report still says
+  `normal`. The `DEEP_SCAN_ENABLED` kill switch still wins: with it off, deep only raises the
+  caps and the report says so.
+
+Reports carry the choice: `info.depth` is always present, `info.depth_note` spells out which
+budgets were raised, the Markdown report gets a `- **Scan depth**: …` line, and exported
+filenames get a `-deep` suffix.
+
+```bash
+python -m reconifyx scan example.com -p ultra --depth deep --md report.md
+python -m reconifyx diff example.com -p ultra --depth deep
+```
+
 ## 1.1.9: an inventory — one row per host
 
 Until 1.1.8 the output came from three unconnected channels: the subdomain list said *which

@@ -54,6 +54,7 @@ class Job:
     plan_requested: Optional[str] = None  # 请求里写的计划;与 plan 不同=被自动升级过(1.1.7)
     plan_key: str = ""   # 计划 + 探测方式(如 `ultra-passive`),去重/历史/落盘都用它
     modes: Any = None    # ScanModes(1.1.7);None = 两个都选,与旧版行为一致
+    depth: str = "normal"  # 扫描深度(1.1.10):normal / deep。落盘、导出、历史都按它区分
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     from_cache: bool = False          # True=缓存 FRESH 命中秒回,数据非本次新算

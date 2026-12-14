@@ -55,7 +55,7 @@ def scan_env(monkeypatch, tmp_path):
     queue = [([], False)]
     calls = {"n": 0}
 
-    async def fake_scan(domain, plan, modes=None):
+    async def fake_scan(domain, plan, modes=None, depth=None):
         index = min(calls["n"], len(queue) - 1)
         calls["n"] += 1
         subdomains, degraded = queue[index]
@@ -349,7 +349,7 @@ def test_stdout_stays_pure_json_with_deep_intel(monkeypatch, capsys):
         note="showing 1 of 2 row(s)",
     )
 
-    async def fake_scan(domain, plan, modes=None):
+    async def fake_scan(domain, plan, modes=None, depth=None):
         data = ScanData(
             total_found=1,
             subdomains=["a.example.com"],

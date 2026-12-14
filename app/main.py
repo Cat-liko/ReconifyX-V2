@@ -39,7 +39,8 @@ from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from app.core import cache
-from app.core.config import get_settings
+from app.core import depth as depth_profile
+from app.core.config import Settings, get_settings
 from app.core.domain import normalize_domain
 from app.core.guards import TokenBucket, api_key_ok, requires_guard, requires_rate_limit
 from app.core.history import HistoryStore
@@ -51,6 +52,7 @@ from app.schemas.scan import (
     ApiMeta,
     BatchScanAccepted,
     BatchScanCreate,
+    DepthCapability,
     DnsIntel,
     HistoryEntry,
     PlanCapability,
@@ -162,24 +164,62 @@ def _spawn(coro) -> asyncio.Task:
     return task
 
 
+def _cfg(cfg: Optional[Settings] = None) -> Settings:
+    """本次扫描生效的配置。
+
+    ``None`` = 进程级 ``settings``(老调用方、脚本、测试打补丁都还能生效)。
+    深度扫描传进来的是一份**配置副本**(见 `app/core/depth.py`),它只放大预算,
+    不改全局单例 —— 两个不同深度的扫描并发跑时各看各的,不会互相污染。
+
+    为什么要把它做成显式参数而不是"在入口改一下全局":改全局在单进程里就是改所有
+    并发请求的配置,而且改法是**静默**的:普通档那一轮的报告会写着 normal,预算却是
+    深度档的。那种 bug 不会报错,只会让某次扫描莫名其妙慢五倍。
+    """
+    return settings if cfg is None else cfg
+
+
+def _discovery_key(domain_key: str, cfg: Settings) -> str:
+    """被动发现层的缓存/合流键。
+
+    深度档必须与普通档分开:两边解析的子域数量差一个数量级(1200 vs 5000),
+    共用一份缓存等于让先跑的那一次决定后一次看到什么 —— 用户点了"深度扫描",
+    秒回到一份只解析了 1200 个名字的旧结果,而报告上明明写着 deep。
+    """
+    if depth_profile.depth_of(cfg) == depth_profile.DEEP:
+        return f"{domain_key}::deep"
+    return domain_key
+
+
 def _plan_display(plan_norm: str) -> str:
     """计划键 → 对外展示的计划名。
 
-    1.1.7 起它也可能收到**带模式后缀**的键(`pro-passive` / `ultra-active`) ——
-    历史库按 `plan_key` 存,`/history` 直接把库里那列丢进来。不认这种形式的话,
-    一条"Pro 只被动"的历史记录会被兜底成 Basic,而那正是最容易让人得出
-    "历史记错了"的显示错误。
+    1.1.7 起它也可能收到**带后缀**的键(`pro-passive` / `ultra-active` / 1.1.10 的
+    `pro-deep` / `pro-passive-deep`) —— 历史库按 `plan_key` 存,`/history` 直接把库里
+    那列丢进来。不认这种形式的话,一条"Pro 只被动"的历史记录会被兜底成 Basic,
+    而那正是最容易让人得出"历史记错了"的显示错误。
+
+    后缀可能有多个(模式 + 深度),所以按 `-` 逐段识别,不能只看第一段 —— 1.1.7 的
+    写法是 ``raw.partition("-")``,遇到 `pro-passive-deep` 会把 tag 读成
+    "passive-deep",然后就地显示成"Pro（仅主动）",正好说反。
     """
     raw = (plan_norm or "").strip().lower()
-    base, _, tag = raw.partition("-")
+    base, _, rest = raw.partition("-")
     name = {
         "basic": settings.PLAN_BASIC,
         "pro": settings.PLAN_PRO,
         "ultra": settings.PLAN_ULTRA,
     }.get(base, settings.PLAN_BASIC)
-    if not tag:
+    tags = [t for t in rest.split("-") if t] if rest else []
+    marks: List[str] = []
+    if depth_profile.DEEP in tags:
+        marks.append("深度")
+    if "passive" in tags:
+        marks.append("仅被动")
+    elif "active" in tags:
+        marks.append("仅主动")
+    if not marks:
         return name
-    return f"{name}（仅{'被动' if tag == 'passive' else '主动'}）"
+    return f"{name}（{' · '.join(marks)}）"
 
 
 def _valid_plans() -> Tuple[str, ...]:
@@ -212,35 +252,54 @@ def _modes_tag(modes: Optional[ScanModes]) -> str:
     return modes.tag() if modes is not None else ""
 
 
-def _plan_cache_key(domain_key: str, plan_norm: str, modes: Optional[ScanModes] = None) -> str:
-    """缓存键 = [模式:]计划前缀 + 域名。
+def _plan_cache_key(
+    domain_key: str,
+    plan_norm: str,
+    modes: Optional[ScanModes] = None,
+    depth: Optional[str] = None,
+) -> str:
+    """缓存键 = [深度:][模式:]计划前缀 + 域名。
 
     模式段(1.1.7)只在**只选了一种探测方式**时出现。这不是省钱,是正确性:
     "Ultra 全量"和"Ultra 只被动"是两份内容完全不同的结果,共用同一个键会让
     后跑的那一次把前一次覆盖掉 —— 用户第二次打开页面看到的是 0 个存活主机,
     而他在十分钟前明明看到过 300 个。
 
-    "两个都选"与"没传 modes"继续沿用 1.1.6 的键:**升级不该让旧缓存与历史基线失效**。
+    深度段(1.1.10)同理,而且更隐蔽:深度档只是"同一个计划跑得更狠",两次结果
+    的子域集合可能一模一样,**只有清单里 unchecked 的数量不同**。共用键的表现是
+    "点了深度扫描,秒出结果,清单里还有 3800 个未查" —— 而那正是深度档要解决的问题。
+
+    "两个都选"与"没传 modes"继续沿用 1.1.6 的键;**普通档也沿用 1.1.9 的键**:
+    升级不该让旧缓存与历史基线失效。
     """
+    depth_tag = "deep:" if (depth or "").strip().lower() == depth_profile.DEEP else ""
     tag = _modes_tag(modes)
     prefix = ""
     if plan_norm == "pro":
         prefix = "pro::"
     elif plan_norm == "ultra":
         prefix = "ultra::"
-    return f"{tag}:{prefix}{domain_key}" if tag else f"{prefix}{domain_key}"
+    return f"{depth_tag}{tag}:{prefix}{domain_key}" if tag else f"{depth_tag}{prefix}{domain_key}"
 
 
-def _plan_key(plan_norm: str, modes: Optional[ScanModes] = None) -> str:
-    """(计划, 模式) 的可读复合键:任务去重、历史快照、落盘文件名都用它。
+def _plan_key(
+    plan_norm: str, modes: Optional[ScanModes] = None, depth: Optional[str] = None
+) -> str:
+    """(计划, 模式, 深度) 的可读复合键:任务去重、历史快照、落盘文件名都用它。
 
     为什么历史也要分开:被动那一轮的子域清单和"两个都跑"那一轮**可能一样长**,
     但存活主机数差几百个。混在同一条历史线上,下一次日常巡检的 diff 会报出
     "300 个存活 URL 消失了" —— 一个纯粹由用户自己的操作方式造成的假警报,
     掉进最不该有噪声的"变化监控"里。
+
+    深度档单独一条历史线(1.1.10)也是同一个道理:它解析的主机名多得多,和普通档
+    放在一起 diff,会把"这次多查了 3000 个名字"报成"突然多了 3000 个资产"。
     """
     tag = _modes_tag(modes)
-    return f"{plan_norm}-{tag}" if tag else plan_norm
+    parts = [plan_norm] + ([tag] if tag else [])
+    if (depth or "").strip().lower() == depth_profile.DEEP:
+        parts.append("deep")
+    return "-".join(parts)
 
 
 def _effective_plan(
@@ -267,21 +326,16 @@ def _effective_plan(
 
 
 def _probe_coverage_note(
-    total: int, complete: bool, blocked: str = "", filtered: str = ""
+    total: int,
+    complete: bool,
+    blocked: str = "",
+    filtered: str = "",
+    cfg: Optional[Settings] = None,
 ) -> str:
-    """探活覆盖度的英文人读说明(始终带上限 cap,截断时给出跳过数)。
-
-    ``blocked`` 非空表示**这一轮根本没探活**(未授权 / 主动扫描被关掉)。它必须
-    走单独一句,不能落进"Partial coverage"——那会让人以为探了但被 cap 截断,
-    于是去调大 cap,而真正该做的是加授权。
-
-    ``filtered``(1.1.9)是"目标清单先被解析结果筛过一遍"的说明。它必须与 cap 分开说:
-    cap 是**我们主动设的上限**,filter 是**这些名字根本指不到一台机器**。
-    两者混成一句,读者只会去调 cap,而真正该调的是 INVENTORY_MAX_RESOLVE。
-    """
+    cfg = _cfg(cfg)
     if blocked:
         return f"Active probing skipped: {blocked}"
-    cap = settings.PRO_MAX_PROBE_TARGETS
+    cap = cfg.PRO_MAX_PROBE_TARGETS
     if complete:
         head = f"Full coverage: probed all {total} targets (cap {cap})."
     else:
@@ -295,34 +349,27 @@ def _probe_coverage_note(
 # ==================== 深度情报编排(1.1.9) ====================
 
 
-def _deep_enabled() -> bool:
-    """深度层总闸。关掉 = 输出与 1.1.8 完全一致(老的四张表)。"""
-    return bool(getattr(settings, "DEEP_SCAN_ENABLED", True))
+def _deep_enabled(cfg: Optional[Settings] = None) -> bool:
+    cfg = _cfg(cfg)
+    return bool(getattr(cfg, "DEEP_SCAN_ENABLED", True))
 
 
-async def _lookup_whois(domain_key: str):
-    """域名注册信息。失败返回 None 而不是抛出 —— 一次 RDAP 超时不该毁掉整次扫描。
-
-    查不到与没查的区别由 `whois.lookup` 自己表达(它会返回 ``source="none"`` 的
-    对象),这里只兜住"连函数都炸了"这种更罕见的情况。
-    """
-    if not _deep_enabled() or not getattr(settings, "DEEP_WHOIS_ENABLED", True):
+async def _lookup_whois(domain_key: str, cfg: Optional[Settings] = None):
+    cfg = _cfg(cfg)
+    if not _deep_enabled(cfg) or not getattr(cfg, "DEEP_WHOIS_ENABLED", True):
         return None
     try:
-        return await deep_whois.lookup(domain_key, settings)
+        return await deep_whois.lookup(domain_key, cfg)
     except Exception:  # noqa: BLE001 - 注册信息是增强,不能影响主流程
         logger.warning("whois lookup failed for %s", domain_key, exc_info=True)
         return None
 
 
-async def _ip_intel_pass(resolutions: Dict[str, Any], assets: List[Any]) -> Dict[str, Any]:
-    """给 IP 做画像(ASN / 云厂商 / 反解 / Shodan 观测)。
-
-    挑 IP 的顺序有讲究:**先挑"挂的主机名最多"的**。一个 IP 挂着 300 个子域,
-    它的归属信息解释了 300 行清单;一个只挂 1 个名字的 IP 只解释 1 行。
-    测绘引擎(FOFA)给的 IP 排在后面 —— 它们没有主机名可挂,只是"这台机器存在"。
-    """
-    if not _deep_enabled() or not getattr(settings, "DEEP_IP_INTEL_ENABLED", True):
+async def _ip_intel_pass(
+    resolutions: Dict[str, Any], assets: List[Any], cfg: Optional[Settings] = None
+) -> Dict[str, Any]:
+    cfg = _cfg(cfg)
+    if not _deep_enabled(cfg) or not getattr(cfg, "DEEP_IP_INTEL_ENABLED", True):
         return {}
 
     weight: Dict[str, int] = {}
@@ -340,7 +387,7 @@ async def _ip_intel_pass(resolutions: Dict[str, Any], assets: List[Any]) -> Dict
     if not ordered:
         return {}
     try:
-        return await deep_ip_intel.collect(ordered, settings)
+        return await deep_ip_intel.collect(ordered, cfg)
     except Exception:  # noqa: BLE001 - 画像失败只是少几列,不能毁掉扫描
         logger.warning("ip intel pass failed", exc_info=True)
         return {}
@@ -354,9 +401,11 @@ def _build_inventory(
     intel: Dict[str, Any],
     host_sources: Dict[str, List[str]],
     resolve_note: str,
+    cfg: Optional[Settings] = None,
 ) -> Optional[Any]:
     """组装资产清单。任何异常都退化回 None(老的四张表照常可用)。"""
-    if not _deep_enabled():
+    cfg = _cfg(cfg)
+    if not _deep_enabled(cfg):
         return None
     try:
         return deep_inventory.build(
@@ -368,29 +417,23 @@ def _build_inventory(
             ip_intel=intel,
             host_sources=host_sources,
             resolve_note=resolve_note,
-            settings=settings,
+            settings=cfg,
         )
     except Exception:  # noqa: BLE001 - 清单是增强层,坏了也得先把子域清单交出去
         logger.warning("inventory build failed for %s", domain_key, exc_info=True)
         return None
 
 
-async def _inventory_for_active_only(domain_key: str) -> Optional[Any]:
-    """只勾主动探测时,清单里至少要有那一行 —— 而且要**能用来探测**。
-
-    没有这一行,「资产清单」页会是空的,而用户刚刚主动勾了"更深的探测"。
-
-    这一行必须解析出 IP,否则整条主动深度链在这里就断了:横幅要按 IP 找端口、
-    SNMP 要按 IP 发包、IP 画像要按 IP 查——全都是空列表,报告上就只剩一条
-    "没有开放端口证据"。所以这里补一次**单主机**解析(一次 DNS 查询的代价),
-    再做一次 IP 画像。它不构成"偷偷做被动发现":问的只有用户自己给的那一个名字。
-    """
-    if not _deep_enabled():
+async def _inventory_for_active_only(
+    domain_key: str, cfg: Optional[Settings] = None
+) -> Optional[Any]:
+    cfg = _cfg(cfg)
+    if not _deep_enabled(cfg):
         return None
     resolutions, resolve_note = await deep_resolve.resolve_hosts(
-        [domain_key], domain_key, settings, budget=3.0
+        [domain_key], domain_key, cfg, budget=3.0
     )
-    intel = await _ip_intel_pass(resolutions, [])
+    intel = await _ip_intel_pass(resolutions, [], cfg)
     inventory = _build_inventory(
         domain_key,
         [domain_key],
@@ -399,6 +442,7 @@ async def _inventory_for_active_only(domain_key: str) -> Optional[Any]:
         intel,
         {domain_key: ["user-input"]},
         resolve_note,
+        cfg=cfg,
     )
     if inventory is not None:
         inventory.note = (
@@ -453,6 +497,7 @@ async def _deep_active_phase(
     assets: List[Any],
     blocked: str,
     discovered: int = 0,
+    cfg: Optional[Settings] = None,
 ) -> Optional[Any]:
     """主动深度:横幅 + SNMP + 型号识别,并把证据补进清单。
 
@@ -460,7 +505,8 @@ async def _deep_active_phase(
     清单上的 device_note 会如实写"没有开放端口证据",而 `Inventory.note` 会写明
     这一轮跳过了主动深度。
     """
-    if not _deep_enabled():
+    cfg = _cfg(cfg)
+    if not _deep_enabled(cfg):
         return inventory
     if blocked:
         if inventory is not None:
@@ -474,10 +520,10 @@ async def _deep_active_phase(
 
     intel = dict(getattr(inventory, "ip_intel", {}) or {})
     alive = deep_active.live_hosts(live_assets)
-    banner_on = bool(getattr(settings, "DEEP_BANNER_ENABLED", True))
-    ports = deep_active.ports_by_ip(inventory.rows, assets, intel, settings) if banner_on else {}
+    banner_on = bool(getattr(cfg, "DEEP_BANNER_ENABLED", True))
+    ports = deep_active.ports_by_ip(inventory.rows, assets, intel, cfg) if banner_on else {}
     candidates = (
-        deep_active.candidate_ips(inventory.rows, ports, alive, settings) if ports else []
+        deep_active.candidate_ips(inventory.rows, ports, alive, cfg) if ports else []
     )
 
     # SNMP 目标:活着的主机,或已知挂着端口的 IP —— 但**剔掉 CDN / 云厂商的地址**。
@@ -504,10 +550,10 @@ async def _deep_active_phase(
         tasks = []
         if candidates:
             tasks.append(
-                deep_active.collect_services(candidates, ports, settings)
+                deep_active.collect_services(candidates, ports, cfg)
             )
-        if live_ips and getattr(settings, "DEEP_SNMP_ENABLED", True):
-            tasks.append(deep_active.collect_snmp(live_ips, settings))
+        if live_ips and getattr(cfg, "DEEP_SNMP_ENABLED", True):
+            tasks.append(deep_active.collect_snmp(live_ips, cfg))
         results = await asyncio.gather(*tasks, return_exceptions=True)
         idx = 0
         if candidates:
@@ -533,7 +579,7 @@ async def _deep_active_phase(
             services_by_host=services_by_host,
             snmp_by_host=snmp_by_host,
             intel=intel,
-            settings=settings,
+            settings=cfg,
         )
     except Exception:  # noqa: BLE001 - 补细节失败不该毁掉已算好的清单
         logger.warning("inventory enrichment failed", exc_info=True)
@@ -613,19 +659,9 @@ def _still_present(hosts: Optional[List[str]], final: List[str]) -> List[str]:
     return [host for host in hosts if host in keep]
 
 
-async def _run_discovery(domain_key: str):
-    """Basic:被动子域名发现 + DNS 情报(两条并发),产出 ScanData。
-
-    1.1.0 增加的外部工具适配层只做两件事,插在原有两条并发之间:
-      a) **可选替换**:若配置了 `ADAPTER_REPLACE_BUILTIN_SUBDOMAINS` 且有一个
-         passive 子域名适配器**确认就绪**(二进制 + 版本指纹),跳过内置的
-         crt.sh / CertSpotter / FOFA —— 对外请求从"三个第三方 + 一个工具"收敛成
-         "一个成熟聚合器",暴露面更小;
-      b) **合并增强**:把外部工具发现的子域 / IP / 端口并进结果,并在
-         `enrichment` 里如实记录每个工具的健康状态。
-     两步都不会抛异常(见 app/services/adapters/pipeline.py)。
-    """
-    replaced_by = await adapter_pipeline.builtin_replacement(settings)
+async def _run_discovery(domain_key: str, cfg: Optional[Settings] = None):
+    cfg = _cfg(cfg)
+    replaced_by = await adapter_pipeline.builtin_replacement(cfg)
 
     # 出参字典:basic.discover 会把"每台主机被哪些源看到"填进来(1.1.9 资产清单的来源列)。
     host_sources: Dict[str, List[str]] = {}
@@ -638,12 +674,12 @@ async def _run_discovery(domain_key: str):
     ) = await asyncio.gather(
         basic.discover(
             domain_key,
-            settings,
+            cfg,
             skip_backbone_sources=bool(replaced_by),
             host_sources=host_sources,
         ),
-        dns_service.collect(domain_key, settings),
-        _lookup_whois(domain_key),
+        dns_service.collect(domain_key, cfg),
+        _lookup_whois(domain_key, cfg),
     )
 
     if replaced_by:
@@ -661,13 +697,13 @@ async def _run_discovery(domain_key: str):
     # 为什么能并行:适配器只往清单里加名字,而"名字 -> IP"的解析与名字有多少个无关。
     # 让它串在适配器后面,等于把解析预算与适配器的 20~60 秒叠成两次串行等待。
     resolve_task: Optional[asyncio.Task] = None
-    if _deep_enabled():
+    if _deep_enabled(cfg):
         resolve_task = asyncio.create_task(
-            deep_resolve.resolve_hosts(subdomains, domain_key, settings)
+            deep_resolve.resolve_hosts(subdomains, domain_key, cfg)
         )
 
     enrichment, subdomains, assets, sources, degraded = await adapter_pipeline.augment_passive(
-        domain_key, subdomains, assets, degraded, sources, settings
+        domain_key, subdomains, assets, degraded, sources, cfg
     )
 
     inventory = None
@@ -680,14 +716,25 @@ async def _run_discovery(domain_key: str):
             # 第二轮也要有自己的说明。早先这里写的是 "+N name(s) ... were checked",
             # 而 N 是**返回的条数**(含没轮到的 unchecked)—— 实测 example.com 时
             # 报告上出现"of 4 host(s)"与"+5000 were checked"并存,两句话互相否认。
-            second_budget = max(1.0, float(settings.INVENTORY_RESOLVE_BUDGET_SECONDS) / 3)
+            second_budget = max(1.0, float(cfg.INVENTORY_RESOLVE_BUDGET_SECONDS) / 3)
+            # 深度档给第二次解析**全额**预算(1.1.10)。1.1.9 的 1/3 是因为当时
+            # "适配器后加进来的主机通常几十个",不值得再开一次完整预算。实测
+            # example.com 深度档时这条不成立了:第一轮只看到 584 个名字(它先跑,
+            # 适配器还在出数据),第二轮面对的是**剩下 5000 个** —— 用 8.3 秒的零头
+            # 去查 5000 个名字,结果就是清单里还挂着 3532 个"未查",而那正是用户
+            # 选深度档想消灭的东西。所以深度档把 INVENTORY_RESOLVE_BUDGET_SECONDS
+            # 原样再给一次;普通档保持 1/3 不变(1.1.9 行为不动的承诺)。
+            if depth_profile.depth_of(cfg) == depth_profile.DEEP:
+                second_budget = max(
+                    second_budget, float(cfg.INVENTORY_RESOLVE_BUDGET_SECONDS)
+                )
             extra, extra_note = await deep_resolve.resolve_hosts(
-                delta, domain_key, settings, budget=second_budget
+                delta, domain_key, cfg, budget=second_budget
             )
             resolutions.update(extra)
             resolve_note = f"{resolve_note}; second pass over {len(delta)} later name(s): {extra_note}"
 
-        intel = await _ip_intel_pass(resolutions, assets)
+        intel = await _ip_intel_pass(resolutions, assets, cfg)
         # 来源补白:走到这里仍没有来源记录的主机,来自**被动发现之后**才出现的那两条通道:
         # 外部工具适配器,或被动 DNS 记忆库(上一轮见过、这一轮所有源都没给出)。
         # 两者对读者的意义完全不同,所以按实际是哪一条来标注 —— 一律写 "adapter"
@@ -698,7 +745,14 @@ async def _run_discovery(domain_key: str):
         for host in subdomains:
             host_sources.setdefault(host, [later_label])
         inventory = _build_inventory(
-            domain_key, subdomains, assets, resolutions, intel, host_sources, resolve_note
+            domain_key,
+            subdomains,
+            assets,
+            resolutions,
+            intel,
+            host_sources,
+            resolve_note,
+            cfg=cfg,
         )
         # 被动阶段也做一次型号推断:InternetDB 的 `cpe:/h:` 本来就落在 intel 里,
         # 那是**别人扫到的硬件指纹**,不需要我们向目标发一个包。不做的话,Basic 的
@@ -708,7 +762,7 @@ async def _run_discovery(domain_key: str):
                 inventory,
                 live_assets=[],
                 intel=intel,
-                settings=settings,
+                settings=cfg,
                 active=False,
             )
 
@@ -730,21 +784,26 @@ async def _run_discovery(domain_key: str):
     # 它回答"这次扫描整体有什么问题";看清单的人问的是"这一台有什么问题"。
     # 两个视图共用一份数据,但必须都产出 —— 早先漏了这一步,`risk_flags` 恒为空。
     risk_service.attach_flags(data)
-    await _store_cached(domain_key, (data, degraded, sources), degraded)
+    await _store_cached(_discovery_key(domain_key, cfg), (data, degraded, sources), degraded)
     return data, degraded, sources
 
 
-async def _ensure_discovery(domain_key: str):
+async def _ensure_discovery(domain_key: str, cfg: Optional[Settings] = None):
     """拿一份可用的发现结果:FRESH 直接复用,否则走 single-flight 重拉。
 
     Pro / Ultra 复用 Basic 的发现结果有两个好处:
       1) 先 Basic 后 Pro 的场景不会白打一遍上游;
       2) 并发的 Basic/Pro/Ultra 请求会合流到同一次发现(而不是三份)。
+
+    键是 `_discovery_key` 而不是裸域名(1.1.10):深度档那份多解析了几千个名字,
+    与普通档合流等于把普通档的答案交给深度档(理由同 `_plan_cache_key`)。
     """
-    state, cached = await cache.get_with_state(domain_key)
+    cfg = _cfg(cfg)
+    key = _discovery_key(domain_key, cfg)
+    state, cached = await cache.get_with_state(key)
     if state == cache.FRESH and cached is not None:
         return cached
-    return await _discovery_sf.do(domain_key, lambda: _run_discovery(domain_key))
+    return await _discovery_sf.do(key, lambda: _run_discovery(domain_key, cfg))
 
 
 _ACTIVE_NOT_REQUESTED = (
@@ -774,23 +833,10 @@ def _skipped_passive_sources(domain_key: str) -> List[SourceHealth]:
     ]
 
 
-async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None):
-    """Pro:发现 → (HTTP 探活 + 全域邮件审计)并发 → ProScanData。
-
-    时效关键:探活(HTTP)与邮件审计(DNS)彼此独立,用 asyncio.gather 并发跑 ——
-    HTTP 的网络等待与 DNS 的等待完全重叠,不串行累加。
-
-    授权闸(1.1.3):探活是**本工具自己发的 HTTP 包**,不走外部工具适配器,
-    所以它必须在这里单独判一次 —— 否则 `ADAPTER_ACTIVE_SCOPE=off` 只挡住了
-    装了的外部工具,挡不住探活。邮件审计走 DNS TXT,不属于这道闸(见 scope.py)。
-
-    探测方式(1.1.7):`modes` 决定这条管线跑几段。两个都选 = 1.1.6 的行为;
-    只被动 = 不发一个 HTTP 包(探活跳过并写明原因);只主动 = 不做被动发现,
-    目标清单退化成用户输入的那一个域名。
-
-    ``modes=None`` 等价于"两个都跑" —— 与 1.1.6 完全一致,这样直接调用本函数的
-    脚本(与测试)行为不变。
-    """
+async def _run_pro_discovery(
+    domain_key: str, modes: Optional[ScanModes] = None, cfg: Optional[Settings] = None
+):
+    cfg = _cfg(cfg)
     modes = _resolve_modes("pro", modes)
     passive, active = modes.passive, modes.active
 
@@ -798,7 +844,7 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
     # `active_scope_reason` / 每个适配器的 `_gate_reason` 放行(见 scope.py)。
     with adapter_scope.consent_scope(active):
         if passive:
-            base, degraded, sources = await _ensure_discovery(domain_key)
+            base, degraded, sources = await _ensure_discovery(domain_key, cfg)
             subdomains_in = list(base.subdomains)
             assets_in = list(base.assets)
             # `base.enrichment` 来自缓存,必须深拷贝 —— 否则会改掉缓存里 Basic 结果的那一份。
@@ -818,12 +864,12 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
             whois_in = None
             # 只勾主动:这一轮没有被动发现,就没有"清单"可言。但仍然造一份只有一行的
             # 清单挂上 HTTP 证据 -- 否则用户勾了主动,反而什么都看不到。
-            inventory_in = await _inventory_for_active_only(domain_key)
+            inventory_in = await _inventory_for_active_only(domain_key, cfg)
             degraded, sources = False, _skipped_passive_sources(domain_key)
 
         targets = subdomains_in or [domain_key]
         if active:
-            allowed, blocked = adapter_scope.active_verdict(settings, domain_key)
+            allowed, blocked = adapter_scope.active_verdict(cfg, domain_key)
         else:
             allowed, blocked = False, _ACTIVE_NOT_REQUESTED
 
@@ -836,22 +882,22 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
         if allowed:
             if passive:
                 (live_assets, probe_complete), email_report = await asyncio.gather(
-                    probe_service.probe_liveness(probe_targets, settings),
+                    probe_service.probe_liveness(probe_targets, cfg),
                     audit_service.audit_email_security_full(
-                        domain_key, subdomains_in, settings
+                        domain_key, subdomains_in, cfg
                     ),
                 )
             else:
                 # 只勾主动:探活照跑(它就是"主动"这件事本身),只是不做被动发现、
                 # 也不发 DNS 邮件审计 —— 后者是 DNS(被动)活。
                 live_assets, probe_complete = await probe_service.probe_liveness(
-                    targets, settings
+                    targets, cfg
                 )
         elif passive:
             # 一个 HTTP 包都不发。但报告里必须留下**为什么** —— 只给空清单的话,
             # 用户看到的是"Pro 跑了但 0 个存活",会去查网络、查工具装没装。
             email_report = await audit_service.audit_email_security_full(
-                domain_key, subdomains_in, settings
+                domain_key, subdomains_in, cfg
             )
 
         # 外部工具主动增强:技术指纹 / 端口 / TLS SAN 扩张 / 历史 URL / OSINT。
@@ -865,14 +911,14 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
                 enrichment_in,
                 degraded,
                 sources,
-                settings,
+                cfg,
                 band="pro",
             )
         )
 
         # 主动深度阶段(1.1.9):横幅 / SNMP / 型号,并把证据补进清单。
         inventory = await _deep_active_phase(
-            inventory_in, live_assets, assets, blocked, len(subdomains)
+            inventory_in, live_assets, assets, blocked, len(subdomains), cfg=cfg
         )
 
         data = ProScanData(
@@ -887,7 +933,11 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
             live_assets=live_assets,
             probe_complete=probe_complete,
             probe_note=_probe_coverage_note(
-                len(probe_targets), probe_complete, blocked, probe_filter_note
+                len(probe_targets),
+                probe_complete,
+                blocked,
+                probe_filter_note,
+                cfg=cfg,
             ),
             whois=whois_in,
             inventory=inventory,
@@ -895,41 +945,26 @@ async def _run_pro_discovery(domain_key: str, modes: Optional[ScanModes] = None)
             # 关闭时 enrichment 是 None —— 于是 `--no-adapters` 跑出来的报告一条授权记录
             # 都没有。那恰恰是最需要说清"这一轮到底有没有被允许向目标发包"的场合:
             # 报告里"存活主机 0"既可以读成"没有活主机",也可以读成"本来就不许探"。
-            active_scope=adapter_pipeline.active_scope_summary(domain_key, settings),
+            active_scope=adapter_pipeline.active_scope_summary(domain_key, cfg),
             email_audit=email_report,
         )
     data.risk = risk_service.assess(data)
     risk_service.attach_flags(data)
-    key = _plan_cache_key(domain_key, "pro", modes)
+    key = _plan_cache_key(domain_key, "pro", modes, depth_profile.depth_of(cfg))
     await _store_cached(key, (data, degraded, sources), degraded)
     return data, degraded, sources
 
 
-async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = None):
-    """Ultra:发现 → 三支线并发(探活含正文 / 邮件审计 / CNAME 扇出)→ 纯 CPU 聚合接管。
-
-    接管检测拆两阶段(关键性能设计):
-      阶段 A(asyncio.gather,墙钟取 max):probe(HTTP 抓正文)+ audit(DNS 扇出)
-        + fanout_cname(DNS 扇出)。CNAME 扇出只依赖子域列表,与 probe/audit 完全并发。
-      阶段 B(纯 CPU,零额外墙钟):assemble_takeover 拿 probe 复用出的正文 × CNAME 链
-        做指纹交叉判定。若把两阶段合成一个依赖正文的函数,只能串行,总耗时会接近
-        三者之和而不是最大值。
-
-    探测方式(1.1.7)按支线拆:
-      - 只被动:探活整支跳过(0 个 HTTP 包),但**邮件审计与 CNAME 扇出照跑** ——
-        两者都是 DNS,而接管判定的"悬空 CNAME"本来就只依赖 DNS,缺的只是正文
-        指纹确认(报告里会写 Low 置信度,而不是假装确认过)。
-      - 只主动:没有 CNAME 链就没有接管判定,所以接管报告为 None 并明确不跑,
-        而不是给一份"0 个可接管"(读起来像"查过了,没问题")。
-
-    ``modes=None`` 等价于"两个都跑"(1.1.6 的行为)。
-    """
+async def _run_ultra_discovery(
+    domain_key: str, modes: Optional[ScanModes] = None, cfg: Optional[Settings] = None
+):
+    cfg = _cfg(cfg)
     modes = _resolve_modes("ultra", modes)
     passive, active = modes.passive, modes.active
 
     with adapter_scope.consent_scope(active):
         if passive:
-            base, degraded, sources = await _ensure_discovery(domain_key)
+            base, degraded, sources = await _ensure_discovery(domain_key, cfg)
             subdomains_in = list(base.subdomains)
             assets_in = list(base.assets)
             enrichment_in = base.enrichment.model_copy(deep=True) if base.enrichment else None
@@ -944,12 +979,12 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
             single_source_in = []
             dns_in = None
             whois_in = None
-            inventory_in = await _inventory_for_active_only(domain_key)
+            inventory_in = await _inventory_for_active_only(domain_key, cfg)
             degraded, sources = False, _skipped_passive_sources(domain_key)
 
         targets = subdomains_in or [domain_key]
         if active:
-            allowed, blocked = adapter_scope.active_verdict(settings, domain_key)
+            allowed, blocked = adapter_scope.active_verdict(cfg, domain_key)
         else:
             allowed, blocked = False, _ACTIVE_NOT_REQUESTED
 
@@ -962,14 +997,14 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
         # 都不能发 —— 这一条是 1.1.3 那次回归的同一个坑,别退回去。
         if allowed and passive:
             probe_result, email_report, cname_fanout = await asyncio.gather(
-                probe_service.probe_liveness_with_bodies(probe_targets, settings),
-                audit_service.audit_email_security_full(domain_key, subdomains_in, settings),
-                takeover_service.fanout_cname(domain_key, subdomains_in, settings),
+                probe_service.probe_liveness_with_bodies(probe_targets, cfg),
+                audit_service.audit_email_security_full(domain_key, subdomains_in, cfg),
+                takeover_service.fanout_cname(domain_key, subdomains_in, cfg),
             )
             live_assets, probe_bodies, probe_complete = probe_result
         elif allowed:
             live_assets, probe_bodies, probe_complete = (
-                await probe_service.probe_liveness_with_bodies(probe_targets, settings)
+                await probe_service.probe_liveness_with_bodies(probe_targets, cfg)
             )
         else:
             # 未授权 / 只被动:不发 HTTP。CNAME 扇出与邮件审计都是纯 DNS,照跑 ——
@@ -978,13 +1013,13 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
             if passive:
                 email_report, cname_fanout = await asyncio.gather(
                     audit_service.audit_email_security_full(
-                        domain_key, subdomains_in, settings
+                        domain_key, subdomains_in, cfg
                     ),
-                    takeover_service.fanout_cname(domain_key, subdomains_in, settings),
+                    takeover_service.fanout_cname(domain_key, subdomains_in, cfg),
                 )
 
         takeover_report = (
-            takeover_service.assemble_takeover(cname_fanout, probe_bodies, settings)
+            takeover_service.assemble_takeover(cname_fanout, probe_bodies, cfg)
             if passive
             else None
         )
@@ -999,7 +1034,7 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
                 enrichment_in,
                 degraded,
                 sources,
-                settings,
+                cfg,
                 band="ultra",
             )
         )
@@ -1007,11 +1042,11 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
             # 接管档外部工具(nuclei takeover / subjack / 截图)需要子域清单才有的可查,
             # 只主动那一轮清单就是一个域名,跑了也只是一次无意义的探测。
             enrichment, subdomains = await adapter_pipeline.augment_takeover(
-                domain_key, subdomains, enrichment, settings
+                domain_key, subdomains, enrichment, cfg
             )
 
         inventory = await _deep_active_phase(
-            inventory_in, live_assets, assets, blocked, len(subdomains)
+            inventory_in, live_assets, assets, blocked, len(subdomains), cfg=cfg
         )
 
         data = UltraScanData(
@@ -1026,17 +1061,21 @@ async def _run_ultra_discovery(domain_key: str, modes: Optional[ScanModes] = Non
             live_assets=live_assets,
             probe_complete=probe_complete,
             probe_note=_probe_coverage_note(
-                len(probe_targets), probe_complete, blocked, probe_filter_note
+                len(probe_targets),
+                probe_complete,
+                blocked,
+                probe_filter_note,
+                cfg=cfg,
             ),
             whois=whois_in,
             inventory=inventory,
-            active_scope=adapter_pipeline.active_scope_summary(domain_key, settings),
+            active_scope=adapter_pipeline.active_scope_summary(domain_key, cfg),
             email_audit=email_report,
             takeover=takeover_report,
         )
     data.risk = risk_service.assess(data)
     risk_service.attach_flags(data)
-    key = _plan_cache_key(domain_key, "ultra", modes)
+    key = _plan_cache_key(domain_key, "ultra", modes, depth_profile.depth_of(cfg))
     await _store_cached(key, (data, degraded, sources), degraded)
     return data, degraded, sources
 
@@ -1055,9 +1094,12 @@ def _runner_for(plan_norm: str):
 
 
 async def _run_plan(
-    domain_key: str, plan_norm: str, modes: Optional[ScanModes] = None
+    domain_key: str,
+    plan_norm: str,
+    modes: Optional[ScanModes] = None,
+    depth: Optional[str] = None,
 ):
-    """带 single-flight 的完整管线执行。同 (域名, 计划, 模式) 并发只跑一次。
+    """带 single-flight 的完整管线执行。同 (域名, 计划, 模式, 深度) 并发只跑一次。
 
     Basic 刻意**不**走 ``_pipeline_sf["basic"]``,而是走 ``_ensure_discovery``:
     Basic、Pro、Ultra 最终都要先做同一件事(被动发现),但它们原本持有不同的
@@ -1069,44 +1111,61 @@ async def _run_plan(
 
     single-flight 的键(1.1.7)是**缓存键**而不是裸域名:"Ultra 只被动"和
     "Ultra 全量"是两份不同结果,让它们合流等于把其中一份的答案交给另一份。
+
+    深度档(1.1.10)在这里被翻译成一份**配置副本** `cfg`,然后沿三条管线显式传下去:
+    这是"不影响并发扫描"的关键 —— 改全局 settings 会让另一个正在跑的扫描看到
+    被改过的预算(见 ``_cfg``)。
     """
     # 注意不要在这里把 None 变成 ScanModes():"跟随计划"必须原样保留到
     # `_effective_plan`,否则 basic + 默认值会被误判成"勾了主动"而升到 pro。
+    cfg = depth_profile.apply(settings, depth)
     plan_norm, _requested = _effective_plan(plan_norm, modes)
     resolved = _resolve_modes(plan_norm, modes)
     if plan_norm == "basic":
         # _ensure_discovery 内部已经做完缓存判断与合流,返回的也是同样的三元组
-        return await _ensure_discovery(domain_key)
+        return await _ensure_discovery(domain_key, cfg)
     runner = _runner_for(plan_norm) or _run_pro_discovery
     sf = _pipeline_sf.get(plan_norm, _pipeline_sf["basic"])
-    key = _plan_cache_key(domain_key, plan_norm, modes)
-    return await sf.do(key, lambda: runner(domain_key, resolved))
+    key = _plan_cache_key(domain_key, plan_norm, modes, depth_profile.depth_of(cfg))
+    return await sf.do(key, lambda: runner(domain_key, resolved, cfg))
 
 
 def _maybe_background_refresh(
-    key: str, domain_key: str, plan: str, modes: Optional[ScanModes] = None
+    key: str,
+    domain_key: str,
+    plan: str,
+    modes: Optional[ScanModes] = None,
+    depth: Optional[str] = None,
 ) -> bool:
     """需要的话拉起一次后台刷新,返回是否真的拉起了。
 
     两道闸缺一不可:``_refreshing`` 挡"同时"(并发去重),``_refresh_after`` 挡
     "接连"(最小间隔)。只有前者时,一个以 ``fresh_ttl=0`` 存的降级快照会被**每一次**
     读请求各拉起一次全量刷新 —— 轮询一个降级域名的脚本,等于不停地重扫上游。
+
+    刷新必须带着**同一个深度**重跑(1.1.10):键里已经含深度段,但重跑时如果丢掉
+    深度,就会用普通档的预算去刷新一份深度档的缓存键 —— 刷出来的内容与键不符,
+    下一次读的人会拿到一份"标着 deep、只解析了 1200 个名字"的结果。
     """
     now = time.monotonic()
     if key in _refreshing or now < _refresh_after.get(key, 0.0):
         return False
     _refreshing.add(key)
     _refresh_after[key] = now + _REFRESH_MIN_INTERVAL_SECONDS
-    _spawn(_background_refresh(key, domain_key, plan, modes))
+    _spawn(_background_refresh(key, domain_key, plan, modes, depth))
     return True
 
 
 async def _background_refresh(
-    key: str, domain_key: str, plan: str = "basic", modes: Optional[ScanModes] = None
+    key: str,
+    domain_key: str,
+    plan: str = "basic",
+    modes: Optional[ScanModes] = None,
+    depth: Optional[str] = None,
 ) -> None:
     """stale 命中时后台静默重拉;失败也不影响已返回给用户的旧数据。"""
     try:
-        await _run_plan(domain_key, plan, modes)
+        await _run_plan(domain_key, plan, modes, depth)
     except Exception:  # noqa: BLE001 - 后台任务,旧数据仍在,只记日志不外溢
         logger.warning(
             "background refresh failed for %s (plan=%s); serving stale cache",
@@ -1132,7 +1191,16 @@ def _info(
     sources: Any,
     stale: bool = False,
     elapsed_ms: Optional[int] = None,
+    depth: Optional[str] = None,
 ) -> ScanInfo:
+    """组装 `info` 元信息。
+
+    ``depth`` / ``depth_note``(1.1.10)在这里统一填,而不是让每个调用方各带一份:
+    普通档写 ``normal`` + 空串(默认行为不需要解释),深度档写放大了哪几个数字。
+    这两项是报告自证"按什么力度跑的"的唯一依据,漏一处就会出现"深度扫描的报告
+    看起来和普通扫描一模一样"。
+    """
+    level = depth_profile.normalize(depth)
     return ScanInfo(
         domain=domain,
         plan=_plan_display(plan_norm),
@@ -1142,6 +1210,8 @@ def _info(
         stale=stale,
         sources=sources or [],
         version=settings.VERSION,
+        depth=level,
+        depth_note=depth_profile.note(settings, level),
         elapsed_ms=elapsed_ms,
     )
 
@@ -1152,55 +1222,59 @@ async def _serve_cached(
     response_cls: Any,
     label: str,
     modes: Optional[ScanModes] = None,
+    depth: Optional[str] = None,
 ) -> Any:
     """Basic / Pro / Ultra 共用的 stale-while-revalidate 读路径。
 
     三种计划的缓存语义完全一致,只有"跑哪条管线"和"包哪个响应模型"不同。把它们
     复制三遍是 bug 温床(以前就出现过 Pro/Ultra 两处兜底逻辑逐渐漂移)。这里收成一份。
+
+    深度(1.1.10)进 `_reply`:它既进缓存键("deep:" 前缀),也要写进 `info` ——
+    **缓存命中的那一份同样要标 deep**,否则"我明明选了深度扫描,报告却写着普通"
+    会让人以为设置没生效,而真相是命中了缓存。
     """
     # 不把 None 归一成 ScanModes():None = "跟随计划",它决定用哪条缓存键、
     # 也决定 basic 要不要升 pro。归一化会让 /debug/scan?plan=basic 变成 pro。
     started = time.perf_counter()
-    key = _plan_cache_key(domain_key, plan_norm, modes)
-    state, cached = await cache.get_with_state(key)
+    level = depth_profile.normalize(depth)
+    key = _plan_cache_key(domain_key, plan_norm, modes, level)
 
-    if state == cache.FRESH and cached is not None:
-        data, degraded, sources = cached
+    def _reply(data, *, cached: bool, degraded: Any, sources: Any, stale: bool = False):
+        """统一出口:把深度与耗时写进 info,六个分支共用。"""
         return response_cls(
             info=_info(
-                domain_key, plan_norm, cached=True, degraded=degraded, sources=sources,
+                domain_key,
+                plan_norm,
+                depth=level,
+                cached=cached,
+                degraded=degraded,
+                sources=sources,
+                stale=stale,
                 elapsed_ms=int((time.perf_counter() - started) * 1000),
             ),
             data=data,
         )
 
+    state, cached = await cache.get_with_state(key)
+
+    if state == cache.FRESH and cached is not None:
+        data, degraded, sources = cached
+        return _reply(data, cached=True, degraded=degraded, sources=sources)
+
     if state == cache.STALE and cached is not None:
         data, degraded, sources = cached
         # 后台刷新去重 + 最小间隔,见 _maybe_background_refresh
-        _maybe_background_refresh(key, domain_key, plan_norm, modes)
-        return response_cls(
-            info=_info(
-                domain_key, plan_norm, cached=True, degraded=degraded, sources=sources,
-                stale=True, elapsed_ms=int((time.perf_counter() - started) * 1000),
-            ),
-            data=data,
-        )
+        _maybe_background_refresh(key, domain_key, plan_norm, modes, level)
+        return _reply(data, cached=True, degraded=degraded, sources=sources, stale=True)
 
     # --- MISS:同步现拉 ---
     try:
-        data, degraded, sources = await _run_plan(domain_key, plan_norm, modes)
+        data, degraded, sources = await _run_plan(domain_key, plan_norm, modes, level)
     except Exception as exc:  # noqa: BLE001 - 兜底,避免 500 泄漏内部细节
         stale_cached = await cache.peek_stale(key)
         if stale_cached is not None:
             s_data, s_degraded, s_sources = stale_cached
-            return response_cls(
-                info=_info(
-                    domain_key, plan_norm, cached=True, degraded=s_degraded,
-                    sources=s_sources, stale=True,
-                    elapsed_ms=int((time.perf_counter() - started) * 1000),
-                ),
-                data=s_data,
-            )
+            return _reply(s_data, cached=True, degraded=s_degraded, sources=s_sources, stale=True)
         logger.warning("%s pipeline failed for %s", label, domain_key, exc_info=True)
         return _error(502, f"{label} 发现/检测调用失败: {exc}")
 
@@ -1215,22 +1289,11 @@ async def _serve_cached(
             stale_cached = None
         if stale_cached is not None:
             s_data, s_degraded, s_sources = stale_cached
-            return response_cls(
-                info=_info(
-                    domain_key, plan_norm, cached=True, degraded=s_degraded,
-                    sources=s_sources, stale=True,
-                    elapsed_ms=int((time.perf_counter() - started) * 1000),
-                ),
-                data=s_data,
+            return _reply(
+                s_data, cached=True, degraded=s_degraded, sources=s_sources, stale=True
             )
 
-    return response_cls(
-        info=_info(
-            domain_key, plan_norm, cached=False, degraded=degraded, sources=sources,
-            elapsed_ms=int((time.perf_counter() - started) * 1000),
-        ),
-        data=data,
-    )
+    return _reply(data, cached=False, degraded=degraded, sources=sources)
 
 
 # ==================== 结果落盘 ====================
@@ -1251,6 +1314,7 @@ def build_payload(
     modes: Optional[ScanModes] = None,
     plan_key: Optional[str] = None,
     plan_requested: Optional[str] = None,
+    depth: Optional[str] = None,
 ) -> Dict[str, Any]:
     """把一次扫描的产物组装成自包含 dict。
 
@@ -1260,8 +1324,13 @@ def build_payload(
     ``modes`` 是 1.1.7 新增的自述字段:三个月后翻这份 JSON 的人必须能一眼看出
     "这一轮到底只跑了被动,还是两个都跑了"。缺了它,一份"存活 0"的报告可以被
     读成"目标没有存活主机",而真相是"这一轮压根没发 HTTP"。
+
+    ``depth``(1.1.10)是同一类自述字段,而且更必要:深度档与普通档**可能给出
+    完全一样的子域清单**,差别只在清单里 unchecked 的数量。没有这个字段,两份
+    报告在磁盘上无法区分,复盘时也说不清"为什么这次活了 40 台、上次只有 12 台"。
     """
     resolved = _resolve_modes(plan_norm, modes)
+    level = depth_profile.normalize(depth)
     payload: Dict[str, Any] = {
         "job_id": job_id,
         "domain": domain_key,
@@ -1269,8 +1338,10 @@ def build_payload(
         # plan_key 是**身份键**(缓存/历史/去重同源),modes 是**这次真跑了什么**。
         # 两者必须分开:老调用方不传 modes 时身份键仍是裸计划名(继续命中历史基线),
         # 而 modes 要如实写成"仅被动"。
-        "plan_key": plan_key or _plan_key(plan_norm, modes),
+        "plan_key": plan_key or _plan_key(plan_norm, modes, level),
         "modes": {"passive": resolved.passive, "active": resolved.active},
+        "depth": level,
+        "depth_note": depth_profile.note(settings, level),
         "status": COMPLETED,
         "created_at": _epoch_to_iso(created_at),
         "finished_at": _epoch_to_iso(finished_at),
@@ -1305,6 +1376,7 @@ def _job_payload(job: Job) -> Dict[str, Any]:
         modes=job.modes,
         plan_key=job.plan_key or None,
         plan_requested=job.plan_requested,
+        depth=job.depth,
     )
 
 
@@ -1411,7 +1483,7 @@ async def _execute_job(job: Job) -> None:
     started = job.started_at
     try:
         job.result, job.degraded, job.sources = await _run_plan(
-            job.domain_key, job.plan, job.modes
+            job.domain_key, job.plan, job.modes, job.depth
         )
         job.finished_at = time.time()
         await _finalize_completed(job)
@@ -1432,7 +1504,10 @@ async def _execute_job(job: Job) -> None:
 
 
 async def _create_job(
-    domain_key: str, plan_norm: str, modes: Optional[ScanModes] = None
+    domain_key: str,
+    plan_norm: str,
+    modes: Optional[ScanModes] = None,
+    depth: Optional[str] = None,
 ) -> ScanJobAccepted:
     """提交一次扫描。三级决策:
       1) 缓存 FRESH 命中 → 秒回 completed job(result 来自缓存),不打上游;
@@ -1445,9 +1520,10 @@ async def _create_job(
     # 不在这里把 None 归一成 ScanModes():None = "跟随计划" —— 它既不触发计划升级,
     # 也继续用 1.1.6 的缓存键/历史键。
     effective, requested = _effective_plan(plan_norm, modes)
-    plan_key = _plan_key(effective, modes)
+    level = depth_profile.normalize(depth)
+    plan_key = _plan_key(effective, modes, level)
     resolved = _resolve_modes(effective, modes)
-    ckey = _plan_cache_key(domain_key, effective, modes)
+    ckey = _plan_cache_key(domain_key, effective, modes, level)
     state, cached = await cache.get_with_state(ckey)
     if state == cache.FRESH and cached is not None:
         data, degraded, sources = cached
@@ -1467,6 +1543,7 @@ async def _create_job(
             modes=resolved,
             plan_key=plan_key,
             plan_requested=requested,
+            depth=level,
         )
         await job_store.add(job)
         return ScanJobAccepted(
@@ -1476,6 +1553,7 @@ async def _create_job(
             plan=effective,
             modes=resolved,
             plan_requested=requested,
+            depth=level,
         )
 
     job = Job(
@@ -1487,6 +1565,7 @@ async def _create_job(
         modes=resolved,
         plan_key=plan_key,
         plan_requested=requested,
+        depth=level,
     )
     # 原子占坑:判断与登记在同一次加锁内完成,不给"两个请求同时判定为空"留窗口
     existing = await job_store.reserve_active(domain_key, plan_key, job.job_id)
@@ -1498,6 +1577,7 @@ async def _create_job(
             plan=effective,
             modes=resolved,
             plan_requested=requested,
+            depth=level,
         )
 
     await job_store.add(job)
@@ -1509,6 +1589,7 @@ async def _create_job(
         plan=effective,
         modes=resolved,
         plan_requested=requested,
+        depth=level,
     )
 
 
@@ -1660,6 +1741,8 @@ async def favicon():
 
 
 def _api_meta() -> ApiMeta:
+    # 深度档生效后的真实配置:只算一次,别在 limits 里反复 model_copy。
+    deep_cfg = depth_profile.apply(settings, depth_profile.DEEP)
     return ApiMeta(
         name=settings.PROJECT_NAME,
         version=settings.VERSION,
@@ -1711,6 +1794,18 @@ def _api_meta() -> ApiMeta:
                 ],
             ),
         ],
+        # 扫描深度(1.1.10)。改由后端下发而不是前端写死:档位名、标题、每一项
+        # 放大的具体数字都来自 app/core/depth.py,前端只负责画。
+        depths=[
+            DepthCapability(
+                name=item["name"],
+                title=item["title"],
+                description=item["description"],
+                features=item["features"],
+                requires_active=item["requires_active"],
+            )
+            for item in depth_profile.describe(settings)
+        ],
         limits={
             "probe_targets": settings.PRO_MAX_PROBE_TARGETS,
             "probe_concurrency": settings.PROBE_CONCURRENCY_CAP,
@@ -1722,6 +1817,12 @@ def _api_meta() -> ApiMeta:
             "inventory_max_resolve": settings.INVENTORY_MAX_RESOLVE,
             "deep_max_ip_enrich": settings.DEEP_MAX_IP_ENRICH,
             "deep_max_banner_hosts": settings.DEEP_MAX_BANNER_HOSTS,
+            # 深度档生效后的真实数字(1.1.10)。前端用它显示"深度扫描会用到 5000",
+            # 而不是自己去猜一个 —— 猜的数字和实际不一致时,用户只会觉得这功能没用。
+            "deep_inventory_max_resolve": deep_cfg.INVENTORY_MAX_RESOLVE,
+            "deep_max_ip_enrich_effective": deep_cfg.DEEP_MAX_IP_ENRICH,
+            "deep_max_banner_hosts_effective": deep_cfg.DEEP_MAX_BANNER_HOSTS,
+            "depths": list(depth_profile.DEPTHS),
             "job_ttl_seconds": settings.JOB_TTL_SECONDS,
             "cache_ttl_seconds": settings.CACHE_TTL_SECONDS,
             "cache_stale_max_seconds": settings.CACHE_STALE_MAX_SECONDS,
@@ -1897,7 +1998,7 @@ async def create_scan(body: ScanJobCreate):
             ).model_dump(),
         )
 
-    return await _create_job(body.domain, plan_norm, body.modes)
+    return await _create_job(body.domain, plan_norm, body.modes, body.depth)
 
 
 @app.post(
@@ -1927,7 +2028,10 @@ async def create_batch_scan(body: BatchScanCreate):
             f"too many domains ({len(body.domains)}); limit is {settings.BATCH_MAX_DOMAINS}",
         )
 
-    jobs = [await _create_job(domain, plan_norm, body.modes) for domain in body.domains]
+    jobs = [
+        await _create_job(domain, plan_norm, body.modes, body.depth)
+        for domain in body.domains
+    ]
     return BatchScanAccepted(plan=plan_norm, jobs=jobs)
 
 
@@ -1944,6 +2048,7 @@ async def get_scan(job_id: str):
         status=job.status,
         modes=job.modes,
         plan_requested=_plan_display(job.plan_requested) if job.plan_requested else None,
+        depth=job.depth,
         created_at=_epoch_to_iso(job.created_at) or "",
         finished_at=_epoch_to_iso(job.finished_at),
         from_cache=job.from_cache,
@@ -2090,6 +2195,10 @@ async def scan(
         "plan",
         description="探测方式:plan(跟随计划,默认)/ passive / active / both",
     ),
+    depth: str = Query(
+        "normal",
+        description="扫描深度:normal(默认)/ deep。deep 放大解析 / 画像 / 横幅预算",
+    ),
 ):
     """同步扫描(阻塞至完成)。适合脚本与调试;生产请用 POST /scan + 轮询。
 
@@ -2110,6 +2219,11 @@ async def scan(
     except ValueError as exc:
         return _error(400, str(exc))
 
+    try:
+        level = depth_profile.normalize(depth)
+    except ValueError as exc:
+        return _error(400, str(exc))
+
     # 未知计划:与 POST /scan 保持一致返回 400(以前这里返回 200,前端会当成成功)
     if plan_norm not in _valid_plans():
         return JSONResponse(
@@ -2123,20 +2237,23 @@ async def scan(
     effective, _requested = _effective_plan(plan_norm, modes)
     if effective == "pro":
         return await _serve_cached(
-            domain_key, effective, ProScanResponse, "Pro", modes
+            domain_key, effective, ProScanResponse, "Pro", modes, level
         )
     if effective == "ultra":
         return await _serve_cached(
-            domain_key, effective, UltraScanResponse, "Ultra", modes
+            domain_key, effective, UltraScanResponse, "Ultra", modes, level
         )
-    return await _serve_cached(domain_key, effective, ScanResponse, "Basic", modes)
+    return await _serve_cached(domain_key, effective, ScanResponse, "Basic", modes, level)
 
 
 # ---------------- 编程入口(CLI / 库调用)----------------
 
 
 async def scan_domain(
-    domain: str, plan: str = "Basic", modes: Optional[ScanModes] = None
+    domain: str,
+    plan: str = "Basic",
+    modes: Optional[ScanModes] = None,
+    depth: Optional[str] = None,
 ):
     """直接跑一次完整管线,不经过 HTTP 与 job 编排。
 
@@ -2156,7 +2273,9 @@ async def scan_domain(
     plan_norm, _requested = _effective_plan(plan_norm, modes)
     # CLI 路径不经过 FastAPI 的 lifespan,这里自己装一次(幂等)
     quiet_windows_reset_noise()
-    data, degraded, sources = await _run_plan(domain_key, plan_norm, modes)
+    data, degraded, sources = await _run_plan(
+        domain_key, plan_norm, modes, depth_profile.normalize(depth)
+    )
     return domain_key, plan_norm, data, degraded, sources
 
 

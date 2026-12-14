@@ -150,7 +150,7 @@ def _stub_scan(monkeypatch):
     """把扫描层换成立即返回的空结果,让导出路径可以离线断言。"""
     import app.main as app_main
 
-    async def _fake_scan(domain, plan, modes=None):
+    async def _fake_scan(domain, plan, modes=None, depth=None):
         data = app_main.ScanData(total_found=0, subdomains=[], total_assets=0, assets=[])
         return ("example.com", "basic", data, False, [])
 

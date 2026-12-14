@@ -114,12 +114,42 @@
       </span>
     </label>
 
-    <p class="modal-warn" id="modeWarn" hidden></p>
-    <p class="modal-hint" id="modeHint"></p>
+    <!-- 扫描深度(1.1.10):和"探测方式"是两个正交的轴 ——
+         探测方式决定"允不允许碰目标",深度决定"每一段挖多狠"。
+         文案与每一项放大的数字都由 /api/meta 的 depths 下发(app.js 里填),
+         这里只放兜底的静态文字,免得后端老版本时弹出一片空白。 -->
+    <div class="depth-block">
+      <div class="depth-title">扫描深度 <span class="hint" id="depthHint"></span></div>
 
+      <label class="opt opt-tight">
+        <input type="radio" name="depth" id="optDepthNormal" value="normal" checked>
+        <span class="opt-body">
+          <span class="opt-name" id="depthNormalName">普通扫描</span>
+          <span class="opt-desc" id="depthNormalDesc">默认力度,与上一版一致,几十秒出结果。</span>
+        </span>
+      </label>
+
+      <label class="opt opt-tight">
+        <input type="radio" name="depth" id="optDepthDeep" value="deep">
+        <span class="opt-body">
+          <span class="opt-name" id="depthDeepName">深度扫描</span>
+          <span class="opt-desc" id="depthDeepDesc">把解析 / IP 画像 / 横幅 / SNMP 的预算放大 3～5 倍,清单里「未查」显著减少。</span>
+          <span class="opt-more" id="depthDeepMore" hidden></span>
+        </span>
+      </label>
+    </div>
+
+    <!-- 警告与提示放进同一块"吸底"区域(1.1.10)。原因:深度档把卡片撑得比视口高,
+         卡片本身要滚动,而这两句话必须和按钮一起始终可见 —— 它们正是"提交前要看的
+         那些字"(计划会被升级、深度配只被动会跳过哪些采集)。留在滚动区里,人就会
+         在按下"开始扫描"之前从没看见过它们。 -->
     <div class="modal-actions">
-      <button type="button" id="modeCancel">取消</button>
-      <button type="button" class="primary" id="modeGo">开始扫描</button>
+      <p class="modal-warn" id="modeWarn" hidden></p>
+      <p class="modal-hint" id="modeHint"></p>
+      <div class="modal-buttons">
+        <button type="button" id="modeCancel">取消</button>
+        <button type="button" class="primary" id="modeGo">开始扫描</button>
+      </div>
     </div>
   </div>
 </div>

@@ -184,6 +184,9 @@ def _print_summary(
             mode_label = "仅被动(未发 HTTP/TCP)"
         else:
             mode_label = "仅主动(未做被动发现)"
+    depth = str(payload.get("depth") or "normal")
+    if depth == "deep":
+        mode_label = (mode_label + " · 深度扫描") if mode_label else "深度扫描"
     requested = payload.get("plan_requested")
     heading_extra = f"  ·  {mode_label}" if mode_label else ""
     if requested:
@@ -1163,6 +1166,16 @@ def _do_scan(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
+    # --depth 同理:argparse 的 choices 已挡一层,这里再归一一次,让
+    # `--depth 深度` 这类写法也给出一致的错误文案(而不是 argparse 的英文提示)。
+    from app.core import depth as depth_profile
+
+    try:
+        level = depth_profile.normalize(getattr(args, "depth", "normal"))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
     # 导出目标先看:有任何一个落到 stdout 时,人类可读的摘要必须让路,
     # 否则 `reconifyx scan x --json - | jq` 拿到的是"报告 + JSON",不是 JSON。
     # (原来的写法先打摘要再判断导出,注释写着"不打印摘要",行为却是反的。)
@@ -1178,7 +1191,9 @@ def _do_scan(args: argparse.Namespace) -> int:
 
     try:
         outcome = asyncio.run(
-            monitor_service.scan_with_baseline(args.domain, args.plan, modes=modes)
+            monitor_service.scan_with_baseline(
+                args.domain, args.plan, modes=modes, depth=level
+            )
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -1208,6 +1223,7 @@ def _do_scan(args: argparse.Namespace) -> int:
         modes=modes,
         plan_key=outcome.get("plan_key"),
         plan_requested=outcome.get("plan_requested"),
+        depth=outcome.get("depth") or level,
     )
     # 差异一并塞进落盘结果:三个月后翻这份 JSON 的人,最想知道的不是
     # "当时有多少子域",而是"当时比上一次多了什么"。快照里有集合,但没有结论。
@@ -1352,7 +1368,9 @@ def _do_diff(args: argparse.Namespace) -> int:
 
     try:
         outcome = asyncio.run(
-            monitor_service.diff_latest(domain_key, args.plan, modes=modes)
+            monitor_service.diff_latest(
+                domain_key, args.plan, modes=modes, depth=getattr(args, "depth", "normal")
+            )
         )
     except Exception as exc:  # noqa: BLE001 - CLI 边界
         print(f"error: cannot read history: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1674,6 +1692,16 @@ def build_parser() -> argparse.ArgumentParser:
             "both=两个都跑(注意:与 -p basic 一起用会自动按 pro 执行)"
         ),
     )
+    scan.add_argument(
+        "--depth",
+        default="normal",
+        choices=("normal", "deep"),
+        help=(
+            "扫描深度(默认 normal):normal=默认力度,与 1.1.9 一致;"
+            "deep=把解析 / IP 画像 / 横幅 / SNMP 的预算放大 3~5 倍,"
+            "慢一些但『未查』更少。它只缩放预算,是否向目标发包由 --mode 决定"
+        ),
+    )
     scan.add_argument("--json", metavar="PATH", help="导出 JSON(PATH 为 - 时写到 stdout)")
     scan.add_argument("--csv", metavar="PATH", help="导出 CSV(一行一个主机)")
     scan.add_argument("--md", metavar="PATH", help="导出 Markdown 报告")
@@ -1787,6 +1815,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="plan",
         choices=("plan", "passive", "active", "both"),
         help="看哪一组探测方式的历史(默认 plan = 与当初扫描时的默认行为一致)",
+    )
+    diff.add_argument(
+        "--depth",
+        default="normal",
+        choices=("normal", "deep"),
+        help="看哪个深度档的历史(默认 normal;历史按 域+计划+深度 分开存)",
     )
     diff.add_argument(
         "--json", metavar="PATH", help="把差异写成 JSON(PATH 为 - 时写到 stdout)"

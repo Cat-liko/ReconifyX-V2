@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.core import depth as depth_profile
 from app.core.domain import normalize_domain
 
 # 所有"结果类"模型的公共配置:禁止额外字段
@@ -32,6 +33,21 @@ PLAN_ORDER = (PLAN_BASIC_NAME, PLAN_PRO_NAME, PLAN_ULTRA_NAME)
 
 #: 风险等级与 finding 严重度的固定排序(报告/评分都用它排序)
 SEVERITY_ORDER = {"Critical": 0, "Warning": 1, "Info": 2}
+
+
+# ==================== 扫描深度(1.1.10) ====================
+
+
+def normalize_scan_depth(value: Any) -> str:
+    """把 ``depth`` 入参归一成档位名;非法值让 pydantic 报 422。
+
+    校验放在这里而不是在路由里:CLI、WebUI、直接调 API 的三条路都经过 schema,
+    一处校验就够。非法值必须报错而不是静默降级 —— 详见 core/depth.py 的说明。
+    """
+    try:
+        return depth_profile.normalize(value)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 # ==================== 探测方式(1.1.7) ====================
@@ -172,6 +188,20 @@ class ScanInfo(BaseModel):
         default_factory=list, description="各数据源本次调用的健康明细"
     )
     version: str = Field("", description="生成该结果的 ReconifyX 版本")
+    depth: str = Field(
+        "normal",
+        description=(
+            "本次扫描的深度档(1.1.10)。**普通档也照实写 normal**,不省略 —— "
+            "一份报告必须自证它是按什么力度跑出来的"
+        ),
+    )
+    depth_note: str = Field(
+        "",
+        description=(
+            "深度档把哪些预算放大到了多少(由 core/depth.py 现算,与真实生效值"
+            "同源)。普通档为空串:默认行为不需要每份报告都解释一遍"
+        ),
+    )
     elapsed_ms: Optional[int] = Field(
         None, description="本次请求的实际耗时(毫秒);缓存命中会非常小"
     )
@@ -1154,6 +1184,14 @@ class ScanJobCreate(BaseModel):
             "(Basic 只被动,Pro/Ultra 两个都跑),也就是 1.1.6 的默认行为"
         ),
     )
+    depth: str = Field(
+        "normal",
+        description=(
+            "扫描深度(1.1.10):normal = 默认力度,与 1.1.9 逐字节一致;"
+            "deep = 把解析 / IP 画像 / 横幅 / SNMP 的预算按 DEPTH_DEEP_* 放大。"
+            "深度是**这一次扫描的参数**,不是全局配置,也不改变默认出网行为"
+        ),
+    )
 
     @field_validator("domain")
     @classmethod
@@ -1162,6 +1200,11 @@ class ScanJobCreate(BaseModel):
             return normalize_domain(value)
         except ValueError as exc:
             raise ValueError(str(exc)) from exc
+
+    @field_validator("depth")
+    @classmethod
+    def _validate_depth(cls, value: str) -> str:
+        return normalize_scan_depth(value)
 
 
 class BatchScanCreate(BaseModel):
@@ -1175,6 +1218,15 @@ class BatchScanCreate(BaseModel):
         None,
         description="整批统一的探测方式(同一个计划 + 同一组开关);不传 = 跟随计划",
     )
+    depth: str = Field(
+        "normal",
+        description="整批统一的扫描深度:normal / deep(见 POST /scan 的 depth)",
+    )
+
+    @field_validator("depth")
+    @classmethod
+    def _validate_depth(cls, value: str) -> str:
+        return normalize_scan_depth(value)
 
     @field_validator("domains")
     @classmethod
@@ -1215,6 +1267,13 @@ class ScanJobAccepted(BaseModel):
     plan_requested: Optional[str] = Field(
         None, description="请求里写的计划;与 plan 不同时说明被自动升级过(见 Pro)"
     )
+    depth: str = Field(
+        "normal",
+        description=(
+            "本次实际执行的扫描深度(1.1.10)。前端据此打「深度扫描」角标;"
+            "深度档的预算变更明细见 /api/meta 的 depths"
+        ),
+    )
 
 
 class ScanJobStatus(BaseModel):
@@ -1232,6 +1291,10 @@ class ScanJobStatus(BaseModel):
     )
     plan_requested: Optional[str] = Field(
         None, description="请求的计划;与 plan 不同时说明被自动升级过"
+    )
+    depth: str = Field(
+        "normal",
+        description="本次实际执行的扫描深度(1.1.10):normal / deep",
     )
     created_at: str
     finished_at: Optional[str] = None
@@ -1263,10 +1326,33 @@ class PlanCapability(BaseModel):
     )
 
 
+class DepthCapability(BaseModel):
+    """一个扫描深度档的说明(1.1.10)。给 WebUI 渲染"普通 / 深度"两个选项。"""
+
+    name: str = Field(..., description="档位名:normal / deep")
+    title: str = Field(..., description="展示名:普通扫描 / 深度扫描")
+    description: str = Field("", description="一句话说明这个档做什么")
+    features: List[str] = Field(
+        default_factory=list,
+        description="逐项变更(deep 档才有):`INVENTORY_MAX_RESOLVE 1200 → 5000`",
+    )
+    requires_active: bool = Field(
+        False,
+        description=(
+            "该档的关键采集是否需要主动探测。为 True 时前端要在『只被动』组合上"
+            "提示『这些项会跳过』,而不是让它们静默失效"
+        ),
+    )
+
+
 class ApiMeta(BaseModel):
     name: str
     version: str
     plans: List[PlanCapability] = Field(default_factory=list)
+    depths: List[DepthCapability] = Field(
+        default_factory=list,
+        description="可选扫描深度档(1.1.10)。前端弹窗据此渲染,避免把档位名写死在前端",
+    )
     auth_required: bool = False
     rate_limit_per_minute: int = 0
     history_enabled: bool = False

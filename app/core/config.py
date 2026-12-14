@@ -107,6 +107,17 @@ _POSITIVE_INTS: Tuple[str, ...] = (
     "DEEP_MAX_BANNER_PORTS",
     "DEEP_MAX_SNMP_HOSTS",
     "DEEP_MAX_PTR",
+    # 1.1.10 深度档(普通档的上限在 DEPTH_DEEP_* 里放大;0 会让"深度扫描"变浅)
+    "DEPTH_DEEP_MAX_RESOLVE",
+    "DEPTH_DEEP_RESOLVE_CONCURRENCY",
+    "DEPTH_DEEP_MAX_ROWS",
+    "DEPTH_DEEP_MAX_IP_ENRICH",
+    "DEPTH_DEEP_IP_CONCURRENCY",
+    "DEPTH_DEEP_MAX_BANNER_HOSTS",
+    "DEPTH_DEEP_MAX_BANNER_PORTS",
+    "DEPTH_DEEP_MAX_SNMP_HOSTS",
+    "DEPTH_DEEP_MAX_PTR",
+    "DEPTH_DEEP_MAX_PROBE_TARGETS",
 )
 
 #: 必须 > 0 的浮点项(0 会让每一次探测/查询立刻超时,表现为"目标全灭")
@@ -126,6 +137,11 @@ _POSITIVE_FLOATS: Tuple[str, ...] = (
     "DEEP_WHOIS_TIMEOUT_SECONDS",
     "DEEP_BANNER_TIMEOUT_SECONDS",
     "DEEP_SNMP_TIMEOUT_SECONDS",
+    # 1.1.10
+    "DEPTH_DEEP_RESOLVE_BUDGET_SECONDS",
+    "DEPTH_DEEP_IP_BUDGET_SECONDS",
+    "DEPTH_DEEP_BANNER_TIMEOUT_SECONDS",
+    "DEPTH_DEEP_SNMP_TIMEOUT_SECONDS",
 )
 
 #: 这几项允许 0,但 0 有明确含义,不能当错误处理:
@@ -156,7 +172,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.9"
+    VERSION: str = "1.1.10"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -766,6 +782,63 @@ class Settings(BaseSettings):
     # ---- 反解 PTR ----
     DEEP_PTR_ENABLED: bool = True
     DEEP_MAX_PTR: int = 120
+
+    # ==================== 扫描深度档位(1.1.10) ====================
+    #
+    # 这一组只回答一个问题:同一个域名,**这次愿意为它花多少时间**。
+    #
+    #     normal(普通)  → 下面 DEPTH_DEEP_* 一项都不生效,用上面那组默认值
+    #     deep(深度)    → 每一项都取 max(默认值, DEPTH_DEEP_*)
+    #
+    # 档位是**一次扫描的参数**(POST /scan 的 depth 字段、WebUI 弹窗、CLI --depth),
+    # 不是全局开关。实现上由 app/core/depth.py 生成一份"本次扫描专用的配置副本",
+    # 不改进程级 settings —— 否则两个并发扫描会互相污染(详见 depth.py 的模块注释)。
+    #
+    # 为什么取 max 而不是直接覆盖:用户如果在 .env 里已经把 INVENTORY_MAX_RESOLVE
+    # 调到 8000,切到深度档不该把它按回 5000。深度档只负责"放大",不负责"定值"。
+    #
+    # ⚠️ SCAN_DEPTH 是**运行期字段**:depth.apply() 会把它写进配置副本,用来让缓存键、
+    # 报告、日志知道"这一轮是什么档"。**不要写进 .env** —— 写了就是给所有扫描定了个
+    # 默认档位,而默认档本来就该是 normal。
+    SCAN_DEPTH: str = "normal"
+
+    # ---- 主机名解析(资产清单的地基)----
+    # 1200 → 5000:example.com 那种"CT 日志里 5000 个名字、能解析的只有 2 个"的域名,
+    # 普通档会把 3800 个名字标成 unchecked(没查),深度档才真的挨个查一遍。
+    DEPTH_DEEP_MAX_RESOLVE: int = 5000
+    # 8s → 25s:墙钟预算。它和上限的关系是"谁先到算谁",所以两个都得放大,
+    # 否则上限放大了预算先到,多出来的名字还是 unchecked。
+    DEPTH_DEEP_RESOLVE_BUDGET_SECONDS: float = 25.0
+    # 100 → 160:并发。再高会被一些公共 DNS 判成滥用(实测 200 时开始丢包)。
+    DEPTH_DEEP_RESOLVE_CONCURRENCY: int = 160
+    # 800 → 3000:清单行数。深度档解析出来的主机多,行数跟不上等于白解析。
+    DEPTH_DEEP_MAX_ROWS: int = 3000
+
+    # ---- IP 画像 ----
+    DEPTH_DEEP_MAX_IP_ENRICH: int = 400
+    DEPTH_DEEP_IP_BUDGET_SECONDS: float = 20.0
+    # 12 → 24:InternetDB 是 Shodan 的免费端点,别打太狠(它会给 429)。
+    DEPTH_DEEP_IP_CONCURRENCY: int = 24
+
+    # ---- 服务横幅 / SNMP ----
+    # 40 → 200 台。深度档的意义就在这里:普通档只够看头部那几十台,深度档能把
+    # 一个中等域名的全部存活主机翻一遍。
+    DEPTH_DEEP_MAX_BANNER_HOSTS: int = 200
+    # 6 → 10 个端口/台。不是全端口 —— 那该交给 naabu/nmap。
+    DEPTH_DEEP_MAX_BANNER_PORTS: int = 10
+    # 4s → 6s:慢横幅多半是设备忙,不是死。深度档多等两秒,换一台交换机认出来。
+    DEPTH_DEEP_BANNER_TIMEOUT_SECONDS: float = 6.0
+    DEPTH_DEEP_MAX_SNMP_HOSTS: int = 100
+    # 3s → 5s:SNMP 是 UDP,丢一个包就得等满超时。深度档给它一次重试的时间。
+    DEPTH_DEEP_SNMP_TIMEOUT_SECONDS: float = 5.0
+
+    # ---- 反解 ----
+    DEPTH_DEEP_MAX_PTR: int = 400
+
+    # ---- HTTP 探活 ----
+    # 1000 → 2000 个目标。1.1.9 起探活只打"本轮真的解析出 IP"的名字,所以这个上限
+    # 只在超级大域名上才会咬到;深度档放大它,让"解析出来的都探一遍"成立。
+    DEPTH_DEEP_MAX_PROBE_TARGETS: int = 2000
 
     # ---- 第三方数据源的 API key ----
     # 全部可选:没有 key 时各工具会自己跳过需要 key 的源继续跑免费的(那是它们比

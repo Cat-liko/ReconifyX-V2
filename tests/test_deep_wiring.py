@@ -224,7 +224,7 @@ def _pro_base(domain: str = "corp.io") -> ScanData:
 
 
 def _stub_pro_dependencies(monkeypatch, base: ScanData) -> None:
-    async def fake_ensure(domain_key):
+    async def fake_ensure(domain_key, cfg=None):  # 1.1.10:管线会把本次生效的配置一起传下来
         return base, False, []
 
     monkeypatch.setattr("app.main._ensure_discovery", fake_ensure)

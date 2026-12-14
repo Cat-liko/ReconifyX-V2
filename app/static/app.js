@@ -29,12 +29,18 @@ const KEY_STORE = 'reconifyx.apiKey';
 // 上一次勾的探测方式。记住它是为了"同一个域第二次扫还是同样两种" ——
 // 每次都从默认值开始,等于每次都要多点一遍。
 const MODE_STORE = 'reconifyx.modes';
+// 上一次选的扫描深度(1.1.10)。记住它的理由与 MODE_STORE 一样:同一个域第二次
+// 还想深挖,不该每次重新点一遍。但**默认值必须是 normal** —— 深度档明显更慢,
+// 一个记错的偏好会让用户觉得"这工具怎么这么慢"。
+const DEPTH_STORE = 'reconifyx.depth';
 
 const state = {
   meta: null,
   plan: 'Basic',
   // 本次扫描勾的探测方式(1.1.7)。null = 还没选过,请求里不传 = 跟随计划。
   modes: null,
+  // 本次扫描的深度(1.1.10):normal / deep。
+  depth: 'normal',
   job: null,
   diff: undefined,
   history: undefined,
@@ -377,6 +383,10 @@ async function loadMeta() {
     `每行一个域名（最多 ${fmtInt(limits.batch_domains)} 个）\nexample.com\nexample.org`;
 
   renderPlans(meta.plans || []);
+  // 深度档的说明整段由后端下发(名称 / 描述 / 逐项放大多少),前端只负责画 ——
+  // 写死一份就一定与 depth.py 的实际配置漂移。老后端没有这个字段时保持 HTML 里的
+  // 兜底文案,弹窗照常可用。
+  renderDepths(meta.depths);
 
   if (meta.auth_required) {
     $('keyWrap').hidden = false;
@@ -471,6 +481,76 @@ function saveModePref(modes) {
   }
 }
 
+// ---- 扫描深度(1.1.10) ----
+
+function loadDepthPref() {
+  try {
+    const raw = localStorage.getItem(DEPTH_STORE);
+    // 只认后端真支持的档位名。存坏了(手改了 localStorage / 老版本留下的值)
+    // 就回到 normal:一个不认识的档位名会让后端 422,而那是一次白跑。
+    if (raw === 'deep' || raw === 'normal') return raw;
+  } catch (_) {
+    /* localStorage 被禁用时静默用默认值 */
+  }
+  return 'normal';
+}
+
+function saveDepthPref(depth) {
+  try {
+    localStorage.setItem(DEPTH_STORE, depth);
+  } catch (_) {
+    /* 存不了就算了 */
+  }
+}
+
+// 把后端下发的档位说明填进弹窗。为什么要从后端拿而不是写死在前端:
+// 每个档位"到底放大了哪几个数字"是后端算的(depth.py 的 overrides),前端写死一份
+// 就一定会漂移 —— 用户会看到"深度扫描会把解析上限提到 5000",而实际配置是 3000。
+function renderDepths(depths) {
+  if (!Array.isArray(depths) || !depths.length) return;
+  const byName = {};
+  depths.forEach((d) => {
+    if (d && d.name) byName[d.name] = d;
+  });
+
+  const normal = byName.normal;
+  const deep = byName.deep;
+  if (normal) {
+    if (normal.title) $('depthNormalName').textContent = normal.title;
+    if (normal.description) $('depthNormalDesc').textContent = normal.description;
+  }
+  if (deep) {
+    if (deep.title) $('depthDeepName').textContent = deep.title;
+    if (deep.description) $('depthDeepDesc').textContent = deep.description;
+    // 逐项变更用胶囊展示:这些是"证据",读的人想确认的是"到底变大了多少",
+    // 一串英文逗号分隔的句子没人会读完。
+    const more = $('depthDeepMore');
+    more.replaceChildren();
+    (deep.features || []).forEach((line) => {
+      // 形如 "INVENTORY_MAX_RESOLVE 1200 → 5000":把箭头右边加粗,
+      // 一眼就能看出改成了什么。
+      const chip = el('span', 'depth-chip');
+      const text = String(line);
+      const arrow = text.lastIndexOf('→');
+      if (arrow > 0) {
+        chip.append(document.createTextNode(text.slice(0, arrow)));
+        const strong = el('b');
+        strong.textContent = text.slice(arrow);
+        chip.append(strong);
+      } else {
+        chip.textContent = text;
+      }
+      more.append(chip);
+    });
+    more.hidden = !more.children.length;
+  }
+}
+
+function selectedDepth() {
+  const deep = $('optDepthDeep');
+  return deep && deep.checked ? 'deep' : 'normal';
+}
+
 function currentPlanCapability() {
   const plans = (state.meta && state.meta.plans) || [];
   return plans.find((p) => p.name === state.plan) || null;
@@ -488,6 +568,7 @@ let modeResolver = null;
 function syncModeDialog() {
   const passive = $('optPassive').checked;
   const active = $('optActive').checked;
+  const depth = selectedDepth();
   $('modeGo').disabled = !(passive || active);
 
   const hint = [];
@@ -499,6 +580,16 @@ function syncModeDialog() {
   if (!passive && !active) {
     hint.push('至少选一个 —— 两个都不选就没东西可扫。');
   }
+  if (depth === 'deep') {
+    // 深度档的两个大头(横幅、SNMP)都是直连目标的动作。只被动时它们跑不了,
+    // 必须**在提交前**说清楚,否则用户会以为"深度扫描也没多出什么"。
+    hint.push(
+      active
+        ? '深度:预算放大,耗时取决于域名大小(外部工具占大头时差别会被摊薄);横幅与 SNMP 会按放大的上限跑。'
+        : '深度:只被动时它只放大解析与 IP 画像的额度;横幅与 SNMP 需要主动探测,这次会跳过。'
+    );
+  }
+  $('depthHint').textContent = depth === 'deep' ? '预算放大' : '';
   $('modeHint').textContent = hint.join(' ');
 
   // Basic 没有主动阶段:勾了就一定会被升到 Pro(后端同样这么判)。
@@ -528,6 +619,10 @@ function openModeDialog(targets) {
   const pref = loadModePref();
   $('optPassive').checked = pref.passive;
   $('optActive').checked = pref.active;
+  // 深度是二选一,默认回到 normal —— 记忆的是"上次选了什么",不是"以后都这样"。
+  const depthPref = loadDepthPref();
+  $('optDepthNormal').checked = depthPref !== 'deep';
+  $('optDepthDeep').checked = depthPref === 'deep';
 
   const label =
     targets.length > 1
@@ -547,14 +642,18 @@ function openModeDialog(targets) {
 function bindModeDialog() {
   $('optPassive').addEventListener('change', syncModeDialog);
   $('optActive').addEventListener('change', syncModeDialog);
+  $('optDepthNormal').addEventListener('change', syncModeDialog);
+  $('optDepthDeep').addEventListener('change', syncModeDialog);
   $('modeCancel').addEventListener('click', () => closeModeDialog(null));
   $('modeGo').addEventListener('click', () => {
     const passive = $('optPassive').checked;
     const active = $('optActive').checked;
     if (!passive && !active) return;
+    const depth = selectedDepth();
     const modes = { passive, active };
     saveModePref(modes);
-    closeModeDialog(modes);
+    saveDepthPref(depth);
+    closeModeDialog({ ...modes, depth });
   });
   // 点遮罩关闭 = 取消;点卡片本身不关(否则拖动选择文字就会误关)
   $('modeModal').addEventListener('click', (ev) => {
@@ -578,14 +677,15 @@ async function startScan() {
     return;
   }
 
-  // 先问"哪两种探测",再发请求。取消 = 什么都没发生(不去动结果区,
+  // 先问"哪两种探测 + 多深",再发请求。取消 = 什么都没发生(不去动结果区,
   // 免得把上一次的报告清空之后又没扫)。
-  const modes = await openModeDialog(domains);
-  if (!modes) {
+  const choice = await openModeDialog(domains);
+  if (!choice) {
     statusLine('已取消', '');
     return;
   }
-  state.modes = modes;
+  state.modes = { passive: choice.passive, active: choice.active };
+  state.depth = choice.depth === 'deep' ? 'deep' : 'normal';
 
   resetResults();
   state.busy = true;
@@ -617,7 +717,7 @@ async function startScan() {
 
 async function runSingle(domain) {
   const accepted = await api('/scan', {
-    body: { domain, plan: state.plan, modes: state.modes },
+    body: { domain, plan: state.plan, modes: state.modes, depth: state.depth },
     signal: state.abort.signal,
   });
   if (!accepted || !accepted.job_id) throw new Error('服务端未返回 job_id');
@@ -634,7 +734,7 @@ async function runSingle(domain) {
 
 async function runBatch(domains) {
   const accepted = await api('/scan/batch', {
-    body: { domains, plan: state.plan, modes: state.modes },
+    body: { domains, plan: state.plan, modes: state.modes, depth: state.depth },
     signal: state.abort.signal,
   });
   const jobs = (accepted && accepted.jobs) || [];
@@ -646,7 +746,10 @@ async function runBatch(domains) {
   tableHost.replaceChildren();
   const modeText = modeLabel(state.modes);
   $('batchHint').textContent =
-    `${jobs.length} 个域名 · ${accepted.plan} 计划` + (modeText ? ` · ${modeText}` : '');
+    `${jobs.length} 个域名 · ${accepted.plan} 计划` +
+    (modeText ? ` · ${modeText}` : '') +
+    // 批量模式下每行只显示域名与计数,不显示深度;整批共用同一档,所以写在标题上。
+    (state.depth === 'deep' ? ' · 深度' : '');
 
   const rowState = jobs.map((job) => ({ job, status: 'queued', result: null }));
   const { root, rowEls } = makeTable(
@@ -766,8 +869,13 @@ function renderJob(job) {
   $('batchCard').hidden = !state.batchRun;
   const label = modeLabel(job.modes);
   const upgraded = job.plan_requested ? `（由 ${job.plan_requested} 升级）` : '';
+  // 深度写进标题行(1.1.10):它是"这一轮跑多狠",和计划/探测方式同一层级的事实。
+  const deepLabel = job.depth === 'deep' ? ' · 深度' : '';
   $('headline').textContent =
-    `${job.domain} · ${job.plan}${upgraded}` + (label ? ` · ${label}` : '') + ` · ${job.status}`;
+    `${job.domain} · ${job.plan}${upgraded}` +
+    (label ? ` · ${label}` : '') +
+    deepLabel +
+    ` · ${job.status}`;
 
   renderMetrics(job, data);
   renderBadges(job, data);
@@ -830,6 +938,13 @@ function renderBadges(job, data) {
 
   if (job.from_cache) host.append(el('span', 'badge ok', '结果来自缓存'));
   if (job.degraded) host.append(el('span', 'badge warn', '骨干数据源降级：结果可能不完整'));
+  // 深度角标(1.1.10)与缓存角标并列:深度档的缓存命中要同时说两件事 ——
+  // "这份是深度档的" 和 "它不是这次新算的"。少一个都会被误读。
+  if (job.depth === 'deep') {
+    const badge = el('span', 'badge info', '深度扫描');
+    badge.title = '本次按深度档执行:解析 / IP 画像 / 横幅 / SNMP 的预算已放大';
+    host.append(badge);
+  }
   if (job.elapsed_ms !== undefined && job.elapsed_ms !== null) {
     host.append(el('span', 'badge', `${fmtInt(job.elapsed_ms)} ms`));
   }

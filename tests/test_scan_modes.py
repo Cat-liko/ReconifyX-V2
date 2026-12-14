@@ -288,7 +288,7 @@ def _patch_offline(monkeypatch, base: ScanData) -> dict:
         calls["fanout"] += 1
         return {}
 
-    async def fake_ensure(domain_key):
+    async def fake_ensure(domain_key, cfg=None):  # 1.1.10:管线会把本次生效的配置一起传下来
         calls["discovery"] += 1
         return base, False, []
 

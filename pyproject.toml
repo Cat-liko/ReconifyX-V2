@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "reconifyx"
-version = "1.1.9"
+version = "1.1.10"
 description = "Local attack surface management: subdomain discovery, HTTP liveness probing, TLS/security-header intel, SPF/DMARC audit and subdomain takeover detection, with a pluggable adapter layer for external open-source recon tools."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -74,6 +74,11 @@ packages = [
   "app.schemas",
   "app.services",
   "app.services.adapters",
+  # 1.1.9 / 1.1.10 新增的两个子包。漏了它们 `pip install .` 出来的包装得上,
+  # 一 import app.main 就 ModuleNotFoundError —— 而 exe 走 PyInstaller 的
+  # 依赖分析(会跟着 import 走),所以这个洞一直没在打包测试里暴露。
+  "app.services.deep",
+  "app.services.sources",
   "reconifyx",
 ]
 

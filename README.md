@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **简体中文**
 
-**本地自部署的攻击面管理（ASM）工具**：输入一个域名，一次扫描给出子域名、存活资产、TLS 证书与安全响应头、SPF/DMARC 邮件伪造风险、子域名接管风险、风险总账，以及与上一次扫描的差异。1.1.9 起还给出**资产清单**：一行一台主机，把名字、IP、端口、HTTP、设备型号、IP 归属与域名注册并到一起。
+**本地自部署的攻击面管理（ASM）工具**：输入一个域名，一次扫描给出子域名、存活资产、TLS 证书与安全响应头、SPF/DMARC 邮件伪造风险、子域名接管风险、风险总账，以及与上一次扫描的差异。1.1.9 起还给出**资产清单**：一行一台主机，把名字、IP、端口、HTTP、设备型号、IP 归属与域名注册并到一起。1.1.10 起可以先选**普通 / 深度**两档力度再开扫：深度档把解析、IP 画像、横幅与 SNMP 的预算放大 3~5 倍（实测 example.com 上"未查"从 4,287 行降到 902 行）。
 
 > **Local, self-hosted attack surface management.** One domain in, one report out:
 > subdomains, live assets, TLS & security-header intel, SPF/DMARC spoofing risk,
@@ -21,7 +21,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1559%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1592%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -197,6 +197,80 @@ D:\Rx\
   半年后想知道"这个源到底有没有用"，看这个数就能决定删不删；
 - **可按源关闭**：`PASSIVE_EXTRA_SOURCES=none` 全关，或 `PASSIVE_EXTRA_SOURCES=otx,urlscan`
   只留点名的（点名却没配 key 的会以 `skipped` 出现在报告里，不会静默消失）。
+
+## 1.1.10：扫描深度 —— 同一个域名，两档力度
+
+点「开始扫描」时弹出的那个框，现在多了一组二选一：**普通扫描** / **深度扫描**。
+
+它回答的问题和"计划""探测方式"都不一样，三者是三个正交的轴：
+
+| 轴 | 决定什么 | 取值 |
+|---|---|---|
+| 计划 | 跑**哪几段** | Basic 发现 / Pro +探活审计 / Ultra +接管检测 |
+| 探测方式 | **允不允许碰目标** | 被动（只问第三方 DNS，一个包不发）/ 主动（HTTP/TCP 直连） |
+| **深度** | **每段给多大预算** | **普通**（与 1.1.9 一致）/ **深度**（放大 3~5 倍） |
+
+所以"Ultra + 只被动 + 深度"是一个有意义的组合：深度放大的是解析与 IP 画像的额度，
+一个包都不会发出去。
+
+### 为什么需要它
+
+1.1.9 之后，"这次能挖多深"完全由 `.env` 决定——想深一点就得改配置、重启服务。对把这
+东西装在自己机器上的人，这是很别扭的一件事：上午想快速看一眼某个域名有没有上线，
+下午想把同一个域名翻个底朝天。这是两次不同的意图，不该用同一份全局配置表达。
+
+### 深度到底改了什么
+
+只改 14 个预算数字，不加也不减任何功能。最直观的差别是**清单里"未查（unchecked）"的
+数量**：example.com 那种"CT 日志里 5000 个名字、真正能解析的只有两个"的域名，普通档会
+把大半名字停在 `unchecked`（预算用尽），深度档才真的挨个查一遍。
+
+实测（example.com，同一台机器）：
+
+| | 主机总数 | 未查（unchecked） | 清单行数上限 | 耗时 |
+|---|---|---|---|---|
+| 普通档（= 1.1.9） | 5,004 | **4,287**（86%） | 800 | ~110 s |
+| **深度档** | 5,508 | **902**（16%） | 3,000 | 57.7 s |
+
+一句话：**"未查"从 86% 降到 16%**。这是这一档真正买到的东西——"这个域只有 2 个名字能
+解析"这个结论，只有真的查过 5,500 个才成立。
+
+| 设置 | 普通 | 深度 | 影响 |
+|---|---|---|---|
+| `INVENTORY_MAX_RESOLVE` | 1200 | **5000** | 一次扫描最多查多少个主机名 |
+| `INVENTORY_RESOLVE_BUDGET_SECONDS` | 8 s | **25 s** | 解析的墙钟预算（与上限"谁先到算谁"） |
+| `INVENTORY_MAX_ROWS` | 800 | **3000** | 清单最多列多少行 |
+| `DEEP_MAX_IP_ENRICH` / `DEEP_IP_BUDGET_SECONDS` | 120 / 6 s | **400 / 20 s** | 多少个 IP 做第三方画像 |
+| `DEEP_MAX_BANNER_HOSTS` / `DEEP_MAX_BANNER_PORTS` | 40 / 6 | **200 / 10** | 抓多少台机器的横幅、每台几个端口 |
+| `DEEP_MAX_SNMP_HOSTS` | 25 | **100** | 对多少台发 SNMP（型号最硬的证据） |
+| `DEEP_MAX_PTR` | 120 | **400** | 反解多少条 |
+| `PRO_MAX_PROBE_TARGETS` | 1000 | **2000** | HTTP 探活上限 |
+
+每一条都可以在 `.env` 里用 `DEPTH_DEEP_*` 单独调。取值规则是 **`max(当前值, DEPTH_DEEP_*)`**
+——深度档只"放大"，不定值。你如果已经把 `INVENTORY_MAX_RESOLVE` 调到 9000，切深度档
+不会被按回 5000；反过来把普通档调小省资源之后，深度档依然放大到绝对值。
+
+### 两个容易踩的点，已经处理掉了
+
+- **缓存与历史按深度分开。** 深度档的缓存键是 `deep:pro::example.com`，历史键是
+  `pro-deep`。不分开的表现是"点了深度扫描、秒出结果、清单里还有 3800 个未查"——那正是
+  深度档要解决的问题。普通档的键**一个字符都没变**，旧缓存与老基线继续有效。
+- **不改全局配置。** 深度档算出一份**本次扫描专用的 settings 副本**沿管线传下去。
+  改全局会让另一个正在跑的普通档扫描跟着变深，而且污染是静默的（报告里写着 normal，
+  预算却是深度的）。`DEEP_SCAN_ENABLED` 总闸仍然优先：关掉它再选深度档，只有预算被放大，
+  横幅 / SNMP / IP 画像 一项都不会跑，报告里会明写这件事。
+
+### 报告里怎么看出来
+
+- WebUI 结果标题与角标多一个「深度」；
+- 落盘 JSON 多 `depth` / `depth_note`（例如 `Deep scan: INVENTORY_MAX_RESOLVE 1200→5000, …`）；
+- Markdown 报告多一行 `- **扫描深度**: 深度(预算放大)`；
+- 导出文件名多一个 `-deep` 后缀（`example.com_Basic-deep_20261214_103000.json`）。
+
+```bash
+python -m reconifyx scan example.com -p ultra --depth deep --md report.md
+python -m reconifyx diff example.com -p ultra --depth deep   # 基线也按深度分开存
+```
 
 ## 1.1.9：资产清单 —— 一行一台主机
 
