@@ -108,6 +108,12 @@ _LIMITS: Tuple[Tuple[str, str], ...] = (
     ("DEEP_SNMP_TIMEOUT_SECONDS", "DEPTH_DEEP_SNMP_TIMEOUT_SECONDS"),
     ("DEEP_MAX_PTR", "DEPTH_DEEP_MAX_PTR"),
     ("PRO_MAX_PROBE_TARGETS", "DEPTH_DEEP_MAX_PROBE_TARGETS"),
+    # 2.0 泛解析:深度档的清单更大,父域也更多(普通档 20 个名额在 5000 个名字的
+    # 域名上会漏掉中层的 `*.dev.example.com`)。这两个数字必须进表 —— 否则深度档
+    # 会变成"只放大旧项目、新项目原地不动"的半成品。
+    ("WILDCARD_MAX_PARENTS", "DEPTH_DEEP_MAX_PARENTS"),
+    ("WILDCARD_REFINE_PARENTS", "DEPTH_DEEP_REFINE_PARENTS"),
+    ("WILDCARD_BUDGET_SECONDS", "DEPTH_DEEP_WILDCARD_BUDGET_SECONDS"),
 )
 
 # 深度档才会打开的开关。它们**不会**关闭任何东西:普通档保持原值。
@@ -124,6 +130,7 @@ _FLOAT_KEYS = {
     "DEEP_IP_BUDGET_SECONDS",
     "DEEP_BANNER_TIMEOUT_SECONDS",
     "DEEP_SNMP_TIMEOUT_SECONDS",
+    "WILDCARD_BUDGET_SECONDS",
 }
 
 

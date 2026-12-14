@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **简体中文**
 
-**本地自部署的攻击面管理（ASM）工具**：输入一个域名，一次扫描给出子域名、存活资产、TLS 证书与安全响应头、SPF/DMARC 邮件伪造风险、子域名接管风险、风险总账，以及与上一次扫描的差异。1.1.9 起还给出**资产清单**：一行一台主机，把名字、IP、端口、HTTP、设备型号、IP 归属与域名注册并到一起。1.1.10 起可以先选**普通 / 深度**两档力度再开扫：深度档把解析、IP 画像、横幅与 SNMP 的预算放大 3~5 倍（实测 example.com 上"未查"从 4,287 行降到 902 行）。
+**本地自部署的攻击面管理（ASM）工具**：输入一个域名，一次扫描给出子域名、存活资产、TLS 证书与安全响应头、SPF/DMARC 邮件伪造风险、子域名接管风险、风险总账，以及与上一次扫描的差异。1.1.9 起还给出**资产清单**：一行一台主机，把名字、IP、端口、HTTP、设备型号、IP 归属与域名注册并到一起。1.1.10 起可以先选**普通 / 深度**两档力度再开扫：深度档把解析、IP 画像、横幅与 SNMP 的预算放大 3~5 倍（实测 example.com 上"未查"从 4,287 行降到 902 行）。**2.0 起先识别泛解析（Wildcard DNS）**：一个域名下"每个名字都能解析"时，那些名字不算资产 —— 实测 localtest.me 的 295 个名字里 222 个是通配合成，真正的机器只有 1 台。
 
 > **Local, self-hosted attack surface management.** One domain in, one report out:
 > subdomains, live assets, TLS & security-header intel, SPF/DMARC spoofing risk,
@@ -21,7 +21,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1592%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1641%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -197,6 +197,118 @@ D:\Rx\
   半年后想知道"这个源到底有没有用"，看这个数就能决定删不删；
 - **可按源关闭**：`PASSIVE_EXTRA_SOURCES=none` 全关，或 `PASSIVE_EXTRA_SOURCES=otx,urlscan`
   只留点名的（点名却没配 key 的会以 `skipped` 出现在报告里，不会静默消失）。
+
+## 2.0：泛解析剔除 —— 清单里不再有假资产
+
+一句话：**以前"能解析出 IP"就算一台机器，现在还要再问一句"每个名字是不是都能解析"**。
+
+真实世界里的样子（`localtest.me`，一个刻意配了 `*` 记录的域名，同一次 Basic 扫描）：
+
+| | 名字数 | 通配区 | 剔除 | 真正的资产 |
+|---|---|---|---|---|
+| 1.1.10 | 295 | 没这个概念 | — | 295 台（**假的**） |
+| **2.0** | 295 | 6 个 | **222** | **1 台**（域名自己） |
+
+剩下的是 70 个"没来得及查"、2 个"无记录/不存在"。同一份数据，一个说你暴露了 295 台
+机器，另一个说"这里除了域名自己，什么都没有" —— 后者才是真的。
+
+### 为什么这件事必须做
+
+example.com 的 CT 日志给出 5004 个名字，其中真正有 A 记录的只有个位数：权威区里配了
+`*.example.com`，所以**任何**随机名字都能解析到同一批 IP。不识别它，代价不是"多几行
+噪音"，而是整份清单系统性说谎：
+
+- 清单虚高一个数量级；
+- 解析预算（普通 1200 / 深度 5000）全花在假名字上，真名字排在后面轮不到；
+- 探活对 5000 个指向同一台机器的名字各发一次 TCP 握手；
+- diff 与告警把"通配池换了个 IP"报成"发现 500 个新资产"。
+
+### 怎么判出来的（五步，纯 DNS，零 key，零新依赖）
+
+| 步骤 | 做法 | 为什么必须这样 |
+|---|---|---|
+| 1 随机标签采样 | 每个候选父域发 5 个 `rx-<8hex>` 随机名，命中率 ≥ 80% 才认定 | 问一个名字分不清"通配"与"恰好有这条记录"；80% 是"宁漏不误杀" |
+| 2 多级父域 | 候选 = 已发现主机的父域里出现 ≥ 2 次的那些（外加 apex），普通档 20 个 / 深度档 50 个 | `*.dev.example.com` 与 `*.example.com` 可以同时存在且 IP 不同 |
+| 3 SOA 反查 | 命中后问一次 SOA，取 authority 里的 owner = zone apex | 报告里要能写"通配位于 zone example.com"，而不是含糊的父域名 |
+| 4 命中比对 | `ip` → `cname` → `subnet+ttl` 三条证据，从硬到软 | CDN 背后的通配每次换边缘 IP，只能靠 CNAME 目标认；TTL 不能比相等（递归解析器给的是剩余 TTL） |
+| 5 证据分级 | 只有 CT 骨干源（crt.sh / certspotter）见过才按真名保留 | 聚合站之间会互相抄，通配噪音也会被一起抄进去 |
+
+### 为什么是"第 5 个状态"，而不是并进别的
+
+四态语义（`resolved` / `unresolved` / `nxdomain` / `unchecked`）是 1.1.9 立下的产品
+契约："没查"和"查了没有"不能合并。通配是同一类错误的第三个面：**名字存在，而且每个
+名字都存在**。
+
+- 塞进 `nxdomain` → 把"每个名字都存在"说成"这个名字不存在"；
+- 塞进 `resolved` → 就是 1.1.10 的老问题（5000 个假名字 = 5000 台机器）。
+
+所以它单独一桶，而且这条约束有测试钉着：
+
+```
+resolved + unresolved + nxdomain + unchecked + wildcard == total
+```
+
+清单里它的样子：
+
+| 状态 | 含义 | 会被探活吗 |
+|---|---|---|
+| 已解析 | 本轮解析到 A/AAAA | 会 |
+| 未解析 | 解析过了，但没有记录 | 不会 |
+| 不存在 | DNS 明确 NXDOMAIN | 不会 |
+| 未查 | 这一轮没轮到它（预算 / 配额） | 不会 |
+| **通配** | **命中了通配区：每个名字都解析到同一批地址** | 不会 |
+
+### 只降级，不删除
+
+通配是一个**概率结论**，有两种真名会被误判：组织给 `*.example.com` 签过证书（名字真的
+出现在 CT 里），以及只在内部 DNS 存在、从没签过证书的名字。所以：
+
+- 命中的名字**仍然留在清单里**（状态 `通配`、排序垫底、不进探活队列、不计风险）；
+- 证书透明度日志见过的名字按**真名保留**（`status` 仍是 `已解析`，详情里写
+  `wildcard.kept=true`，单独计入 `wildcard_kept`）；
+- 提供 `WILDCARD_KEEP_STRONG=false` 给"我连证书证据也不想认"的人；
+- `WILDCARD_ENABLED=false` 一次探测都不发，清单回到 1.1.10 的样子（报告里会写明）。
+
+### 报告里能看到什么
+
+- 概览多一行 `通配剔除`（MD 报告与 WebUI 都是）；
+- 一张「泛解析（Wildcard DNS）」表：通配基域、zone、随机标签命中率、样本 IP、TTL、
+  命中主机数、其中按真名保留几个 —— **判定依据全部摆出来，读者可以自己复核**；
+- 清单里通配行标 `(通配)` / `通配` 角标，详情里有「泛解析」小节（命中方式、证据强度、
+  处置）；
+- 探活收敛的说明按原因分桶：`synthesized by a wildcard zone` / `with no A record` /
+  `not checked this round`。以前一律写 "no A record"，而通配名**有** A 记录 —— 那句话
+  是假的。
+
+### 八个旋钮（都能在 `.env` 里改）
+
+| 设置 | 默认 | 作用 |
+|---|---|---|
+| `WILDCARD_ENABLED` | `true` | 总闸。关掉 = 清单回到 1.1.10 |
+| `WILDCARD_SAMPLES` | `5` | 每个父域采几个随机标签 |
+| `WILDCARD_HIT_RATE` | `0.8` | 命中率门槛（调低更容易误杀真名） |
+| `WILDCARD_MAX_PARENTS` | `20`（深度 **50**） | 采多少个父域 |
+| `WILDCARD_REFINE_PARENTS` | `6`（深度 **15**） | 第二段补采多少个新父域 |
+| `WILDCARD_CONCURRENCY` | `6` | 同时几个查询在飞（**别随手调大**，见下） |
+| `WILDCARD_BUDGET_SECONDS` | `8`（深度 **15**） | 探测总预算 |
+| `WILDCARD_KEEP_STRONG` | `true` | 有证书证据时按真名保留 |
+
+`WILDCARD_CONCURRENCY` 那个 6 是实测出来的：开发期第一版设 20，与 100 个并发解析同时
+跑时 **29/30 个随机样本超时** —— 一个真实存在的通配区被判成"没有通配"，2.0 想修的洞
+原样回来。压到 4~6 个在飞查询，同样 30 个查询 1.6 秒全回来。所以它是**查询级**闸，
+并且没问成的样本会重试一次；命中率的分母始终是样本数，失败按"没命中"算 —— 解析器抽风
+只会让结论变成"判不出"，绝不会凭空造出一个通配区。
+
+### 代价与边界
+
+- 普通档多 100~130 次 A 查询，并发 6；它与解析、适配器并行跑，通常被盖住（实测
+  `localtest.me` 整轮 Basic 19.2 秒，其中探测不到 2 秒）；
+- CDN 背后的通配靠 CNAME 认。如果解析器不给 CNAME（部分公共解析器直接返回 A），只能
+  退回 IP 比对，可能漏判；
+- 通配只解释"每个名字都同样存在"，不解释"这个域有几个 CNAME 到不同 CDN" —— 那属于
+  C 段扩扫 / 证书 SAN 关联那一层的事；
+- 判定不会去问权威服务器（只打本地递归解析器），所以被投毒的本地解析器会污染结论。
+  这是刻意的：零特权、零 raw socket、Windows 上能跑。
 
 ## 1.1.10：扫描深度 —— 同一个域名，两档力度
 

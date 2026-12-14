@@ -90,7 +90,7 @@ def test_empty_input_is_an_empty_inventory_not_an_error():
     assert inv.total == 0
     assert inv.rows == []
     assert inv.truncated is False
-    assert (inv.resolved, inv.unresolved, inv.nxdomain, inv.unchecked) == (0, 0, 0, 0)
+    assert (inv.resolved, inv.unresolved, inv.nxdomain, inv.unchecked, inv.wildcard) == (0, 0, 0, 0, 0)
     assert (inv.ips_total, inv.devices_identified, inv.cdn_hosts) == (0, 0, 0)
     assert inv.ip_intel == {}
     assert "no host" in inv.note
@@ -147,8 +147,8 @@ def test_resolved_nxdomain_and_unchecked_are_counted_separately():
             # queued.example.com 不传:本轮没轮到它
         },
     )
-    assert (inv.resolved, inv.unresolved, inv.nxdomain, inv.unchecked) == (1, 1, 1, 1)
-    assert inv.resolved + inv.unresolved + inv.nxdomain + inv.unchecked == inv.total
+    assert (inv.resolved, inv.unresolved, inv.nxdomain, inv.unchecked, inv.wildcard) == (1, 1, 1, 1, 0)
+    assert inv.resolved + inv.unresolved + inv.nxdomain + inv.unchecked + inv.wildcard == inv.total
     assert inv.total == len(subdomains)
 
     rows = {row.host: row for row in inv.rows}
@@ -159,7 +159,7 @@ def test_resolved_nxdomain_and_unchecked_are_counted_separately():
 
 
 def test_unknown_status_folds_into_unchecked_so_counts_still_add_up():
-    """留一个第五种状态,界面上就会出现"总数 5503、四个数只加到 5500"。"""
+    """留一个未知状态,界面上就会出现"总数 5503、五个数只加到 5500"。"""
     broken = _resolution("a.example.com")
     broken.status = "weird"
     inv = _build(subdomains=["a.example.com"], resolutions={"a.example.com": broken})
@@ -174,7 +174,7 @@ def test_duplicate_and_blank_names_are_collapsed_once():
         resolutions={"a.example.com": _resolution("a.example.com", ips=["192.0.2.1"])},
     )
     assert inv.total == 2  # 一台主机只能有一行
-    assert inv.resolved + inv.unresolved + inv.nxdomain + inv.unchecked == inv.total
+    assert inv.resolved + inv.unresolved + inv.nxdomain + inv.unchecked + inv.wildcard == inv.total
     assert "2 duplicate/blank name(s) collapsed" in inv.note
 
 
@@ -539,7 +539,7 @@ def test_rows_are_truncated_but_counts_cover_every_host(monkeypatch):
     assert len(inv.rows) == 5
     assert inv.truncated is True
     assert inv.total == 9
-    assert inv.resolved + inv.unresolved + inv.nxdomain + inv.unchecked == 9
+    assert inv.resolved + inv.unresolved + inv.nxdomain + inv.unchecked + inv.wildcard == 9
     assert "showing 5 of 9 row(s)" in inv.note
     assert "resolve" not in inv.note
     shown = {row.host for row in inv.rows}

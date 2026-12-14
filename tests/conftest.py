@@ -18,6 +18,7 @@ import pytest
 
 from app.core import cache
 from app.schemas.scan import DnsIntel
+from app.services.deep import wildcard as deep_wildcard
 from app.services.deep.resolve import STATUS_RESOLVED, HostResolution
 
 
@@ -56,6 +57,16 @@ async def _fake_banner_services(ips, ports, settings, *, budget=None):
 
 async def _fake_snmp(ips, settings, *, budget=None):
     return {}, ""
+
+
+async def _fake_wildcard_discover(hosts, domain, settings, *, known=None, limit=None):
+    """离线桩:2.0 的泛解析探测一律"没有通配区"。
+
+    它同样不能走真网:每个父域 5 次随机 A 查询,而测试里跑的是 example.com 这类
+    公网域名 —— 在有网的开发机上"碰巧能过",在 CI 上必挂。需要通配行为的用例
+    自己构造 WildcardReport 传给 wildcard.apply(见 tests/test_wildcard.py)。
+    """
+    return known if known is not None else deep_wildcard.WildcardReport()
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +111,8 @@ def _clean_process_state(monkeypatch):
     monkeypatch.setattr("app.services.deep.whois.lookup", _fake_whois)
     monkeypatch.setattr("app.services.deep.active.collect_services", _fake_banner_services)
     monkeypatch.setattr("app.services.deep.active.collect_snmp", _fake_snmp)
+    # 2.0 泛解析探测(100+ 次真实 A 查询,同一类问题)
+    monkeypatch.setattr("app.services.deep.wildcard.discover", _fake_wildcard_discover)
 
     yield
 

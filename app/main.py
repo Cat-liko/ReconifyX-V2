@@ -98,6 +98,7 @@ from app.services.deep import inventory as deep_inventory
 from app.services.deep import ip_intel as deep_ip_intel
 from app.services.deep import resolve as deep_resolve
 from app.services.deep import whois as deep_whois
+from app.services.deep import wildcard as deep_wildcard
 
 settings = get_settings()
 
@@ -462,12 +463,15 @@ def _probe_targets(
     全部 1000 个挨个发连接 —— 79.8 秒换回 0 条结果。那 79 秒不是"网络慢",
     是**对不存在的主机做 TCP 握手**。
 
-    现在只探"本轮解析到 IP"的那批(顺序已经是按情报丰富度排好的)。三条边界:
+    现在只探"本轮解析到 IP"的那批(顺序已经是按情报丰富度排好的)。四条边界:
 
       - 清单里一个 resolved 都没有 → **退回全量**。解析整体失败时按解析结果过滤,
         等于把整次主动扫描变成空转,而读者只会看到"存活 0";
       - 清单为空(只主动那一轮 / 深度层关掉)→ 原样返回,行为与 1.1.8 一致;
+      - 通配行(status=wildcard)天然被排除:它解析得出来,但不构成一台机器(2.0);
       - 返回的第二个值是给报告用的说明,它必须能回答"那 5000 个名字去哪了"。
+        所以被挡掉的名字要**按原因分开数**:以前一律写 "no A record",而通配合成
+        的名字明明有 A 记录 —— 那句话是假的,读者会照着它去查解析器。
     """
     if inventory_in is None or not getattr(inventory_in, "rows", None):
         return list(targets), ""
@@ -477,18 +481,99 @@ def _probe_targets(
         # 所以原样返回,也不写说明 —— 没有发生过的过滤不值得在报告里占一句。
         return list(targets), ""
     resolved = [host for host in targets if by_status.get(host) == "resolved"]
+    skipped = len(targets) - len(resolved)
+
+    # 按原因分桶。三个桶加起来必须等于 skipped,否则说明清单里有我们没算过的状态
+    # (例如以后再加第六态)—— 那种时候宁可把差额单独说出来,也不要让数字对不上。
+    counts = {"resolved": 0, "wildcard": 0, "no_record": 0, "unchecked": 0, "other": 0}
+    for host in targets:
+        status = by_status.get(host) or "missing"
+        if status == "resolved":
+            counts["resolved"] += 1
+        elif status == "wildcard":
+            counts["wildcard"] += 1
+        elif status in ("unresolved", "nxdomain"):
+            counts["no_record"] += 1
+        elif status == "unchecked":
+            counts["unchecked"] += 1
+        else:
+            counts["other"] += 1
+
+    if not resolved and counts["wildcard"]:
+        # 全都解析成了通配名(2.0)。这时**不能**走下面那条"退回全量"的兜底:
+        # 那些名字确实解析得出来,只是每个名字都解析到同一批地址 —— 探它们
+        # 等于对同一个 IP 发几千次握手,而那也是兜底本来想避免的事。
+        return [], (
+            f"all {counts['wildcard']} resolvable name(s) were synthesized by a wildcard zone, "
+            "so there was nothing distinct to probe"
+        )
+
     if not resolved:
         return list(targets), (
             "no discovered host resolved to an IP, so every name was probed "
             "(that is usually a resolver problem, not a target problem)"
         )
-    skipped = len(targets) - len(resolved)
+
     note = (
         f"Targets narrowed to {len(resolved)} host(s) known to resolve; "
-        f"{skipped} name(s) with no A record were not probed "
-        "(raise INVENTORY_MAX_RESOLVE to check more names)"
+        f"{skipped} name(s) were not probed"
     )
+    reasons: List[str] = []
+    if counts["wildcard"]:
+        reasons.append(f"{counts['wildcard']} synthesized by a wildcard zone")
+    if counts["no_record"]:
+        reasons.append(f"{counts['no_record']} with no A record")
+    if counts["unchecked"]:
+        reasons.append(f"{counts['unchecked']} not checked this round")
+    if counts["other"]:
+        reasons.append(f"{counts['other']} without a usable status")
+    if reasons:
+        note += " (" + ", ".join(reasons) + ")"
+    if counts["unchecked"]:
+        # 只有"没查到"才是调 INVENTORY_MAX_RESOLVE 能解决的;通配与无记录调它没用。
+        note += " (raise INVENTORY_MAX_RESOLVE to check more names)"
     return resolved, note
+
+
+async def _wildcard_discover(
+    hosts: List[str],
+    domain_key: str,
+    cfg: Optional[Settings] = None,
+    *,
+    known: Optional[Any] = None,
+    limit: Optional[int] = None,
+) -> Any:
+    """泛解析探测(2.0)。**这个函数不会抛异常**:探测失败只意味着"没有通配结论",
+    不能让整次发现失败(清单会退化成 1.1.10 的样子,但仍然可用)。"""
+    report = known if known is not None else deep_wildcard.WildcardReport()
+    try:
+        cfg = _cfg(cfg)
+        if not _deep_enabled(cfg) or not bool(getattr(cfg, "WILDCARD_ENABLED", True)):
+            return report
+        return await deep_wildcard.discover(hosts, domain_key, cfg, known=report, limit=limit)
+    except Exception:  # noqa: BLE001 - 增强层失败不该拖垮主流程
+        logger.warning("wildcard probe failed for %s", domain_key, exc_info=True)
+        return report
+
+
+def _apply_wildcard(
+    resolutions: Dict[str, Any],
+    report: Any,
+    host_sources: Dict[str, List[str]],
+    cfg: Optional[Settings] = None,
+) -> Dict[str, int]:
+    """把通配结论写回解析结果。纯内存计算,失败不影响清单(只是少了降级)。"""
+    cfg = _cfg(cfg)
+    profiles = getattr(report, "profiles", None) or {}
+    if not profiles:
+        return {}
+    try:
+        return deep_wildcard.apply(
+            resolutions, profiles, sources=host_sources, settings=cfg
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("wildcard apply failed", exc_info=True)
+        return {}
 
 
 async def _deep_active_phase(
@@ -697,10 +782,15 @@ async def _run_discovery(domain_key: str, cfg: Optional[Settings] = None):
     # 为什么能并行:适配器只往清单里加名字,而"名字 -> IP"的解析与名字有多少个无关。
     # 让它串在适配器后面,等于把解析预算与适配器的 20~60 秒叠成两次串行等待。
     resolve_task: Optional[asyncio.Task] = None
+    wildcard_task: Optional[asyncio.Task] = None
     if _deep_enabled(cfg):
         resolve_task = asyncio.create_task(
             deep_resolve.resolve_hosts(subdomains, domain_key, cfg)
         )
+        # 泛解析探测(2.0)与解析并行:它只发 100 次 A 查询(约 0.5~1 秒),而解析
+        # 要跑好几秒。串在解析前面等于白加一次等待。用当前这批名字算候选父域 ——
+        # 第一段看到的父域通常已经覆盖了最有价值的那几个(apex 一定是其中一个)。
+        wildcard_task = asyncio.create_task(_wildcard_discover(subdomains, domain_key, cfg))
 
     enrichment, subdomains, assets, sources, degraded = await adapter_pipeline.augment_passive(
         domain_key, subdomains, assets, degraded, sources, cfg
@@ -709,6 +799,7 @@ async def _run_discovery(domain_key: str, cfg: Optional[Settings] = None):
     inventory = None
     if resolve_task is not None:
         resolutions, resolve_note = await resolve_task
+        report = await wildcard_task if wildcard_task is not None else None
         # 适配器后加进来的主机补一轮解析(通常几十个)。这是唯一一次二次解析:
         # 它们本来就是"另一条通道"的产物,不值得为它们再开一次 8 秒预算。
         delta = [host for host in subdomains if host not in resolutions]
@@ -728,11 +819,34 @@ async def _run_discovery(domain_key: str, cfg: Optional[Settings] = None):
                 second_budget = max(
                     second_budget, float(cfg.INVENTORY_RESOLVE_BUDGET_SECONDS)
                 )
-            extra, extra_note = await deep_resolve.resolve_hosts(
-                delta, domain_key, cfg, budget=second_budget
+            # 第二轮同时补采通配父域(2.0):1.1.9 实测的 5504 个名字里,绝大多数是
+            # dns-memory 在适配器阶段才补进清单的 —— 第一段探测压根没见过它们,
+            # 也就没机会发现 `*.dev.example.com` 这类中层通配。这里只补采**新**父域
+            # (known 里已有的跳过),上限 WILDCARD_REFINE_PARENTS,最多 6×5 次查询。
+            # 两件事互不依赖,所以一起等:谁先跑完都不影响另一个的结论。
+            (extra, extra_note), report = await asyncio.gather(
+                deep_resolve.resolve_hosts(delta, domain_key, cfg, budget=second_budget),
+                _wildcard_discover(
+                    delta,
+                    domain_key,
+                    cfg,
+                    known=report,
+                    limit=int(getattr(cfg, "WILDCARD_REFINE_PARENTS", 6) or 6),
+                ),
             )
             resolutions.update(extra)
             resolve_note = f"{resolve_note}; second pass over {len(delta)} later name(s): {extra_note}"
+
+        # 通配判定写回解析结果(2.0)。**必须在 _ip_intel_pass 与清单之前**:降级
+        # 之后这些名字不再算"解析到 IP 的主机",IP 画像的权重、`_probe_targets`
+        # 的收敛、清单的五个计数都跟着它们走。
+        stats = _apply_wildcard(resolutions, report, host_sources, cfg)
+        wildcard_note = deep_wildcard.note(
+            report if report is not None else deep_wildcard.WildcardReport(), stats
+        )
+        # 用列表拼而不是 f"{resolve_note}; {extra}":resolve_note 可能为空(解析器
+        # 起不来 / 一个名字都没有),那会在报告里留下一个孤零零的 "; " 开头。
+        resolve_note = "; ".join(part for part in (resolve_note, wildcard_note) if part)
 
         intel = await _ip_intel_pass(resolutions, assets, cfg)
         # 来源补白:走到这里仍没有来源记录的主机,来自**被动发现之后**才出现的那两条通道:
@@ -1764,6 +1878,7 @@ def _api_meta() -> ApiMeta:
                     "A / AAAA / NS / MX / TXT / CAA / SOA",
                     "SRV / DNSSEC / PTR / 邮件与 DNS 服务商 / SaaS 令牌",
                     "资产清单(主机 / IP / 端口 / 角色 / 来源)",
+                    "泛解析识别(通配区剔除,清单不再虚高)",
                     "IP 画像(ASN / 网段 / 国家 / 云厂商 / 反解)",
                     "域名注册信息(RDAP / WHOIS,含到期倒计时)",
                 ],
@@ -1822,6 +1937,11 @@ def _api_meta() -> ApiMeta:
             "deep_inventory_max_resolve": deep_cfg.INVENTORY_MAX_RESOLVE,
             "deep_max_ip_enrich_effective": deep_cfg.DEEP_MAX_IP_ENRICH,
             "deep_max_banner_hosts_effective": deep_cfg.DEEP_MAX_BANNER_HOSTS,
+            # 泛解析(2.0):前端/CLI 用它解释"这次探了几个父域、深度档会探几个"。
+            "wildcard_enabled": bool(settings.WILDCARD_ENABLED),
+            "wildcard_samples": settings.WILDCARD_SAMPLES,
+            "wildcard_max_parents": settings.WILDCARD_MAX_PARENTS,
+            "deep_wildcard_max_parents_effective": deep_cfg.WILDCARD_MAX_PARENTS,
             "depths": list(depth_profile.DEPTHS),
             "job_ttl_seconds": settings.JOB_TTL_SECONDS,
             "cache_ttl_seconds": settings.CACHE_TTL_SECONDS,

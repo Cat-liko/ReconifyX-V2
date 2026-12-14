@@ -102,7 +102,34 @@ class TestProbeTargets:
         targets, note = main._probe_targets(["a.com", "b.com", "c.com"], inv)
         assert targets == ["a.com"]
         assert "no A record" in note
-        # 说明里必须点出"怎么才能查更多",否则读者只会去调 PRO_MAX_PROBE_TARGETS
+        # 2.0:只有"这一轮没查"(unchecked)才是调 INVENTORY_MAX_RESOLVE 能解决的。
+        # 两个名字都是明确的无记录,给一句"调大上限"的提示是错误建议。
+        assert "INVENTORY_MAX_RESOLVE" not in note
+
+    def test_wildcard_names_are_dropped_with_their_own_reason(self):
+        """2.0:通配名被挡住时必须说"合成",不能说"没有 A 记录"(它有)。"""
+        inv = _inventory(
+            [
+                _row("a.com"),
+                _row("b.com", status="wildcard", ips=("192.0.2.9",)),
+                _row("c.com", status="nxdomain", ips=()),
+            ]
+        )
+        targets, note = main._probe_targets(["a.com", "b.com", "c.com"], inv)
+        assert targets == ["a.com"]
+        assert "synthesized by a wildcard zone" in note
+        assert "1 with no A record" in note
+
+    def test_unchecked_names_keep_the_cap_hint(self):
+        inv = _inventory(
+            [
+                _row("a.com"),
+                _row("b.com", status="unchecked", ips=()),
+                _row("c.com", status="unchecked", ips=()),
+            ]
+        )
+        _targets, note = main._probe_targets(["a.com", "b.com", "c.com"], inv)
+        assert "2 not checked this round" in note
         assert "INVENTORY_MAX_RESOLVE" in note
 
     def test_falls_back_to_everything_when_nothing_resolved(self):
@@ -149,7 +176,7 @@ class TestDiscoveryInventory:
         inv = data.inventory
         assert inv is not None
         assert (
-            inv.resolved + inv.unresolved + inv.nxdomain + inv.unchecked == inv.total
+            inv.resolved + inv.unresolved + inv.nxdomain + inv.unchecked + inv.wildcard == inv.total
         )
 
     async def test_deep_layer_can_be_switched_off(self, monkeypatch):

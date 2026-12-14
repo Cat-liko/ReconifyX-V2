@@ -231,6 +231,11 @@ def assess(data: Any) -> RiskSummary:
     cve_total = 0
     if inventory is not None:
         for row in getattr(inventory, "rows", []) or []:
+            # 通配行不是一台机器(2.0):它的 IP 是通配区共享的,凭"这个 IP 开着 3306"
+            # 给每个合成名字各记一条 finding,会把风险清单淹掉几千条。
+            # inventory 已经不给通配行继承 IP 级端口;这里再兜一道,防别的调用方。
+            if str(getattr(row, "status", "") or "") == "wildcard":
+                continue
             for port in getattr(row, "ports", []) or []:
                 try:
                     number = int(port)
@@ -334,6 +339,11 @@ def attach_flags(data: Any) -> None:
         return
     for row in getattr(inventory, "rows", []) or []:
         flags: List[str] = []
+        # 通配行不打风险标记(2.0):它不代表一台独立主机,给它标 TLS / 端口风险
+        # 只会让人以为"这几千个名字都有问题"。
+        if str(getattr(row, "status", "") or "") == "wildcard":
+            row.risk_flags = flags
+            continue
         for port in getattr(row, "ports", []) or []:
             try:
                 number = int(port)

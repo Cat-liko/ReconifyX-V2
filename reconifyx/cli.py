@@ -641,8 +641,31 @@ def _print_inventory(inventory: Dict[str, Any], p: _Painter) -> None:
         f" / 不存在 {_fmt_int(inventory.get('nxdomain', 0))}"
         f" / 未查 {_fmt_int(inventory.get('unchecked', 0))}"
     )
+    # 通配只在真出现时占一个数字(2.0):恒写 "/ 通配 0" 会让历史对比的每一行都变,
+    # 而"这次有没有通配"本身就是一个值得单独看一眼的信号。
+    wildcard_count = inventory.get("wildcard") or 0
+    if wildcard_count:
+        counts += f" / 通配 {_fmt_int(wildcard_count)}"
     _section("资产清单", p)
     print(f"  资产清单: {p(_fmt_int(total), 'bold')} 台({counts})")
+    zones = [
+        _as_dict(zone)
+        for zone in (inventory.get("wildcard_zones") or [])
+        if isinstance(zone, dict)
+    ]
+    if zones:
+        # 这一行回答的是"凭什么说那 N 个名字是噪音":哪个区、命中几台、几台有证书证据。
+        # 只给一个"通配 4000"的数字,读者没法判断该不该去看那些名字。
+        parts = []
+        for zone in zones[:3]:
+            label = str(zone.get("label") or f"*.{zone.get('parent') or '?'}")
+            part = f"{label} 命中 {_fmt_int(zone.get('hosts', 0))}"
+            if zone.get("kept"):
+                part += f"(其中 {_fmt_int(zone.get('kept'))} 台有证书证据,按真名保留)"
+            parts.append(part)
+        if len(zones) > 3:
+            parts.append(f"等 {len(zones)} 个区")
+        print("  " + p("泛解析: " + "、".join(parts), "dim"))
 
     if rows:
         print("  " + p(_clip("主机", 40) + _clip("IP", 18) + _clip("型号", 24) + "标题", "dim"))
@@ -655,9 +678,14 @@ def _print_inventory(inventory: Dict[str, Any], p: _Painter) -> None:
             ips = [str(ip) for ip in (row.get("ips") or [])]
             http = _as_dict(row.get("http"))
             title = str(http.get("title") or http.get("server") or "")
+            host_cell = str(row.get("host") or "")
+            # 通配行必须当场标出来:它在表里和真主机长得一模一样(同样有 IP),
+            # 不标的话读者会把"*.example.com 合成的一行"当成一台机器。
+            if str(row.get("status") or "") == "wildcard":
+                host_cell += "(通配)"
             print(
                 "  "
-                + _clip(row.get("host"), 40)
+                + _clip(host_cell, 40)
                 + _clip(ips[0] if ips else "", 18)
                 + _clip(model or "—", 24)
                 + p(title or "—", "dim")

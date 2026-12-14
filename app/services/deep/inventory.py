@@ -14,9 +14,11 @@ live_assets(HTTP 存活)。它们之间只能靠人脑 join,而 join 出来的�
 
 三条边界,后面每一行代码都在守它们
 ----------------------------------
-1) **不重新推断状态**。四种 status 严格来自 resolve.py 的结论,这里只负责搬运。
+1) **不重新推断状态**。四种 status 严格来自 resolve.py 的结论,这里只负责搬运;
+   2.0 起的第五种 wildcard 来自 wildcard.py,同样只搬运。
    清单最容易撒的谎是把"这一轮没查"(unchecked)写成"查了,没有"(unresolved)——
-   前者是预算不够,后者是资产真的没了,处置方式完全不同。
+   前者是预算不够,后者是资产真的没了,处置方式完全不同。第二个谎是通配
+   (wildcard):名字能解析,但每个名字都能,那不是一台机器。
 2) **缺数据不抛异常,但要说话**。所有输入都可能缺失(解析没跑、IP 画像被关掉、
    横幅被授权闸挡住),缺了就给空列表 + 一句中文解释(device_note),而不是让
    调用方去猜这一列为什么是空的。
@@ -38,6 +40,8 @@ from app.schemas.scan import (
     IpIntel,
     LiveAsset,
     ServiceBanner,
+    WildcardInfo,
+    WildcardZone,
 )
 from app.services.deep.device import is_cdn_vendor
 from app.services.deep.resolve import (
@@ -45,6 +49,7 @@ from app.services.deep.resolve import (
     STATUS_RESOLVED,
     STATUS_UNCHECKED,
     STATUS_UNRESOLVED,
+    STATUS_WILDCARD,
     HostResolution,
 )
 
@@ -58,6 +63,10 @@ NOTE_CDN_HIDDEN = "落在 CDN/云厂商 IP 上,型号不可见"
 NOTE_CLOUD_VM = "落在云厂商 IP 上(云主机),看不到硬件型号"
 NOTE_NO_PORTS = "没有开放端口证据,未做横幅/SNMP"
 NOTE_NO_PLATFORM_SIGNAL = "横幅与 SNMP 都没有给出厂商特征"
+# 「为什么这一行没有型号」在通配行上的答案是:它根本不是一个独立主机。
+# 不写这一句,读者会以为扫描器没扫到它 —— 而真相是它压根不值得扫。
+NOTE_WILDCARD = "名字由通配 DNS(*.parent)合成,不是独立主机,未探测"
+NOTE_WILDCARD_KEPT = "落在通配区地址上,但证书日志见过这个名字,按真名保留"
 
 # ---- 排序权重(文档定的规则)----
 # 分值之间的间隔是刻意的:4/3/2/1 让"多一层证据"真的能压过"少一层证据",
@@ -67,6 +76,9 @@ _SCORE_HTTP = 3
 _SCORE_IPS = 2
 _SCORE_PORTS = 1
 _SCORE_ROLES = 1
+#: 通配行的扣分。比所有正向权重之和(4+3+2+1+1=11)还大,所以任何一行真主机
+#: 都排在它前面;通配行之间仍按 IP / 角色分先后,不会退化成一个无序的尾巴。
+_SCORE_WILDCARD_PENALTY = 12
 
 #: 配置缺失/非法时的行数上限,与 config.py 的默认值保持一致。
 _DEFAULT_MAX_ROWS = 800
@@ -75,7 +87,7 @@ _DEFAULT_MAX_ROWS = 800
 _NETWORK_CATEGORIES = frozenset({"router", "switch", "firewall"})
 
 _VALID_STATUSES = frozenset(
-    {STATUS_RESOLVED, STATUS_UNRESOLVED, STATUS_NXDOMAIN, STATUS_UNCHECKED}
+    {STATUS_RESOLVED, STATUS_UNRESOLVED, STATUS_NXDOMAIN, STATUS_UNCHECKED, STATUS_WILDCARD}
 )
 
 # ---- 主机名标签 → 角色 ----
@@ -280,6 +292,7 @@ def device_note_for(
     cloud: Optional[str] = None,
     ports: Optional[Iterable[int]] = None,
     status: str = STATUS_RESOLVED,
+    wildcard: Optional[WildcardInfo] = None,
 ) -> str:
     """为什么没有型号 —— 中文一句话;有 device 时返回空串。
 
@@ -291,9 +304,11 @@ def device_note_for(
 
     判定顺序按"离原因最近"排,不按文档的枚举顺序
     -------------------------------------------
-    device → 没查 → 没 IP → 是边缘节点 → 没端口 → 有端口但没特征。
+    device → 通配 → 没查 → 没 IP → 是边缘节点 → 没端口 → 有端口但没特征。
     越靠前的原因越上游:没解析到 IP 的机器一定也没有端口,若先判端口,解释就会
-    写成"没有端口证据",读者跑去查横幅脚本,而真正的问题在解析预算。
+    写成"没有端口证据",读者跑去查横幅脚本,而真正的问题在解析预算。通配排在
+    状态之前,因为"它由 *.parent 合成"比"没解析到 IP"更接近真相(它有 IP,只是
+    那些 IP 是通配给的)。
 
     关于"没有 IP"
     -------------
@@ -303,6 +318,8 @@ def device_note_for(
     """
     if device is not None:
         return ""
+    if wildcard is not None:
+        return NOTE_WILDCARD_KEPT if getattr(wildcard, "kept", False) else NOTE_WILDCARD
     if status == STATUS_UNCHECKED:
         return NOTE_NOT_CHECKED
     if status in (STATUS_UNRESOLVED, STATUS_NXDOMAIN):
@@ -415,19 +432,26 @@ def build(
         # ---- 端口:本轮解析出的每个 IP 上的全部已知证据 ----
         ports: Set[int] = set()
         cloud_names: List[str] = []
-        for ip in ips:
-            ports |= ports_by_ip.get(ip, set())
-            intel = intel_by_ip.get(ip)
-            if intel is None:
-                continue
-            ports |= _port_set(getattr(intel, "internetdb_ports", None))
-            cloud = str(getattr(intel, "cloud", None) or "").strip()
-            if cloud:
-                cloud_names.append(cloud)
-        services = list(services_index.get(host) or [])
-        # 横幅本身就是"这个端口开着"的硬证据(我们真的连上了),所以也并进 ports:
-        # 否则会出现"有 SSH 横幅、device_note 却说没有端口证据"的自相矛盾。
-        ports |= _port_set([getattr(banner, "port", None) for banner in services])
+        if status == STATUS_WILDCARD:
+            # 通配行的 IP 是**共享**的:把那个 IP 的端口/云标记复制到几千个合成名字
+            # 上,等于在说"这几千个名字都开着 3306" —— 事实是它们共用同一台机器。
+            # 更糟的是风险引擎按"一行一个 finding"记,同一个开放端口会被重复触发几千次,
+            # 把风险清单彻底淹掉。所以这一档不继承 IP 级证据(2.0)。
+            services: List[Any] = []
+        else:
+            for ip in ips:
+                ports |= ports_by_ip.get(ip, set())
+                intel = intel_by_ip.get(ip)
+                if intel is None:
+                    continue
+                ports |= _port_set(getattr(intel, "internetdb_ports", None))
+                cloud = str(getattr(intel, "cloud", None) or "").strip()
+                if cloud:
+                    cloud_names.append(cloud)
+            services = list(services_index.get(host) or [])
+            # 横幅本身就是"这个端口开着"的硬证据(我们真的连上了),所以也并进 ports:
+            # 否则会出现"有 SSH 横幅、device_note 却说没有端口证据"的自相矛盾。
+            ports |= _port_set([getattr(banner, "port", None) for banner in services])
         port_list = sorted(ports)
 
         # ---- HTTP:一台主机只放一条观测,挑选规则见 _live_rank ----
@@ -465,25 +489,42 @@ def build(
                 tech=_merge_tech(ranked),
                 tls=tls,
                 services=services,
+                wildcard=getattr(resolution, "wildcard", None),
                 device=device,
                 device_note=device_note_for(
                     device=device,
                     cloud=first_cloud,
                     ports=port_list,
                     status=status,
+                    wildcard=getattr(resolution, "wildcard", None),
                 ),
                 roles=roles,
             )
         )
 
     # 计数一致性:每一行有且只有一个 status,而 status 已被 _status_of 钳进上面
-    # 四种,所以四个数相加必然等于 total。这是本模块唯一一条硬约束,测试直接断言。
+    # 五种,所以五个数相加必然等于 total。这是本模块唯一一条硬约束,测试直接断言。
+    # wildcard_kept 不参与这条等式:它**包含在** resolved 里(命中通配但按真名保留),
+    # 单独计数只是为了让报告能说"其中 N 个有证书证据"。
     counts = {
         status: 0
-        for status in (STATUS_RESOLVED, STATUS_UNRESOLVED, STATUS_NXDOMAIN, STATUS_UNCHECKED)
+        for status in (
+            STATUS_RESOLVED,
+            STATUS_UNRESOLVED,
+            STATUS_NXDOMAIN,
+            STATUS_UNCHECKED,
+            STATUS_WILDCARD,
+        )
     }
     for row in rows:
         counts[row.status] = counts.get(row.status, 0) + 1
+
+    wildcard_kept = sum(
+        1
+        for row in rows
+        if row.wildcard is not None and getattr(row.wildcard, "kept", False)
+    )
+    zones = _wildcard_zones(rows)
 
     # 先排序再截断:截断砍掉的必须是"最没情报"的尾部,而不是列表末尾的行。
     ordered = sorted(rows, key=lambda row: (-_score(row), row.host))
@@ -520,6 +561,9 @@ def build(
         unresolved=counts[STATUS_UNRESOLVED],
         nxdomain=counts[STATUS_NXDOMAIN],
         unchecked=counts[STATUS_UNCHECKED],
+        wildcard=counts[STATUS_WILDCARD],
+        wildcard_kept=wildcard_kept,
+        wildcard_zones=zones,
         ips_total=ips_total,
         devices_identified=devices_identified,
         cdn_hosts=cdn_hosts,
@@ -533,13 +577,54 @@ def build(
 def _status_of(resolution: Optional[HostResolution]) -> str:
     """取出这一行的状态;缺失或非法一律折成 unchecked。
 
-    为什么非法值不能原样保留:四个计数桶的和必须恒等于 total。留一个第五种状态,
-    界面上就会出现"总数 5503、四个数加起来 5500",而没人说得清差的那 3 个去哪了。
+    为什么非法值不能原样保留:五个计数桶的和必须恒等于 total。留一个第六种状态,
+    界面上就会出现"总数 5503、五个数加起来 5500",而没人说得清差的那 3 个去哪了。
     折成 unchecked 至少是一句真话:这一轮我们确实没有关于它的结论。
     """
     raw = getattr(resolution, "status", None) if resolution is not None else None
     status = str(raw or "").strip().lower()
     return status if status in _VALID_STATUSES else STATUS_UNCHECKED
+
+
+def _wildcard_zones(rows: Sequence[HostAsset]) -> List[WildcardZone]:
+    """把行上的通配结论汇总成"区"。按命中主机数降序,同数按基域升序。
+
+    为什么要在清单里汇总而不是让报告自己去数 rows:``rows`` 会被
+    INVENTORY_MAX_ROWS 截断,而"这次识别到几个通配区"必须按**全部主机**算 ——
+    用截断后的行数去数,域名越大越会得出"没有通配"的相反结论。
+    """
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        info = row.wildcard
+        if info is None:
+            continue
+        key = str(getattr(info, "parent", "") or getattr(info, "label", "") or "")
+        if not key:
+            continue
+        slot = buckets.get(key)
+        if slot is None:
+            slot = {
+                "label": str(getattr(info, "label", "") or f"*.{key}"),
+                "parent": key,
+                "zone": str(getattr(info, "zone", "") or ""),
+                "ips": list(getattr(info, "ips", None) or []),
+                "ttl": int(getattr(info, "ttl", 0) or 0),
+                "samples": int(getattr(info, "samples", 0) or 0),
+                "hit_rate": float(getattr(info, "hit_rate", 0.0) or 0.0),
+                "hosts": 0,
+                "demoted": 0,
+                "kept": 0,
+            }
+            buckets[key] = slot
+        slot["hosts"] += 1
+        if row.status == STATUS_WILDCARD:
+            slot["demoted"] += 1
+        else:
+            slot["kept"] += 1
+    return [
+        WildcardZone(**slot)
+        for slot in sorted(buckets.values(), key=lambda item: (-item["hosts"], item["parent"]))
+    ]
 
 
 def _unique_hosts(subdomains: Optional[Iterable[Any]]) -> Tuple[List[str], int]:
@@ -703,8 +788,15 @@ def _score(row: HostAsset) -> int:
     device 最贵(它背后是 SNMP / CPE / 横幅一整套证据),http 次之(说明机器真的
     活着且有响应),ips 说明"这确实是一台机器",ports / roles 是附加值。
     同分时由 host 升序决定,保证两次扫描的清单能逐行对比。
+
+    通配行减一大截(2.0):它同样有 IP(通配给的),不加这一条就会和真主机混排;
+    而 INVENTORY_MAX_ROWS 截断砍的是尾部 —— 通配行必须排在尾部,否则 3000 行
+    上限会被几千个假名字占满,真主机反而被截掉。这是"排序决定清单值不值钱"最
+    直接的一次体现。
     """
     score = 0
+    if row.wildcard is not None and not getattr(row.wildcard, "kept", False):
+        score -= _SCORE_WILDCARD_PENALTY
     if row.device is not None:
         score += _SCORE_DEVICE
     if row.http is not None:

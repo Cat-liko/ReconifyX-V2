@@ -1111,7 +1111,11 @@ function panelOverview(job, data) {
       metricNode(
         '资产清单',
         fmtInt(inv.total),
-        `已识别型号 ${fmtInt(inv.devices_identified)} 台`,
+        // 2.0:总数里含着通配名。只说"识别到型号 N 台"会让人以为分母都是真机器,
+        // 所以分母旁必须点出有多少个名字其实是通配噪音。
+        inv.wildcard
+          ? `已识别型号 ${fmtInt(inv.devices_identified)} 台 · 其中 ${fmtInt(inv.wildcard)} 个名字是通配噪音`
+          : `已识别型号 ${fmtInt(inv.devices_identified)} 台`,
         inv.devices_identified ? 'good' : ''
       )
     );
@@ -1302,19 +1306,26 @@ function panelLive(data) {
 // ==================== 渲染:资产清单(1.1.9) ====================
 
 /**
- * 主机解析状态 → pill。四态不能画成同一个颜色,因为它们回答的是不同的问题:
+ * 主机解析状态 → pill。五态不能画成同一个颜色,因为它们回答的是不同的问题:
  *   resolved   本轮真的解析到了 A/AAAA
  *   unresolved 解析过了,但没有记录
  *   nxdomain   DNS 明确说不存在
  *   unchecked  这一轮压根没查它(预算 / 配额用尽)
- * 把 unchecked 混进 unresolved,就等于把"额度不够"显示成"资产消失" ——
- * 这正是这份清单最容易撒的谎,所以 schema 宁可把状态做成字符串也不用 bool。
+ *   wildcard   名字能解析,但通配区让**每个**名字都能解析(2.0)
+ * 把 unchecked 混进 unresolved,就等于把"额度不够"显示成"资产消失";
+ * 把 wildcard 混进 resolved,就等于把 5000 个假名字显示成 5000 台机器 ——
+ * 这是这份清单最容易撒的两个谎,所以 schema 宁可把状态做成字符串也不用 bool。
  */
 const HOST_STATUS = {
   resolved: ['已解析', 'ok', '本轮解析到 A/AAAA'],
   unresolved: ['未解析', 'warning', '解析过了，但没有 A/AAAA 记录'],
   nxdomain: ['不存在', 'muted', 'DNS 明确返回 NXDOMAIN'],
   unchecked: ['未查', 'muted', '本轮没来得及解析（预算 / 配额用尽），不等于不存在'],
+  wildcard: [
+    '通配',
+    'warning',
+    '由通配区（*.example.com）合成：每个名字都解析到同一批地址，不算独立主机、不探测',
+  ],
 };
 
 function hostStatusPill(status) {
@@ -1524,6 +1535,41 @@ function inventoryDetail(data, asset) {
     box.append(el('div', 'inv-muted', '没有解析到 IP：这一行只有名字本身的情报。'));
   }
 
+  // ---- 泛解析(2.0) ----
+  // 放在 IP 画像后面、服务横幅前面:它解释的是"上面那些 IP 算不算这台机器的",
+  // 读者看到 IP 之后的第一个问题正好是"这些 IP 可靠吗"。
+  const wc = row.wildcard || null;
+  if (wc) {
+    const matched = {
+      ip: 'IP 与随机样本完全一致',
+      cname: 'CNAME 目标一致（CDN 通配每次返回不同边缘 IP，只能靠别名认）',
+      'subnet+ttl': '网段与 TTL 都与随机样本一致',
+    };
+    const evidence = {
+      ct: '证书透明度日志见过这个名字（强证据）',
+      multi: '多个聚合源见过，但它们会互相抄，不算证书证据',
+      single: '只有单个源见过',
+      none: '没有来源记录（适配器 / DNS 记忆库补入）',
+    };
+    const rate =
+      typeof wc.hit_rate === 'number'
+        ? `${Math.round(wc.hit_rate * 100)}%（${fmtInt(wc.samples)} 个随机标签）`
+        : null;
+    const pairs = [
+      ['通配记录', wc.label],
+      ['所在 zone', wc.zone],
+      ['命中方式', matched[wc.matched_by] || wc.matched_by],
+      ['样本命中率', rate],
+      ['样本 IP', (wc.ips || []).join(', ')],
+      ['证据', evidence[wc.evidence] || wc.evidence],
+      ['处置', wc.kept ? '按真名保留（有证书证据，仍算资产）' : '降级为通配：不算资产、不探测'],
+    ];
+    const wrap = el('div');
+    if (hasValue(pairs)) wrap.append(kv(pairs));
+    if (wc.note) wrap.append(el('div', 'inv-muted', wc.note));
+    section('泛解析', wrap);
+  }
+
   // ---- 服务横幅 ----
   const services = Array.isArray(row.services) ? row.services : [];
   if (services.length) {
@@ -1642,9 +1688,34 @@ function panelInventory(data) {
       inv.devices_identified ? 'good' : ''
     ),
     metricNode('CDN 隐藏', fmtInt(inv.cdn_hosts), '原站不在看到的 IP 上', inv.cdn_hosts ? 'warn' : ''),
+    // 2.0:这一格是"清单虚高多少"的直接答案。它和「未查」必须分开:
+    // 未查是"我们没查",通配是"查了,但这个名字代表不了资产"。
+    metricNode(
+      '通配剔除',
+      fmtInt(inv.wildcard),
+      inv.wildcard_kept ? `另有 ${fmtInt(inv.wildcard_kept)} 台有证书证据，按真名保留` : '名字由通配区合成',
+      inv.wildcard ? 'warn' : ''
+    ),
     metricNode('未查', fmtInt(inv.unchecked), '预算 / 配额用尽', inv.unchecked ? 'warn' : '')
   );
   box.append(grid);
+
+  // 通配区明细(2.0)。只给一个数字回答不了"凭什么把那 4000 个名字剔掉" ——
+  // 所以把区、命中率、样本 IP 都摆出来,读者可以自己复核这个判断。
+  const zones = Array.isArray(inv.wildcard_zones) ? inv.wildcard_zones : [];
+  if (zones.length) {
+    const wrap = el('div', 'inv-note-line');
+    wrap.append(el('strong', null, '泛解析'));
+    const items = zones.map((zone) => {
+      const z = zone || {};
+      const rate =
+        typeof z.hit_rate === 'number' ? `${Math.round(z.hit_rate * 100)}%` : '-';
+      const kept = Number(z.kept) ? `，其中 ${fmtInt(z.kept)} 台按真名保留` : '';
+      return `${z.label || '?'}（命中 ${fmtInt(z.hosts)} 台，随机标签命中率 ${rate}${kept}）`;
+    });
+    wrap.append(document.createTextNode(` ${items.join('；')}。`));
+    box.append(wrap);
+  }
 
   // 截断必须显式说出来:rows.length 与 total 对不上时不解释,就等于让人以为
   // "扫到的就这么多"。

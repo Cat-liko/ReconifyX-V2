@@ -23,13 +23,16 @@
 import asyncio
 import logging
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple
 
 import dns.asyncresolver
 import dns.exception
 import dns.resolver
 
 from app.core.config import Settings
+
+if TYPE_CHECKING:  # pragma: no cover - 只为类型标注,运行期不 import(wildcard 反向依赖本模块)
+    from app.schemas.scan import WildcardInfo
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +41,10 @@ STATUS_RESOLVED = "resolved"
 STATUS_UNRESOLVED = "unresolved"
 STATUS_NXDOMAIN = "nxdomain"
 STATUS_UNCHECKED = "unchecked"
+#: 2.0 的第五态:名字解析成功,但解析到的是通配区(*.example.com)合成的地址 ——
+#: "每个名字都存在",所以它既不是 unresolved 也不是 nxdomain。降级判定在
+#: wildcard.py,本模块只负责搬运状态(不重新推断,这是 1.1.9 起的边界)。
+STATUS_WILDCARD = "wildcard"
 
 #: 解析单个主机的时间预算上限(秒)。取配置与这个值中的小者:
 #: 一次扫描里解析 1200 个名字,单个名字等 5 秒毫无意义 —— 它只会占住并发槽位。
@@ -52,10 +59,16 @@ class HostResolution:
     status: str = STATUS_UNCHECKED
     ips: List[str] = field(default_factory=list)
     cname: List[str] = field(default_factory=list)
+    #: 应答的 TTL。通配判定要用它做"网段相同 + TTL 相近"的第二道证据(见 wildcard.py),
+    #: 清单本身不展示它 —— 少一列噪音,多一条判据。
+    ttl: int = 0
+    #: 泛解析结论(2.0)。None = 没命中任何通配区;不等于"没测过",测过的都在这里。
+    wildcard: Optional["WildcardInfo"] = None
 
     @property
     def resolved(self) -> bool:
         return self.status == STATUS_RESOLVED
+
 
 
 def _clean(value: str) -> str:
@@ -109,6 +122,14 @@ async def _resolve_one(
     if not ips:
         return HostResolution(host=host, status=STATUS_UNRESOLVED)
 
+    # TTL 留给通配判定用(wildcard.py 的第二道证据)。取不到就写 0 = "没有这个信息",
+    # 判定侧见到 0 会跳过 TTL 那条证据,不会拿 0 去和真实 TTL 比接近。
+    ttl = 0
+    try:
+        ttl = int(getattr(getattr(answer, "rrset", None), "ttl", 0) or 0)
+    except (TypeError, ValueError):
+        ttl = 0
+
     # CNAME 链:answer.canonical_name 是解析过程中最后落到的名字,**不需要额外查询**。
     # 它就是"这个主机名其实是别人家的别名"的直接证据(CDN / SaaS / 可接管)。
     cname: List[str] = []
@@ -119,7 +140,7 @@ async def _resolve_one(
     except Exception:  # noqa: BLE001
         pass
 
-    return HostResolution(host=host, status=STATUS_RESOLVED, ips=ips, cname=cname)
+    return HostResolution(host=host, status=STATUS_RESOLVED, ips=ips, cname=cname, ttl=ttl)
 
 
 async def resolve_hosts(
@@ -184,7 +205,15 @@ async def resolve_hosts(
         if isinstance(res, HostResolution):
             out[res.host] = res
 
-    counts = {status: 0 for status in (STATUS_RESOLVED, STATUS_UNRESOLVED, STATUS_NXDOMAIN)}
+    counts = {
+        status: 0
+        for status in (
+            STATUS_RESOLVED,
+            STATUS_UNRESOLVED,
+            STATUS_NXDOMAIN,
+            STATUS_WILDCARD,
+        )
+    }
     for res in out.values():
         if res.status in counts:
             counts[res.status] += 1
@@ -195,6 +224,10 @@ async def resolve_hosts(
         f"NXDOMAIN {counts[STATUS_NXDOMAIN]}, not checked {unchecked} "
         f"of {len(ordered)} host(s)"
     )
+    # 通配降级发生在解析之后(wildcard.apply),这里正常是 0;真出现数字说明调用方
+    # 直接把已分类的结果喂了进来 —— 那也要如实报出来,不能吞掉。
+    if counts[STATUS_WILDCARD]:
+        note += f", wildcard {counts[STATUS_WILDCARD]}"
     if skipped_by_cap:
         note += f"; {skipped_by_cap} beyond INVENTORY_MAX_RESOLVE={cap} were not checked"
     if pending:

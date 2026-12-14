@@ -468,6 +468,13 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             cell += f"(已截断,共 {rows_total} 行明细)"
         lines.append(f"| 资产清单 | {cell} |")
         lines.append(f"| 识别到型号 | {inventory.get('devices_identified') or 0} |")
+        # 通配(2.0):只在真出现时占一行。恒写"通配剔除 0"会让 1.1.10 的报告
+        # 字节级回归失败,也会让读者以为"这一版开始有通配这个概念,只是这次没有"。
+        if inventory.get("wildcard"):
+            wildcard_cell = f"{inventory.get('wildcard')} 台"
+            if inventory.get("wildcard_kept"):
+                wildcard_cell += f"(另有 {inventory.get('wildcard_kept')} 台有证书证据,按真名保留)"
+            lines.append(f"| 通配剔除 | {wildcard_cell} |")
     takeover = result.get("takeover") or {}
     if takeover:
         lines.append(f"| 可接管子域(高危) | {takeover.get('vulnerable_count', 0)} |")
@@ -669,8 +676,13 @@ def render_markdown(payload: Dict[str, Any]) -> str:
                 )
                 http = _as_dict(row.get("http"))
                 title = str(http.get("title") or http.get("server") or "")
+                # 通配行在表里和真主机长得一样(同样有 IP),必须当场标出来 ——
+                # 它代表的不是一台机器,而是一条"*.example.com"记录。
+                host_cell = str(row.get("host") or "")
+                if str(row.get("status") or "") == "wildcard":
+                    host_cell += " (通配)"
                 lines.append(
-                    f"| `{_md_cell(row.get('host'))}` "
+                    f"| `{_md_cell(host_cell)}` "
                     f"| {_md_cell(', '.join(_str_list(row.get('ips')))) or '-'} "
                     f"| {_md_cell(', '.join(str(p) for p in (row.get('ports') or []))) or '-'} "
                     f"| {_md_cell(model) or '-'} "
@@ -695,6 +707,48 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             # 它是"这份清单有多可信"的唯一一句话,不能只留在 json 里。
             lines.append("")
             lines.append(f"> {_md_cell(inventory['note'])}")
+        lines.append("")
+
+    # ---- 泛解析(2.0)----
+    #
+    # 这一段回答的是"那 N 个名字凭什么被剔除"。只给一个计数,读者没法判断该不该
+    # 去翻那些名字;给出通配基域、命中率、样本 IP 与 TTL,读者可以自己复核这个判断
+    # —— 一个会改变资产数量的结论,必须留下复核所需的全部依据。
+    zones = [
+        _as_dict(zone)
+        for zone in (inventory.get("wildcard_zones") or [])
+        if isinstance(zone, dict)
+    ]
+    if inventory and zones:
+        lines.append("## 泛解析(Wildcard DNS)")
+        lines.append("")
+        lines.append("| 通配基域 | 所在 zone | 命中率 | 样本 IP | TTL | 命中主机 | 其中按真名保留 |")
+        lines.append("|---|---|---|---|---|---|---|")
+        for zone in zones:
+            rate = zone.get("hit_rate")
+            try:
+                rate_cell = f"{round(float(rate) * 100)}%"
+            except (TypeError, ValueError):
+                rate_cell = "-"
+            samples = zone.get("samples")
+            if samples:
+                rate_cell += f"({samples} 个随机标签)"
+            ips = _str_list(zone.get("ips"))
+            lines.append(
+                f"| `{_md_cell(zone.get('label') or ('*.' + str(zone.get('parent') or '')))}` "
+                f"| {_md_cell(zone.get('zone')) or '-'} "
+                f"| {_md_cell(rate_cell)} "
+                f"| {_md_cell(', '.join(ips[:4])) or '-'} "
+                f"| {zone.get('ttl') or '-'} "
+                f"| {zone.get('hosts') or 0} "
+                f"| {zone.get('kept') or 0} |"
+            )
+        lines.append("")
+        lines.append(
+            "> 命中率 = 随机标签里能解析成功的比例(≥80% 才判定为通配)。这些名字**仍然留在清单里**"
+            "(标 `(通配)`、排在最后),但不算作资产、不进探活队列;"
+            "证书透明度日志里出现过的名字按真名保留(计入「解析到 IP」)。"
+        )
         lines.append("")
 
     # ---- 主机型号 / 设备 ----

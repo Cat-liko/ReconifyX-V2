@@ -7,7 +7,10 @@ scan returns subdomains, live assets, TLS certificate and security-header intel,
 spoofing risk, subdomain-takeover risk, a weighted risk score, and a diff against the
 previous scan of the same domain. Since 1.1.9 it also returns an **inventory**: one row per
 host, joining its names, IPs, ports, HTTP evidence, device model, IP ownership and domain
-registration.
+registration. Since 1.1.10 you pick a **normal / deep** gear before scanning. **Since 2.0 it
+also recognises wildcard DNS**: when every name under a domain resolves the same way, those
+names are not assets — a real Basic scan of localtest.me produced 295 names, 222 of them
+synthesised by *.localtest.me, and exactly 1 real host.
 
 ```bash
 pip install -r requirements.txt
@@ -20,7 +23,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1559%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1641%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -148,6 +151,124 @@ Design highlights (see `docs/ADAPTERS.md`):
 - **passive DNS memory** - a local SQLite of every hostname ever seen for a domain, so an
   upstream outage is never misread as "900 assets disappeared";
 - **a testable invariant** - with `ADAPTERS_ENABLED=false` the output is byte-identical to 1.0.
+
+## 2.0: wildcard-DNS pruning — no more phantom assets
+
+In one line: **"it resolves to an IP" used to be enough to count as a machine; now we also
+ask whether *every* name resolves.**
+
+A real example (`localtest.me`, a domain that deliberately publishes a `*` record — same
+Basic scan):
+
+| | names | wildcard zones | pruned | actual assets |
+|---|---|---|---|---|
+| 1.1.10 | 295 | the concept did not exist | — | 295 (**wrong**) |
+| **2.0** | 295 | 6 | **222** | **1** (the domain itself) |
+
+The rest is 70 names that were not checked this round and 2 with no record / NXDOMAIN. Same
+data: one reading says you expose 295 machines, the other says "apart from the domain
+itself, there is nothing here". The second one is true.
+
+### Why this had to be fixed
+
+`example.com` yields 5,004 names from certificate transparency, and only a handful of them
+have an A record: the zone publishes `*.example.com`, so **any** random label resolves to
+the same IPs. Left unrecognised, the cost is not "a few noisy rows" but a report that lies
+systematically:
+
+- the inventory is inflated by an order of magnitude;
+- the resolve budget (1,200 normal / 5,000 deep) is spent on synthetic names, and real
+  names queue behind them;
+- probing sends 5,000 TCP handshakes to names that all point at the same machine;
+- diff and alerting report "400 new assets" when the wildcard pool merely rotated an IP.
+
+### How it is decided (five steps, pure DNS, no keys, no new dependencies)
+
+| Step | What it does | Why it must be this way |
+|---|---|---|
+| 1 random-label sampling | 5 `rx-<8hex>` labels per candidate parent; ≥ 80% must answer | one label cannot tell a wildcard from a single real record; 80% means "rather miss than misjudge" |
+| 2 multi-level parents | candidates = parents of discovered hosts seen ≥ 2 times (plus the apex), 20 normal / 50 deep | `*.dev.example.com` and `*.example.com` can coexist with different IP sets |
+| 3 SOA lookup | after a hit, one SOA query; the owner in the authority section is the zone apex | the report should say "wildcard in zone example.com", not an ambiguous parent name |
+| 4 match | `ip` → `cname` → `subnet+ttl`, strongest first | CDN wildcards rotate edge IPs every lookup, so only the CNAME target is stable; TTL cannot be compared for equality (a recursive resolver returns the *remaining* TTL) |
+| 5 evidence grading | only CT backbone sources (crt.sh / certspotter) keep a name as real | aggregators copy each other, and they copy the wildcard noise too |
+
+### Why a fifth status instead of folding it into an existing one
+
+The four statuses (`resolved` / `unresolved` / `nxdomain` / `unchecked`) are a product
+contract from 1.1.9: "not checked" and "checked, nothing there" must never be merged.
+Wildcard is the third face of the same mistake: **the name exists, and so does every other
+name**.
+
+- folded into `nxdomain` → "every name exists" gets reported as "this name does not exist";
+- folded into `resolved` → the 1.1.10 problem again (5,000 synthetic names = 5,000 hosts).
+
+So it gets its own bucket, and a test pins the invariant:
+
+```
+resolved + unresolved + nxdomain + unchecked + wildcard == total
+```
+
+### Downgrade, never delete
+
+A wildcard verdict is a probabilistic one, and two kinds of real host can be misjudged: an
+organisation that issued a certificate for `*.example.com` (the names really are in CT), and
+names that only exist in internal DNS and never had a certificate. Therefore:
+
+- matching names **stay in the inventory** (status `通配` / wildcard, sorted last, never
+  probed, never scored);
+- names seen in CT logs are kept as real (`status` stays resolved, `wildcard.kept=true`,
+  counted separately as `wildcard_kept`);
+- `WILDCARD_KEEP_STRONG=false` for people who do not even want the certificate exemption;
+- `WILDCARD_ENABLED=false` sends no probes at all and returns the 1.1.10 inventory (the
+  report says so).
+
+### What you see in the report
+
+- an extra `wildcard pruned` line in the overview (Markdown and WebUI);
+- a **Wildcard DNS** table: zone label, zone apex, sample hit rate, sample IPs, TTL, hosts
+  hit, and how many were kept as real — every basis for the verdict, so a reader can
+  re-check it;
+- wildcard rows carry a `(wildcard)` marker and a detail section (match type, evidence
+  strength, disposition);
+- the probe-narrowing note is now split by reason: `synthesized by a wildcard zone` /
+  `with no A record` / `not checked this round`. It used to say "no A record" for
+  everything, which was false for wildcard names — they *do* have an A record.
+
+### Eight knobs (all in `.env`)
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `WILDCARD_ENABLED` | `true` | master switch; off = the 1.1.10 inventory |
+| `WILDCARD_SAMPLES` | `5` | random labels per parent |
+| `WILDCARD_HIT_RATE` | `0.8` | threshold (lower = more false positives on real hosts) |
+| `WILDCARD_MAX_PARENTS` | `20` (deep **50**) | parents to sample |
+| `WILDCARD_REFINE_PARENTS` | `6` (deep **15**) | extra parents in the second pass |
+| `WILDCARD_CONCURRENCY` | `6` | in-flight queries (**do not just raise it**, see below) |
+| `WILDCARD_BUDGET_SECONDS` | `8` (deep **15**) | total probe budget |
+| `WILDCARD_KEEP_STRONG` | `true` | keep names that CT logs have seen |
+
+That `6` is measured, not guessed: the first version used 20, and with 100 concurrent
+resolves running next to it **29 of 30 probes timed out** — a real wildcard zone got
+reported as "none found", which is exactly the defect 2.0 exists to remove. Capping in-flight
+queries at 4–6 brought the same 30 queries back in 1.6 s. So the gap is per *query* (not per
+parent), dropped samples are retried once, and the hit-rate denominator always stays the
+sample count — a flaky resolver can only produce "cannot tell", never a wildcard zone out of
+thin air.
+
+### Cost and limits
+
+- 100–130 extra A queries in normal mode, 6 in flight; they run in parallel with resolve and
+  the adapter layer, so they are usually hidden (the real `localtest.me` Basic scan took
+  19.2 s end to end, with under 2 s of probing);
+- CDN-backed wildcards are recognised by their CNAME target. If the resolver does not return
+  CNAMEs (some public resolvers answer with A records directly), only the IP comparison is
+  left and some zones will be missed;
+- a wildcard explains "every name resolves the same way"; it does not explain "this domain
+  has several CNAMEs to different CDNs" — that belongs to the C-segment / certificate-SAN
+  layer;
+- the probe never talks to authoritative servers directly (only to the local recursive
+  resolver), so a poisoned local resolver would poison the verdict. That is deliberate:
+  zero privileges, no raw sockets, works on Windows.
 
 ## 1.1.10: scan depth — one domain, two gears
 

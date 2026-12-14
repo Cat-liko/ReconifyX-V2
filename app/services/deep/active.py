@@ -378,6 +378,7 @@ def enrich_inventory(
             cloud=clouds[0] if clouds else None,
             ports=updated.ports,
             status=updated.status,
+            wildcard=updated.wildcard,
         )
         rows.append(updated)
 

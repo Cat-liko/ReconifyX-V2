@@ -118,6 +118,11 @@ _POSITIVE_INTS: Tuple[str, ...] = (
     "DEPTH_DEEP_MAX_SNMP_HOSTS",
     "DEPTH_DEEP_MAX_PTR",
     "DEPTH_DEEP_MAX_PROBE_TARGETS",
+    # 2.0 泛解析(0 会让"探测几个父域"变成"一个都不探",通配识别静默失效)
+    "WILDCARD_SAMPLES",
+    "WILDCARD_MAX_PARENTS",
+    "DEPTH_DEEP_MAX_PARENTS",
+    "DEPTH_DEEP_REFINE_PARENTS",
 )
 
 #: 必须 > 0 的浮点项(0 会让每一次探测/查询立刻超时,表现为"目标全灭")
@@ -142,6 +147,10 @@ _POSITIVE_FLOATS: Tuple[str, ...] = (
     "DEPTH_DEEP_IP_BUDGET_SECONDS",
     "DEPTH_DEEP_BANNER_TIMEOUT_SECONDS",
     "DEPTH_DEEP_SNMP_TIMEOUT_SECONDS",
+    # 2.0 泛解析
+    "WILDCARD_HIT_RATE",
+    "WILDCARD_BUDGET_SECONDS",
+    "DEPTH_DEEP_WILDCARD_BUDGET_SECONDS",
 )
 
 #: 这几项允许 0,但 0 有明确含义,不能当错误处理:
@@ -172,7 +181,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "1.1.10"
+    VERSION: str = "2.0.0"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -783,6 +792,39 @@ class Settings(BaseSettings):
     DEEP_PTR_ENABLED: bool = True
     DEEP_MAX_PTR: int = 120
 
+    # ---- 泛解析识别与剔除(2.0) ----
+    #
+    # 这一组解决的是一个**结论级**问题,不是加一列:example.com 的 5004 个名字里
+    # 真正有 A 记录的只有个位数,其余全是 `*.example.com` 合成的 —— 不识别,清单、
+    # 探活队列、diff 基线、告警会一起把 5000 个假名当资产。判定链与证据分级见
+    # app/services/deep/wildcard.py 的模块注释。
+    #
+    # 全部零 key、零新依赖、纯 DNS 查询(打本地递归解析器),不发包给目标。
+    WILDCARD_ENABLED: bool = True
+    #: 每个候选父域采几个随机标签。5 个样本的 80% 阈值 = 至少 4 个命中。
+    #: 加样本会更稳,但每个父域都是 1 倍查询量 —— 5 是精度与代价的折中。
+    WILDCARD_SAMPLES: int = 5
+    #: 命中率阈值。**宁漏不误杀**:低于它就判"不是通配",宁可让几个假名留下,
+    #: 也不要把真主机判成噪音(判错的代价见 wildcard.py 的"只降级不删除")。
+    WILDCARD_HIT_RATE: float = 0.8
+    #: 最多采多少个父域。普通档 20 个 × 5 次 = 100 次查询。
+    WILDCARD_MAX_PARENTS: int = 20
+    #: 第二段(适配器补进来的几千个名字)最多补采多少个**新**父域。
+    #: 这一段很容易被忽略:1.1.9 实测的 5504 个名字里绝大多数是 dns-memory 在
+    #: 适配器阶段才补进清单的,第一段探测根本没见过它们。
+    WILDCARD_REFINE_PARENTS: int = 6
+    #: 同时最多几个探测查询在飞。**这是实测出来的数**别随手调大:2026-12-14 用
+    #: localtest.me(真实通配)测过,与 100 个并发解析同时跑时,在飞 20 个查询会
+    #: 让 29/30 个样本超时(于是"没有通配"这个错误结论),压到 4~6 个则 1.6 秒
+    #: 全部返回。丢包是"同时在飞多少个查询"造成的,与"采几个父域"无关。
+    WILDCARD_CONCURRENCY: int = 6
+    #: 探测总预算。它不是"用户等待时间":探测与适配器、解析并行跑,通常被它们
+    #: 盖住;只有关掉适配层时才会直接体现在墙钟上。
+    WILDCARD_BUDGET_SECONDS: float = 8.0
+    #: 命中通配但名字在 CT 骨干源(crt.sh / certspotter)里出现过 → 按真名保留。
+    #: 关掉它会让所有落在通配 IP 上的名字都降级,包括那些真的签过证书的。
+    WILDCARD_KEEP_STRONG: bool = True
+
     # ==================== 扫描深度档位(1.1.10) ====================
     #
     # 这一组只回答一个问题:同一个域名,**这次愿意为它花多少时间**。
@@ -834,6 +876,14 @@ class Settings(BaseSettings):
 
     # ---- 反解 ----
     DEPTH_DEEP_MAX_PTR: int = 400
+
+    # ---- 泛解析(2.0)----
+    # 20 → 50 个父域(250 次查询)。深度档的清单本来就更大,父域也更多;
+    # 普通档的 20 个名额在 5000 个名字的域名上会漏掉中层的 `*.dev.example.com`。
+    DEPTH_DEEP_MAX_PARENTS: int = 50
+    # 6 → 15:第二段补采。深度档适配器补进来的名字更多,新父域也更多。
+    DEPTH_DEEP_REFINE_PARENTS: int = 15
+    DEPTH_DEEP_WILDCARD_BUDGET_SECONDS: float = 15.0
 
     # ---- HTTP 探活 ----
     # 1000 → 2000 个目标。1.1.9 起探活只打"本轮真的解析出 IP"的名字,所以这个上限

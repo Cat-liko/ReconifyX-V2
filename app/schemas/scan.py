@@ -518,6 +518,46 @@ class HostHttp(BaseModel):
     grade: Optional[str] = Field(None, description="安全响应头等级 A-F")
 
 
+class WildcardInfo(BaseModel):
+    """**这一行为什么是通配角** —— 通配区、命中方式与保留理由(2.0)。
+
+    为什么它挂在一行上而不是只放在清单顶部:读者是在**具体某一台主机**旁边产生
+    疑问的("这个名字凭什么说是合成的")。汇总表回答"这次有几个通配区",这一份
+    回答"这一行属于哪个区、哪条证据把它认出来的"。
+
+    ``kept=True`` 的含义是"命中通配,但按真名保留"(名字在证书透明度日志里出现过)。
+    这种行的 ``HostAsset.status`` 仍然是 ``resolved`` —— 它不是噪音,只是一台
+    "恰好落在通配 IP 上的真机器"。
+    """
+
+    label: str = Field("", description="通配记录,如 `*.example.com`")
+    parent: str = Field("", description="通配基域(如 `dev.example.com`)")
+    zone: str = Field("", description="SOA 反查得到的 zone apex;取不到为空")
+    ips: List[str] = Field(default_factory=list, description="探测样本里出现过的 IP(最多 8 个)")
+    ttl: int = Field(0, description="样本里最常见的 TTL")
+    samples: int = Field(0, description="探测用了几个随机标签")
+    hit_rate: float = Field(0.0, description="随机标签命中率(0~1)")
+    matched_by: str = Field("", description="命中方式: ip / cname / subnet+ttl")
+    kept: bool = Field(False, description="命中通配但按真名保留(有证书透明度证据)")
+    evidence: str = Field("", description="名字的来源证据强度: ct / multi / single / none")
+    note: str = Field("", description="中文一句话:凭什么说它是通配(或为什么保留)")
+
+
+class WildcardZone(BaseModel):
+    """一个通配区在本次扫描里的汇总(2.0):报告与面板用它回答"这次发现几个通配"。"""
+
+    label: str = Field("", description="通配记录,如 `*.example.com`")
+    parent: str = Field("", description="通配基域")
+    zone: str = Field("", description="zone apex(SOA)")
+    ips: List[str] = Field(default_factory=list, description="样本 IP")
+    ttl: int = Field(0, description="样本 TTL")
+    samples: int = Field(0, description="随机标签数")
+    hit_rate: float = Field(0.0, description="命中率")
+    hosts: int = Field(0, description="本次命中这个通配区的主机数")
+    demoted: int = Field(0, description="其中被降级为 wildcard 的主机数")
+    kept: int = Field(0, description="其中有证书证据、按真名保留的主机数")
+
+
 class HostAsset(BaseModel):
     """**资产清单的一行** —— 一台主机的全部已知信息。
 
@@ -528,14 +568,17 @@ class HostAsset(BaseModel):
 
     为什么 ``status`` 是字符串而不是 bool:
       resolved(解析到 IP)/ unresolved(解析了但没记录)/ nxdomain(不存在)/
-      unchecked(这一轮没查它,比如配额用完)。
-    把 unchecked 混进 unresolved 会让"配额不够"看起来像"资产消失",
-    这正是这份清单最容易撒的谎。
+      unchecked(这一轮没查它,比如配额用完)/ wildcard(名字由通配区合成,2.0)。
+    把 unchecked 混进 unresolved 会让"配额不够"看起来像"资产消失";
+    把 wildcard 混进 nxdomain 更糟 —— 一个是"这个名字不存在",一个是"每个名字都存在"
+    (通配),处置方式完全相反:前者无话可说,后者说明**这个区里没有独立资产**。
+    这正是这份清单最容易撒的两个谎。
     """
 
     host: str = Field(..., description="主机名(FQDN)")
     status: str = Field(
-        "unchecked", description="resolved / unresolved / nxdomain / unchecked"
+        "unchecked",
+        description="resolved / unresolved / nxdomain / unchecked / wildcard",
     )
     ips: List[str] = Field(default_factory=list, description="解析到的 IP(本轮 DNS)")
     cname: List[str] = Field(default_factory=list, description="CNAME 链(有则记录,是接管与 CDN 判定的依据)")
@@ -549,6 +592,14 @@ class HostAsset(BaseModel):
     services: List[ServiceBanner] = Field(
         default_factory=list, description="端口横幅 / SNMP 等主动服务证据"
     )
+    wildcard: Optional[WildcardInfo] = Field(
+        None,
+        description=(
+            "泛解析结论(2.0):这个名字命中哪个通配区、凭什么、是否按真名保留。"
+            "None = 没有命中任何通配区(不是…没有结论…,是…测过,不属于通配…)"
+        ),
+    )
+
     device: Optional[DeviceInfo] = Field(
         None, description="主机型号结论;None = 没有足够证据,**不是**…unknown 设备…"
     )
@@ -574,10 +625,16 @@ class Inventory(BaseModel):
     INVENTORY_MAX_ROWS 限制,排序规则见 inventory.py)。两个数字必须同时出现:
     只给 ``len(rows)`` 会让人以为扫到的就这么多。
 
-    ``resolved``/``unresolved``/``nxdomain``/``unchecked`` 四个计数之和**等于**
-    ``total`` —— 这是内部一致性约束,由 inventory.py 保证并测试。
+    ``resolved``/``unresolved``/``nxdomain``/``unchecked``/``wildcard`` 五个计数
+    之和**等于** ``total`` —— 这是内部一致性约束,由 inventory.py 保证并测试。
     它们回答"这份清单的证据密度有多高":5500 个子域里只有 3 个解析到 IP,
     和 5500 个里 4000 个解析到 IP,是完全不同的两份资产。
+
+    ``wildcard`` 是 2.0 新增的第五桶:名字**能解析**,但每个名字都解析到同一批地址
+    (通配 DNS 合成),所以它不是独立资产。它既不能进 ``resolved``(会让资产虚高),
+    也不能进 ``nxdomain``(名字明明存在,而且每个都存在)。``wildcard_kept`` 是
+    "命中通配但有证书证据、仍按真名保留"的数量,它**包含在** ``resolved`` 里 ——
+    所以两个数字加起来**不等于** total,别拿它去做校验。
     """
 
     total: int = Field(0, description="本次发现的主机总数")
@@ -592,10 +649,25 @@ class Inventory(BaseModel):
         ),
     )
     truncated: bool = Field(False, description="rows 是否因 INVENTORY_MAX_ROWS 被截断")
-    resolved: int = Field(0, description="解析到 IP 的主机数")
+    resolved: int = Field(0, description="解析到 IP 的主机数(含 wildcard_kept)")
     unresolved: int = Field(0, description="解析了但没有 A/AAAA 的主机数")
     nxdomain: int = Field(0, description="DNS 明确不存在(NXDOMAIN)的主机数")
     unchecked: int = Field(0, description="本轮没来得及查的主机数(配额/预算用尽)")
+    wildcard: int = Field(
+        0, description="名字由通配区(*.example.com)合成、已从资产里剔除的主机数(2.0)"
+    )
+    wildcard_kept: int = Field(
+        0,
+        description="命中通配但有证书透明度证据、仍按真名保留的主机数(2.0,已计入 resolved)",
+    )
+    wildcard_zones: List[WildcardZone] = Field(
+        default_factory=list, description="本次识别到的通配区汇总(2.0)"
+    )
+    ips_total: int = Field(0, description="清单里出现的不同 IP 数")
+    devices_identified: int = Field(0, description="识别出型号/厂商的主机数")
+    cdn_hosts: int = Field(0, description="落在 CDN/云厂商 IP 上的主机数(原站被隐藏)")
+    note: str = Field("", description="覆盖度人读说明(英文):截断、预算、跳过原因")
+
     ips_total: int = Field(0, description="清单里出现的不同 IP 数")
     devices_identified: int = Field(0, description="识别出型号/厂商的主机数")
     cdn_hosts: int = Field(0, description="落在 CDN/云厂商 IP 上的主机数(原站被隐藏)")
