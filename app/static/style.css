@@ -80,6 +80,8 @@ header.top {
 .brand .ver { color: var(--muted); font-size: 12px; font-family: var(--mono); }
 .top-spacer { flex: 1; }
 .tagline { color: var(--muted); font-size: 13px; margin: 0; }
+.top-actions { display: flex; align-items: center; gap: 8px; }
+#langBtn { font-weight: 600; }
 
 /* ---------- 通用控件 ---------- */
 

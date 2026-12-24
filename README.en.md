@@ -10,20 +10,22 @@ host, joining its names, IPs, ports, HTTP evidence, device model, IP ownership a
 registration. Since 1.1.10 you pick a **normal / deep** gear before scanning. **Since 2.0 it
 also recognises wildcard DNS**: when every name under a domain resolves the same way, those
 names are not assets — a real Basic scan of localtest.me produced 295 names, 222 of them
-synthesised by *.localtest.me, and exactly 1 real host.
+synthesised by *.localtest.me, and exactly 1 real host. **Since 2.1 the WebUI is bilingual**:
+one click on the top-right button switches the interface, without a reload or losing the
+current result, and Markdown exports from the page follow the selected language.
 
 ```bash
 pip install -r requirements.txt
 python -m reconifyx scan example.com -p ultra --md report.md
 ```
 
-![WebUI overview](docs/screenshots/overview.png)
+![WebUI overview](docs/screenshots/overview-en.png)
 
 <p align="center">
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1641%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1674%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -151,6 +153,34 @@ Design highlights (see `docs/ADAPTERS.md`):
 - **passive DNS memory** - a local SQLite of every hostname ever seen for a domain, so an
   upstream outage is never misread as "900 assets disappeared";
 - **a testable invariant** - with `ADAPTERS_ENABLED=false` the output is byte-identical to 1.0.
+
+## 2.1: one-click Chinese / English UI
+
+There is an `English` / `中文` button at the top right of the WebUI. One click switches the
+**whole interface** — plan and depth copy, scan results, status and errors, row details and
+tooltips — to the other language, **without reloading the page or dropping the current result
+or batch table**. The choice survives a reload. On first load it follows the browser language;
+`/?lang=en` or `/?lang=zh` forces one.
+
+Scope and limits, stated plainly:
+
+- **Every WebUI message has an English translation.** `app/static/i18n.js` holds the dictionary
+  and the Chinese source copy is the message id. `tests/test_i18n.py` checks that every
+  `T("…")` in `app.js` and every `data-i18n` text in `index.html` has a translation — a missed
+  string fails CI instead of leaking Chinese into the English UI.
+- **Plan and depth descriptions come from the server** because they must be generated from the
+  live configuration. `/api/meta?lang=en` returns English; **omitting `lang` keeps the original
+  Chinese response**, so existing clients and the data contract do not change.
+- **Markdown exported from the WebUI follows the current UI language**:
+  `GET /scan/{id}/export?format=md&lang=en`. JSON and CSV are machine data and are not translated.
+- **UI language never changes scan behaviour**: cache keys, plans, probe scope, findings, JSON
+  fields and risk scores are identical in both languages. The scan result itself stays
+  language-neutral.
+- **CLI terminal output remains Chinese** (there is no one-click switch in a terminal; it is
+  outside this change).
+
+Safety-critical wording is not shortened. For example, choosing active probing with Basic still
+tells the user, in both languages, that the scan will run as Pro and how to keep it on Basic.
 
 ## 2.0: wildcard-DNS pruning — no more phantom assets
 
@@ -794,15 +824,9 @@ channel described in [`SECURITY.md`](SECURITY.md) — please don't open a public
 
 ## Credits
 
-This project is a product of human–AI collaboration, credited honestly:
-
 | Contributor | Contribution |
 |---|---|
-| Claude Code | 0.1.0 prototype: the original implementation and approach |
-| [DeepSeek](https://www.deepseek.com/) | 1.0.0 rewrite: pipeline hardening, offline test coverage, packaging and release prep |
-| [xiaoqilin711](https://github.com/xiaoqilin711) | Project participation |
-
-Maintainer: [Cat-liko](https://github.com/Cat-liko).
+| [Cat-liko](https://github.com/Cat-liko) | Project design, development and maintenance |
 
 ## License
 

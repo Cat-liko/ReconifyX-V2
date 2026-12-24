@@ -52,7 +52,9 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # Pillow 只是 pygments 的可选图片格式化后端(本程序从不使用);装了 Pillow 的开发机
+    # 会被 hook 带进 7 MB 的 DLL。2.1.0 显式排除它,避免"冷不丁变胖"的 exe。
+    excludes=['PIL'],
     noarchive=False,
     optimize=0,
 )

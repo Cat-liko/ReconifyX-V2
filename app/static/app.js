@@ -33,8 +33,12 @@ const MODE_STORE = 'reconifyx.modes';
 // 还想深挖,不该每次重新点一遍。但**默认值必须是 normal** —— 深度档明显更慢,
 // 一个记错的偏好会让用户觉得"这工具怎么这么慢"。
 const DEPTH_STORE = 'reconifyx.depth';
+// 界面语言(2.1.0):'zh' / 'en'。只存在浏览器里 —— 它不影响扫描内容、缓存键或报告数据,
+// 只是同一份结果的两种读法。默认跟随浏览器语言,首次点击切换后记住选择。
+const LANG_STORE = 'reconifyx.lang';
 
 const state = {
+  lang: 'zh',
   meta: null,
   plan: 'Basic',
   // 本次扫描勾的探测方式(1.1.7)。null = 还没选过,请求里不传 = 跟随计划。
@@ -49,11 +53,21 @@ const state = {
   tabNodes: null,
   activeTab: null,
   batchRun: false,
+  batch: null,
 };
 
 // ==================== 小工具 ====================
 
 const $ = (id) => document.getElementById(id);
+
+/**
+ * 取出界面文案。中文原文就是字典 key;英文模式查 i18n.js,认不出的词原样返回。
+ * 不缓存结果:切换语言后同一段渲染代码重新执行,就会得到另一种语言 ——
+ * 所以这个程序不需要为切换语言刷新整个页面。
+ */
+function T(text, args) {
+  return window.ReconifyXI18n.translate(state.lang, text, args);
+}
 
 function el(tag, cls, text) {
   const node = document.createElement(tag);
@@ -205,7 +219,7 @@ function searchableTable(headers, rows, opts) {
   const options = opts || {};
   const box = el('div');
   if (!rows.length) {
-    box.append(el('div', 'empty', options.empty || '没有数据'));
+    box.append(el('div', 'empty', options.empty || T("没有数据")));
     return box;
   }
 
@@ -213,7 +227,7 @@ function searchableTable(headers, rows, opts) {
   const input = el('input');
   input.type = 'text';
   input.className = 'grow';
-  input.placeholder = options.placeholder || '过滤…';
+  input.placeholder = options.placeholder || T("过滤…");
   input.spellcheck = false;
   const count = el('span', 'count', `${rows.length}`);
   bar.append(input, count);
@@ -289,7 +303,8 @@ function findingList(findings) {
 
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme);
-  $('themeBtn').textContent = theme === 'dark' ? '深色' : '浅色';
+  $('themeBtn').textContent = theme === 'dark' ? T("深色") : T("浅色");
+  $('themeBtn').title = theme === 'dark' ? T("切换到浅色主题") : T("切换到深色主题");
   try {
     localStorage.setItem(THEME_KEY, theme);
   } catch (_) {
@@ -309,6 +324,110 @@ function initTheme() {
     const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
     applyTheme(next);
   });
+}
+
+// ==================== 界面语言(2.1.0) ====================
+
+/**
+ * 初始语言:URL 的 ?lang= 优先(便于分享/测试),其次是上次选择,再次跟随浏览器。
+ * 中文浏览器默认中文;所有其他语言默认英文 —— 这是面向 GitHub 开源用户的选择。
+ */
+function initialLanguage() {
+  try {
+    const query = new URLSearchParams(location.search).get('lang');
+    if (query === 'zh' || query === 'en') return query;
+    const saved = localStorage.getItem(LANG_STORE);
+    if (saved === 'zh' || saved === 'en') return saved;
+  } catch (_) {
+    /* localStorage / URL 不可用时按浏览器语言判断 */
+  }
+  return String(navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+}
+
+/** 静态 HTML 文案(data-i18n / data-i18n-placeholder)按当前语言刷一遍。 */
+function applyStaticI18n() {
+  document.title = T("ReconifyX · 攻击面管理");
+  document.querySelectorAll('[data-i18n]').forEach((node) => {
+    // 第一次调用时把中文原文存进 dataset —— 之后 textContent 会变成英文,
+    // 再切回中文必须还能找回原文,不能拿英文去反查中文词典。
+    if (!node.dataset.i18n) node.dataset.i18n = node.textContent.trim();
+    node.textContent = T(node.dataset.i18n);
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((node) => {
+    if (!node.dataset.i18nPlaceholder) node.dataset.i18nPlaceholder = node.placeholder;
+    node.placeholder = T(node.dataset.i18nPlaceholder);
+  });
+  updateLanguageButton();
+}
+
+function updateLanguageButton() {
+  const btn = $('langBtn');
+  if (!btn) return;
+  const toEnglish = state.lang !== 'en';
+  // 按钮写的是"点了会变成什么",不是当前语言 —— 这是切换控件,不是状态标签。
+  btn.textContent = toEnglish ? 'English' : '中文';
+  const label = toEnglish ? T("切换到英文") : T("切换到中文");
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+  document.documentElement.lang = state.lang === 'en' ? 'en' : 'zh-CN';
+}
+
+/** 只改语言偏好和静态文案;带数据的部分由 switchLanguage() 重新拉取并重绘。 */
+function setLanguage(lang) {
+  state.lang = lang === 'en' ? 'en' : 'zh';
+  try {
+    localStorage.setItem(LANG_STORE, state.lang);
+    // 如果页面带着 ?lang= 打开,切换后把查询参数也改掉 —— 否则刷新时查询参数
+    // 优先级更高,会把用户刚点的语言又切回去。
+    const url = new URL(location.href);
+    if (url.searchParams.has('lang')) {
+      url.searchParams.set('lang', state.lang);
+      history.replaceState(null, '', url);
+    }
+  } catch (_) {
+    /* localStorage 被禁用时本次会话仍然生效 */
+  }
+  applyStaticI18n();
+  applyTheme(document.documentElement.getAttribute('data-theme') || 'dark');
+}
+
+/**
+ * 一键切换,不整页刷新:结果、展开的扫描和批量表格都还在。
+ * 顺序很重要:先切静态文案,再用当前语言重取 /api/meta(计划与深度说明由后端下发),
+ * 最后重绘已有结果 —— 否则会出现"标题英文、卡片还是中文"的半成品界面。
+ */
+async function switchLanguage() {
+  const btn = $('langBtn');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  const previous = state.lang;
+  setLanguage(state.lang === 'en' ? 'zh' : 'en');
+  try {
+    await loadMeta({ keepPlan: true });
+    await loadAdapterBar();
+    syncModeDialog();
+    if (state.job) {
+      renderJob(state.job);
+    }
+    // 批量表可能和某条结果的详情同时在场(点过「View」),两边都要换语言。
+    if (state.batchRun) {
+      renderBatchTable();
+    } else if (!state.job && !state.busy) {
+      statusLine('', '');
+    }
+  } catch (err) {
+    // 元信息没拉到时,界面静态部分已经切了,但后端下发的计划说明还是旧语言 ——
+    // 回退整次切换,比留下中英混排更诚实。
+    setLanguage(previous);
+    try {
+      await loadMeta({ keepPlan: true });
+    } catch (_) {
+      /* 已经失败一次,不再连锁抛错 */
+    }
+    statusLine(err && err.message ? err.message : String(err), 'error');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ==================== API ====================
@@ -369,18 +488,19 @@ async function api(path, options) {
 
 // ==================== 元信息 / 计划 ====================
 
-async function loadMeta() {
-  const meta = await api('/api/meta');
+async function loadMeta(options) {
+  const opts = options || {};
+  const meta = await api('/api/meta?lang=' + encodeURIComponent(state.lang));
   state.meta = meta;
   $('ver').textContent = 'v' + meta.version;
 
   const limits = meta.limits || {};
   $('limits').textContent =
-    `探活上限 ${fmtInt(limits.probe_targets)} · 并发 ${fmtInt(limits.probe_concurrency)}` +
-    ` · 批量 ${fmtInt(limits.batch_domains)}`;
+    T("探活上限 {0} · 并发 {1}", [fmtInt(limits.probe_targets), fmtInt(limits.probe_concurrency)]) +
+    T(" · 批量 {0}", [fmtInt(limits.batch_domains)]);
 
   $('batchInput').placeholder =
-    `每行一个域名（最多 ${fmtInt(limits.batch_domains)} 个）\nexample.com\nexample.org`;
+    T("每行一个域名（最多 {0} 个）\nexample.com\nexample.org", [fmtInt(limits.batch_domains)]);
 
   renderPlans(meta.plans || []);
   // 深度档的说明整段由后端下发(名称 / 描述 / 逐项放大多少),前端只负责画 ——
@@ -398,7 +518,8 @@ async function loadMeta() {
     }
     // 支持 ?key=xxx 直接带进来(方便脚本/书签),随后仍以输入框为准
     const fromUrl = new URLSearchParams(location.search).get('key');
-    $('apiKey').value = fromUrl || saved;
+    // 切换语言会再次进入这里;不能把用户刚输入、尚未保存的 key 用旧的 localStorage 值盖掉。
+    $('apiKey').value = fromUrl || $('apiKey').value.trim() || saved;
     if (fromUrl) {
       try {
         localStorage.setItem(KEY_STORE, fromUrl);
@@ -408,8 +529,10 @@ async function loadMeta() {
     }
   }
 
+  const preferred = opts.keepPlan ? state.plan : '';
   const defaultPlan = (meta.plans || []).find((p) => p.name === 'Ultra') ? 'Ultra' : 'Basic';
-  selectPlan(defaultPlan);
+  // 切换语言不应该把用户刚点好的计划改回默认。
+  selectPlan((meta.plans || []).some((p) => p.name === preferred) ? preferred : defaultPlan);
 }
 
 function renderPlans(plans) {
@@ -573,23 +696,23 @@ function syncModeDialog() {
 
   const hint = [];
   if (!passive && active) {
-    hint.push('只主动:不做子域发现,探测目标只有你输入的这个域名本身。');
+    hint.push(T("只主动:不做子域发现,探测目标只有你输入的这个域名本身。"));
   } else if (passive && !active) {
-    hint.push('只被动:一个 HTTP 包都不发;探活、TLS、接管正文会跳过。');
+    hint.push(T("只被动:一个 HTTP 包都不发;探活、TLS、接管正文会跳过。"));
   }
   if (!passive && !active) {
-    hint.push('至少选一个 —— 两个都不选就没东西可扫。');
+    hint.push(T("至少选一个 —— 两个都不选就没东西可扫。"));
   }
   if (depth === 'deep') {
     // 深度档的两个大头(横幅、SNMP)都是直连目标的动作。只被动时它们跑不了,
     // 必须**在提交前**说清楚,否则用户会以为"深度扫描也没多出什么"。
     hint.push(
       active
-        ? '深度:预算放大,耗时取决于域名大小(外部工具占大头时差别会被摊薄);横幅与 SNMP 会按放大的上限跑。'
-        : '深度:只被动时它只放大解析与 IP 画像的额度;横幅与 SNMP 需要主动探测,这次会跳过。'
+        ? T("深度:预算放大,耗时取决于域名大小(外部工具占大头时差别会被摊薄);横幅与 SNMP 会按放大的上限跑。")
+        : T("深度:只被动时它只放大解析与 IP 画像的额度;横幅与 SNMP 需要主动探测,这次会跳过。")
     );
   }
-  $('depthHint').textContent = depth === 'deep' ? '预算放大' : '';
+  $('depthHint').textContent = depth === 'deep' ? T("预算放大") : '';
   $('modeHint').textContent = hint.join(' ');
 
   // Basic 没有主动阶段:勾了就一定会被升到 Pro(后端同样这么判)。
@@ -598,9 +721,9 @@ function syncModeDialog() {
   if (active && !planHasActive(state.plan)) {
     warn.hidden = false;
     warn.textContent =
-      `${state.plan} 计划不含主动探测,本次将按 Pro 执行` +
-      `(报告里会写明"计划由 ${state.plan} 升为 Pro")。` +
-      '想要完全按 Basic 跑,取消勾选「主动探测」。';
+      T("{0} 计划不含主动探测,本次将按 Pro 执行", [state.plan]) +
+      T("(报告里会写明\"计划由 {0} 升为 Pro\")。", [state.plan]) +
+      T("想要完全按 Basic 跑,取消勾选「主动探测」。");
   } else {
     warn.hidden = true;
     warn.textContent = '';
@@ -626,8 +749,8 @@ function openModeDialog(targets) {
 
   const label =
     targets.length > 1
-      ? `${targets.length} 个域名 · ${state.plan} 计划`
-      : `${targets[0]} · ${state.plan} 计划`;
+      ? T("{0} 个域名 · {1} 计划", [targets.length, state.plan])
+      : T("{0} · {1} 计划", [targets[0], state.plan]);
   $('modeTarget').textContent = label;
 
   syncModeDialog();
@@ -673,7 +796,7 @@ async function startScan() {
   const domains = batch ? parseDomains($('batchInput').value) : parseDomains($('domain').value);
 
   if (!domains.length) {
-    statusLine(batch ? '请至少输入一个域名' : '请输入要扫描的主域名', 'error');
+    statusLine(batch ? T("请至少输入一个域名") : T("请输入要扫描的主域名"), 'error');
     return;
   }
 
@@ -681,7 +804,7 @@ async function startScan() {
   // 免得把上一次的报告清空之后又没扫)。
   const choice = await openModeDialog(domains);
   if (!choice) {
-    statusLine('已取消', '');
+    statusLine(T("已取消"), '');
     return;
   }
   state.modes = { passive: choice.passive, active: choice.active };
@@ -692,7 +815,7 @@ async function startScan() {
   state.abort = new AbortController();
   $('goBtn').disabled = true;
   $('cancelBtn').hidden = false;
-  statusLine(batch ? `提交 ${domains.length} 个域名…` : '提交扫描…', 'loading');
+  statusLine(batch ? T("提交 {0} 个域名…", [domains.length]) : T("提交扫描…"), 'loading');
 
   try {
     if (batch) {
@@ -702,7 +825,7 @@ async function startScan() {
     }
   } catch (err) {
     if (err && err.name === 'AbortError') {
-      statusLine('已取消', '');
+      statusLine(T("已取消"), '');
     } else {
       statusLine(err && err.message ? err.message : String(err), 'error');
     }
@@ -720,12 +843,12 @@ async function runSingle(domain) {
     body: { domain, plan: state.plan, modes: state.modes, depth: state.depth },
     signal: state.abort.signal,
   });
-  if (!accepted || !accepted.job_id) throw new Error('服务端未返回 job_id');
+  if (!accepted || !accepted.job_id) throw new Error(T("服务端未返回 job_id"));
 
   if (accepted.status === 'completed') {
-    statusLine('缓存命中', 'ok');
+    statusLine(T("缓存命中"), 'ok');
   } else {
-    statusLine(`已创建任务 ${String(accepted.job_id).slice(0, 8)}…`, 'loading');
+    statusLine(T("已创建任务 {0}…", [String(accepted.job_id).slice(0, 8)]), 'loading');
   }
 
   const job = await pollJob(accepted.job_id);
@@ -738,59 +861,25 @@ async function runBatch(domains) {
     signal: state.abort.signal,
   });
   const jobs = (accepted && accepted.jobs) || [];
-  if (!jobs.length) throw new Error('服务端未返回任何 job');
+  if (!jobs.length) throw new Error(T("服务端未返回任何 job"));
 
   $('batchCard').hidden = false;
   state.batchRun = true;
-  const tableHost = $('batchBody');
-  tableHost.replaceChildren();
-  const modeText = modeLabel(state.modes);
-  $('batchHint').textContent =
-    `${jobs.length} 个域名 · ${accepted.plan} 计划` +
-    (modeText ? ` · ${modeText}` : '') +
-    // 批量模式下每行只显示域名与计数,不显示深度;整批共用同一档,所以写在标题上。
-    (state.depth === 'deep' ? ' · 深度' : '');
-
-  const rowState = jobs.map((job) => ({ job, status: 'queued', result: null }));
-  const { root, rowEls } = makeTable(
-    ['域名', '状态', '风险', '子域名', '存活', '操作'],
-    rowState.map((item) => [
-      { text: item.job.domain, cls: 'mono' },
-      pill('排队中', 'muted'),
-      '',
-      '',
-      '',
-      '',
-    ])
-  );
-  tableHost.append(root);
-
-  const repaint = (index) => {
-    const item = rowState[index];
-    const tr = rowEls[index];
-    const data = (item.result && item.result.result) || {};
-    const risk = data.risk;
-    const cells = [
-      { text: item.job.domain, cls: 'mono' },
-      pill(
-        item.status === 'completed' ? '完成' : item.status === 'failed' ? '失败' : '扫描中',
-        item.status === 'completed' ? 'ok' : item.status === 'failed' ? 'critical' : 'muted'
-      ),
-      risk ? pill(`${risk.risk_score} (${risk.grade})`, risk.risk_score > 45 ? 'critical' : risk.risk_score > 25 ? 'warning' : 'ok') : '',
-      data.total_found === undefined ? '' : fmtInt(data.total_found),
-      data.total_live === undefined ? '' : fmtInt(data.total_live),
-      item.status === 'completed'
-        ? buttonNode('查看', () => renderJob(item.result))
-        : item.status === 'failed'
-          ? el('span', 'mono', (item.result && item.result.error) || '失败')
-          : el('span', 'count', '…'),
-    ];
-    tr.replaceChildren();
-    cells.forEach((cell) => tr.append(toCell(cell)));
+  // 整批的状态留一份在 state.batch 上:切换语言时只靠这份数据重画表格,
+  // 不去重新提交扫描。局部闭包里的 rowState 做不到这一点(2.1.0)。
+  state.batch = {
+    plan: accepted.plan,
+    modes: state.modes,
+    depth: state.depth,
+    jobs,
+    rows: jobs.map((job) => ({ job, status: 'queued', result: null })),
+    rowEls: [],
   };
+  renderBatchTable();
 
   await Promise.all(
     jobs.map(async (job, index) => {
+      const rowState = state.batch.rows;
       try {
         const done = await pollJob(job.job_id);
         rowState[index].status = done.status;
@@ -799,12 +888,65 @@ async function runBatch(domains) {
         rowState[index].status = 'failed';
         rowState[index].result = { status: 'failed', error: err && err.message ? err.message : String(err) };
       }
-      repaint(index);
+      repaintBatchRow(index);
     })
   );
 
-  const ok = rowState.filter((r) => r.status === 'completed').length;
-  statusLine(`批量完成：${ok} / ${jobs.length} 成功`, ok === jobs.length ? 'ok' : 'error');
+  const ok = state.batch.rows.filter((r) => r.status === 'completed').length;
+  statusLine(T("批量完成：{0} / {1} 成功", [ok, jobs.length]), ok === jobs.length ? 'ok' : 'error');
+}
+
+/** 重画一行批量结果。单元格里的标签都在调用时取 T(...),所以会跟随当前语言。 */
+function repaintBatchRow(index) {
+  const batch = state.batch;
+  if (!batch || !batch.rowEls[index]) return;
+  const item = batch.rows[index];
+  const data = (item.result && item.result.result) || {};
+  const risk = data.risk;
+  const cells = [
+    { text: item.job.domain, cls: 'mono' },
+    pill(
+      item.status === 'completed' ? T("完成") : item.status === 'failed' ? T("失败") : T("扫描中"),
+      item.status === 'completed' ? 'ok' : item.status === 'failed' ? 'critical' : 'muted'
+    ),
+    risk ? pill(`${risk.risk_score} (${risk.grade})`, risk.risk_score > 45 ? 'critical' : risk.risk_score > 25 ? 'warning' : 'ok') : '',
+    data.total_found === undefined ? '' : fmtInt(data.total_found),
+    data.total_live === undefined ? '' : fmtInt(data.total_live),
+    item.status === 'completed'
+      ? buttonNode(T("查看"), () => renderJob(item.result))
+      : item.status === 'failed'
+        ? el('span', 'mono', (item.result && item.result.error) || T("失败"))
+        : el('span', 'count', '…'),
+  ];
+  const tr = batch.rowEls[index];
+  tr.replaceChildren();
+  cells.forEach((cell) => tr.append(toCell(cell)));
+}
+
+/** 用当前语言重建整张批量表(初次提交、切换语言都走这里)。 */
+function renderBatchTable() {
+  const batch = state.batch;
+  if (!batch) return;
+  const modeText = modeLabel(batch.modes);
+  // 批量模式下每行只显示域名与计数,不显示深度;整批共用同一档,所以写在标题上。
+  $('batchHint').textContent =
+    T("{0} 个域名 · {1} 计划", [batch.jobs.length, batch.plan]) +
+    (modeText ? ` · ${modeText}` : '') +
+    (batch.depth === 'deep' ? T(" · 深度") : '');
+  const table = makeTable(
+    [T("域名"), T("状态"), T("风险"), T("子域名"), T("存活"), T("操作")],
+    batch.rows.map((item) => [
+      { text: item.job.domain, cls: 'mono' },
+      pill(T("排队中"), 'muted'),
+      '',
+      '',
+      '',
+      '',
+    ])
+  );
+  $('batchBody').replaceChildren(table.root);
+  batch.rowEls = table.rowEls;
+  batch.rows.forEach((_, index) => repaintBatchRow(index));
 }
 
 function buttonNode(label, onClick) {
@@ -828,22 +970,22 @@ async function pollJob(jobId) {
     } catch (err) {
       // 404 = job 已过期(后端只保留有限时间),给出可执行的提示而不是"HTTP 404"
       if (err && /not found|expired/i.test(err.message)) {
-        throw new Error('任务不存在或已过期(结果只保留有限时间),请重新扫描');
+        throw new Error(T("任务不存在或已过期(结果只保留有限时间),请重新扫描"));
       }
       throw err;
     }
 
     if (job.status === 'completed') return job;
-    if (job.status === 'failed') throw new Error('扫描失败：' + (job.error || '未知错误'));
+    if (job.status === 'failed') throw new Error(T("扫描失败：") + (job.error || T("未知错误")));
 
-    statusLine(`扫描中… ${job.status}（已等待 ${Math.round((i * POLL_INTERVAL_MS) / 1000)}s）`, 'loading');
+    statusLine(T("扫描中… {0}（已等待 {1}s）", [job.status, Math.round((i * POLL_INTERVAL_MS) / 1000)]), 'loading');
     await sleep(POLL_INTERVAL_MS);
   }
   // 上限到了但任务还在跑:后台没有"总墙钟上限",Ultra + 外部工具跑半小时是正常的。
   // 所以这里不能只说"超时了" —— 必须把 job_id 交出去,用户才能回来接着看。
   // 以前这句只有"请稍后重试或查看后端日志",等于让人从头再扫一次(还会白打上游)。
   throw new Error(
-    `等待超时：任务仍在后台运行（job_id ${jobId}）。稍后可访问 /scan/${jobId} 查看结果,不必重新扫描`,
+    T("等待超时：任务仍在后台运行（job_id {0}）。稍后可访问 /scan/{1} 查看结果,不必重新扫描", [jobId, jobId]),
   );
 }
 
@@ -853,8 +995,24 @@ async function pollJob(jobId) {
 // 而不是硬写一个"被动 + 主动":猜错方向比不显示更糟(会让人以为没发过包)。
 function modeLabel(modes) {
   if (!modes || (modes.passive === undefined && modes.active === undefined)) return '';
-  if (modes.passive && modes.active) return '被动 + 主动';
-  return modes.passive ? '仅被动' : '仅主动';
+  if (modes.passive && modes.active) return T("被动 + 主动");
+  return modes.passive ? T("仅被动") : T("仅主动");
+}
+
+/**
+ * 历史记录的 plan 是后端 `_plan_display` 拼出来的 "Basic（仅被动 · 深度）"。
+ * 它是数据字段、又混着中文后缀;切换语言时不重新拉历史,所以在这里按后缀翻。
+ */
+function historyPlanLabel(plan) {
+  const text = String(plan || '');
+  if (state.lang !== 'en') return text;
+  return text
+    .replace('（', ' (')
+    .replace('）', ')')
+    .replace(/仅被动/g, 'passive only')
+    .replace(/仅主动/g, 'active only')
+    .replace(/深度/g, 'deep')
+    .replace(/ · /g, ', ');
 }
 
 function renderJob(job) {
@@ -868,9 +1026,9 @@ function renderJob(job) {
   // 单域名扫描时必须把空白的批量卡藏起来 —— 否则页面底部会挂一个空容器。
   $('batchCard').hidden = !state.batchRun;
   const label = modeLabel(job.modes);
-  const upgraded = job.plan_requested ? `（由 ${job.plan_requested} 升级）` : '';
+  const upgraded = job.plan_requested ? T("（由 {0} 升级）", [job.plan_requested]) : '';
   // 深度写进标题行(1.1.10):它是"这一轮跑多狠",和计划/探测方式同一层级的事实。
-  const deepLabel = job.depth === 'deep' ? ' · 深度' : '';
+  const deepLabel = job.depth === 'deep' ? T(" · 深度") : '';
   $('headline').textContent =
     `${job.domain} · ${job.plan}${upgraded}` +
     (label ? ` · ${label}` : '') +
@@ -881,7 +1039,7 @@ function renderJob(job) {
   renderBadges(job, data);
   buildTabs();
 
-  statusLine(job.from_cache ? '完成（来自缓存）' : `完成 · ${job.elapsed_ms || 0} ms`, 'ok');
+  statusLine(job.from_cache ? T("完成（来自缓存）") : T("完成 · {0} ms", [job.elapsed_ms || 0]), 'ok');
 
   if ($('wantDiff').checked) loadDiff(job.job_id);
   if ($('wantHistory').checked) loadHistory(job.domain);
@@ -893,8 +1051,8 @@ function renderMetrics(job, data) {
 
   const add = (label, value, sub, kind) => host.append(metricNode(label, value, sub, kind));
 
-  add('子域名', fmtInt(data.total_found), '去重 FQDN');
-  add('IP 资产', fmtInt(data.total_assets), '测绘元数据');
+  add(T("子域名"), fmtInt(data.total_found), T("去重 FQDN"));
+  add(T("IP 资产"), fmtInt(data.total_assets), T("测绘元数据"));
 
   if (data.total_live !== undefined) {
     // 三种"0 个存活"原因完全不同,不能让同一个数字背三个意思(1.1.7):
@@ -902,32 +1060,32 @@ function renderMetrics(job, data) {
     //   探了但被 cap 截断              → "已截断"
     //   全探完了,确实没有活的          → "HTTP 探活"
     const skipped = /active probing skipped/i.test(String(data.probe_note || ''));
-    let sub = 'HTTP 探活';
+    let sub = T("HTTP 探活");
     let kind = 'good';
     if (skipped) {
-      sub = '未探活';
+      sub = T("未探活");
       kind = '';
     } else if (data.probe_complete === false) {
-      sub = '已截断';
+      sub = T("已截断");
     }
-    add('存活主机', fmtInt(data.total_live), sub, kind);
+    add(T("存活主机"), fmtInt(data.total_live), sub, kind);
   }
 
   if (data.takeover) {
     const n = data.takeover.vulnerable_count || 0;
-    add('可接管', fmtInt(n), 'High 置信度', n > 0 ? 'alert' : 'good');
+    add(T("可接管"), fmtInt(n), T("High 置信度"), n > 0 ? 'alert' : 'good');
   }
 
   if (data.email_audit) {
     // 主域可伪造也要算进来:只数子域会出现"徽章 0 / 详情页主域可被伪造"的自相矛盾
     const primarySpoof = data.email_audit.primary && data.email_audit.primary.is_spoofable ? 1 : 0;
     const n = (data.email_audit.spoofable_subdomains || 0) + primarySpoof;
-    add('可伪造邮件域', fmtInt(n), primarySpoof ? '含主域' : '子域', n > 0 ? 'warn' : 'good');
+    add(T("可伪造邮件域"), fmtInt(n), primarySpoof ? T("含主域") : T("子域"), n > 0 ? 'warn' : 'good');
   }
 
   if (data.risk) {
     const score = data.risk.risk_score || 0;
-    add('风险分', `${score}`, `等级 ${data.risk.grade || '-'}`,
+    add(T("风险分"), `${score}`, T("等级 {0}", [data.risk.grade || '-']),
       score > 45 ? 'alert' : score > 25 ? 'warn' : 'good');
   }
 }
@@ -936,13 +1094,13 @@ function renderBadges(job, data) {
   const host = $('badges');
   host.replaceChildren();
 
-  if (job.from_cache) host.append(el('span', 'badge ok', '结果来自缓存'));
-  if (job.degraded) host.append(el('span', 'badge warn', '骨干数据源降级：结果可能不完整'));
+  if (job.from_cache) host.append(el('span', 'badge ok', T("结果来自缓存")));
+  if (job.degraded) host.append(el('span', 'badge warn', T("骨干数据源降级：结果可能不完整")));
   // 深度角标(1.1.10)与缓存角标并列:深度档的缓存命中要同时说两件事 ——
   // "这份是深度档的" 和 "它不是这次新算的"。少一个都会被误读。
   if (job.depth === 'deep') {
-    const badge = el('span', 'badge info', '深度扫描');
-    badge.title = '本次按深度档执行:解析 / IP 画像 / 横幅 / SNMP 的预算已放大';
+    const badge = el('span', 'badge info', T("深度扫描"));
+    badge.title = T("本次按深度档执行:解析 / IP 画像 / 横幅 / SNMP 的预算已放大");
     host.append(badge);
   }
   if (job.elapsed_ms !== undefined && job.elapsed_ms !== null) {
@@ -954,9 +1112,9 @@ function renderBadges(job, data) {
     if (c.warning) host.append(el('span', 'badge warn', `Warning × ${fmtInt(c.warning)}`));
     if (c.info) host.append(el('span', 'badge info', `Info × ${fmtInt(c.info)}`));
   }
-  if (data.dns && data.dns.soa) host.append(el('span', 'badge', 'DNS 已解析'));
+  if (data.dns && data.dns.soa) host.append(el('span', 'badge', T("DNS 已解析")));
   if (job.saved_path) {
-    const badge = el('span', 'badge ok', '结果已落盘');
+    const badge = el('span', 'badge ok', T("结果已落盘"));
     badge.title = job.saved_path;
     host.append(badge);
   }
@@ -967,47 +1125,47 @@ function renderBadges(job, data) {
 function buildTabs() {
   const job = state.job;
   const data = job.result || {};
-  const tabs = [{ id: 'overview', label: '概览', build: () => panelOverview(job, data) }];
+  const tabs = [{ id: 'overview', label: T("概览"), build: () => panelOverview(job, data) }];
 
   if ((data.subdomains || []).length) {
-    tabs.push({ id: 'subdomains', label: '子域名', count: data.subdomains.length, build: () => panelSubdomains(data) });
+    tabs.push({ id: 'subdomains', label: T("子域名"), count: data.subdomains.length, build: () => panelSubdomains(data) });
   }
   if ((data.live_assets || []).length) {
-    tabs.push({ id: 'live', label: '存活资产', count: data.live_assets.length, build: () => panelLive(data) });
+    tabs.push({ id: 'live', label: T("存活资产"), count: data.live_assets.length, build: () => panelLive(data) });
   }
   // 资产清单紧跟存活资产:两者回答同一个问题(哪些机器活着),但清单是"按主机"把
   // 名字 / IP / 端口 / HTTP / 型号并成一行之后的版本。深度层被关掉时这一页也要出现 ——
   // 直接把入口藏起来的话,用户只会以为功能没做,而不是"这次被关掉了"。
   tabs.push({
     id: 'inventory',
-    label: '资产清单',
+    label: T("资产清单"),
     count: data.inventory ? data.inventory.total : undefined,
     build: () => panelInventory(data),
   });
   if (data.dns) tabs.push({ id: 'dns', label: 'DNS', build: () => panelDns(data.dns) });
-  if (data.email_audit) tabs.push({ id: 'email', label: '邮件审计', build: () => panelEmail(data.email_audit) });
+  if (data.email_audit) tabs.push({ id: 'email', label: T("邮件审计"), build: () => panelEmail(data.email_audit) });
   if (data.takeover) {
     tabs.push({
       id: 'takeover',
-      label: '接管',
+      label: T("接管"),
       count: (data.takeover.findings || []).length,
       build: () => panelTakeover(data.takeover),
     });
   }
   const hasIntel = (data.live_assets || []).some((a) => a.tls || a.security);
-  if (hasIntel) tabs.push({ id: 'web', label: '证书与响应头', build: () => panelWeb(data) });
+  if (hasIntel) tabs.push({ id: 'web', label: T("证书与响应头"), build: () => panelWeb(data) });
   // 外部工具总账：只有真的启用了适配层才会出现（1.0 时代的旧结果没有这个字段）
   if (data.enrichment && (data.enrichment.sources || []).length) {
     tabs.push({
       id: 'enrichment',
-      label: '外部工具',
+      label: T("外部工具"),
       count: data.enrichment.subdomains_added || undefined,
       build: () => panelEnrichment(data.enrichment),
     });
   }
-  if ((job.sources || []).length) tabs.push({ id: 'sources', label: '数据源', build: () => panelSources(job) });
-  tabs.push({ id: 'diff', label: '对比', build: () => panelDiff() });
-  tabs.push({ id: 'raw', label: '原始 JSON', build: () => panelRaw(job) });
+  if ((job.sources || []).length) tabs.push({ id: 'sources', label: T("数据源"), build: () => panelSources(job) });
+  tabs.push({ id: 'diff', label: T("对比"), build: () => panelDiff() });
+  tabs.push({ id: 'raw', label: T("原始 JSON"), build: () => panelRaw(job) });
 
   const tabBar = $('tabs');
   const panels = $('panels');
@@ -1060,7 +1218,7 @@ function whoisSourceLabel(source) {
   const text = String(source || '');
   if (text.indexOf('rdap') === 0) return 'RDAP';
   if (text.indexOf('whois') === 0) return 'WHOIS';
-  if (!text || text === 'none') return '未取得（RDAP 与 WHOIS 都没给出）';
+  if (!text || text === 'none') return T("未取得（RDAP 与 WHOIS 都没给出）");
   return text;
 }
 
@@ -1072,26 +1230,26 @@ function whoisSourceLabel(source) {
  */
 function whoisLine(whois) {
   const wrap = el('span');
-  const head = [`注册商 ${whois.registrar || '未提供'}`, `到期 ${whois.expires || '未知'}`];
+  const head = [T("注册商 {0}", [whois.registrar || T("未提供")]), T("到期 {0}", [whois.expires || T("未知")])];
   wrap.append(document.createTextNode(head.join(' · ')));
 
   const days = whois.expires_in_days;
   if (typeof days === 'number' && Number.isFinite(days)) {
     wrap.append(document.createTextNode(' · '));
     if (days < 0) {
-      wrap.append(el('span', 'inv-danger', `已过期 ${fmtInt(Math.abs(days))} 天`));
+      wrap.append(el('span', 'inv-danger', T("已过期 {0} 天", [fmtInt(Math.abs(days))])));
     } else if (days <= 30) {
       // 30 天是有依据的提醒线:自动续费失败通常就是在这一个月里才被发现的,
       // 而多数注册商在到期后还会短暂进入赎回期。
-      wrap.append(el('span', 'inv-warn', `还剩 ${fmtInt(days)} 天`));
+      wrap.append(el('span', 'inv-warn', T("还剩 {0} 天", [fmtInt(days)])));
     } else {
-      wrap.append(document.createTextNode(`还剩 ${fmtInt(days)} 天`));
+      wrap.append(document.createTextNode(T("还剩 {0} 天", [fmtInt(days)])));
     }
   } else if (whois.expires) {
-    wrap.append(el('span', 'inv-muted', ' · 距到期天数未知'));
+    wrap.append(el('span', 'inv-muted', T(" · 距到期天数未知")));
   }
 
-  const from = el('span', 'inv-muted', ` · 数据来自 ${whoisSourceLabel(whois.source)}`);
+  const from = el('span', 'inv-muted', T(" · 数据来自 {0}", [whoisSourceLabel(whois.source)]));
   from.title = whois.source || 'unknown';
   wrap.append(from);
   if (whois.error) wrap.append(el('span', 'inv-danger', ` · ${whois.error}`));
@@ -1109,13 +1267,13 @@ function panelOverview(job, data) {
     const grid = el('div', 'metrics narrow');
     grid.append(
       metricNode(
-        '资产清单',
+        T("资产清单"),
         fmtInt(inv.total),
         // 2.0:总数里含着通配名。只说"识别到型号 N 台"会让人以为分母都是真机器,
         // 所以分母旁必须点出有多少个名字其实是通配噪音。
         inv.wildcard
-          ? `已识别型号 ${fmtInt(inv.devices_identified)} 台 · 其中 ${fmtInt(inv.wildcard)} 个名字是通配噪音`
-          : `已识别型号 ${fmtInt(inv.devices_identified)} 台`,
+          ? T("已识别型号 {0} 台 · 其中 {1} 个名字是通配噪音", [fmtInt(inv.devices_identified), fmtInt(inv.wildcard)])
+          : T("已识别型号 {0} 台", [fmtInt(inv.devices_identified)]),
         inv.devices_identified ? 'good' : ''
       )
     );
@@ -1127,42 +1285,42 @@ function panelOverview(job, data) {
   // whois 为 null 是"本轮没查"(schema 里与"查了没有信息"严格区分),旧版结果里则
   // 根本没这个键 —— 两种情况都不能画成"没有注册信息"。
   if (data.whois) {
-    box.append(el('h2', null, '域名注册'));
-    box.append(kv([['注册商 / 到期', whoisLine(data.whois)]]));
+    box.append(el('h2', null, T("域名注册")));
+    box.append(kv([[T("注册商 / 到期"), whoisLine(data.whois)]]));
   } else if (data.whois === null) {
-    box.append(el('h2', null, '域名注册'));
+    box.append(el('h2', null, T("域名注册")));
     box.append(
-      kv([['注册商 / 到期', el('span', 'inv-muted', '本轮未查询（数据来自 RDAP / WHOIS）')]])
+      kv([[T("注册商 / 到期"), el('span', 'inv-muted', T("本轮未查询（数据来自 RDAP / WHOIS）"))]])
     );
   }
 
   const risk = data.risk;
   if (risk && (risk.items || []).length) {
-    box.append(el('h2', null, '风险清单'));
+    box.append(el('h2', null, T("风险清单")));
     box.append(
       searchableTable(
-        ['严重度', '代码', '命中', '示例主体'],
+        [T("严重度"), T("代码"), T("命中"), T("示例主体")],
         risk.items.map((item) => [
           pill(item.severity, sevKind(item.severity)),
           { text: item.code, cls: 'mono' },
           fmtInt(item.count),
           { text: item.subject || '-', cls: 'mono', title: item.message },
         ]),
-        { placeholder: '过滤风险项…', empty: '没有风险项' }
+        { placeholder: T("过滤风险项…"), empty: T("没有风险项") }
       )
     );
   } else {
-    box.append(el('div', 'empty', '未发现需要跟进的风险项'));
+    box.append(el('div', 'empty', T("未发现需要跟进的风险项")));
   }
 
   // 覆盖率说明:被截断的地方必须显式说出来,不能假装全覆盖
   const notes = [
-    ['探活覆盖', data.probe_note],
-    ['邮件审计覆盖', data.email_audit && data.email_audit.audit_note],
-    ['接管检测覆盖', data.takeover && data.takeover.takeover_note],
+    [T("探活覆盖"), data.probe_note],
+    [T("邮件审计覆盖"), data.email_audit && data.email_audit.audit_note],
+    [T("接管检测覆盖"), data.takeover && data.takeover.takeover_note],
   ].filter((pair) => pair[1]);
   if (notes.length) {
-    box.append(el('h2', null, '覆盖范围'));
+    box.append(el('h2', null, T("覆盖范围")));
     const dl = el('dl', 'kv');
     notes.forEach(([label, note]) => {
       dl.append(el('dt', null, label));
@@ -1173,48 +1331,48 @@ function panelOverview(job, data) {
 
   if (data.email_audit && data.email_audit.primary) {
     const primary = data.email_audit.primary;
-    box.append(el('h2', null, '邮件伪造（主域）'));
+    box.append(el('h2', null, T("邮件伪造（主域）")));
     box.append(
       kv([
-        ['风险等级', pill(primary.risk_level, sevKind(primary.risk_level))],
-        ['可被伪造', primary.is_spoofable ? '是' : '否'],
-        ['DMARC 策略', primary.dmarc_policy || '无'],
-        ['SPF', primary.spf_record || '无'],
-        ['DMARC', primary.dmarc_record || '无'],
+        [T("风险等级"), pill(primary.risk_level, sevKind(primary.risk_level))],
+        [T("可被伪造"), primary.is_spoofable ? T("是") : T("否")],
+        [T("DMARC 策略"), primary.dmarc_policy || T("无")],
+        ['SPF', primary.spf_record || T("无")],
+        ['DMARC', primary.dmarc_record || T("无")],
       ])
     );
     if ((primary.findings || []).length) box.append(findingList(primary.findings));
   }
 
   if (state.history && state.history.length) {
-    box.append(el('h2', null, '历史扫描'));
+    box.append(el('h2', null, T("历史扫描")));
     box.append(
       makeTable(
-        ['时间', '计划', '风险分', '子域名', '存活', '数据'],
+        [T("时间"), T("计划"), T("风险分"), T("子域名"), T("存活"), T("数据")],
         state.history.map((row) => [
           { text: row.finished_at, cls: 'mono' },
-          row.plan,
+          historyPlanLabel(row.plan),
           pill(String(row.risk_score), row.risk_score > 45 ? 'critical' : row.risk_score > 25 ? 'warning' : 'ok'),
           fmtInt(row.total_found),
           fmtInt(row.total_live),
-          row.degraded ? pill('降级', 'warning') : pill('完整', 'ok'),
+          row.degraded ? pill(T("降级"), 'warning') : pill(T("完整"), 'ok'),
         ])
       ).root
     );
   }
 
-  box.append(el('h2', null, '元信息'));
+  box.append(el('h2', null, T("元信息")));
   box.append(
     kv([
-      ['任务 ID', job.job_id],
-      ['域名', job.domain],
-      ['计划', job.plan],
-      ['请求的计划', job.plan_requested || job.plan],
-      ['探测方式', modeLabel(job.modes) || '被动 + 主动(旧版结果)'],
-      ['创建时间', job.created_at],
-      ['完成时间', job.finished_at || '-'],
-      ['耗时', job.elapsed_ms === null || job.elapsed_ms === undefined ? '-' : `${job.elapsed_ms} ms`],
-      ['落盘路径', job.saved_path || '-'],
+      [T("任务 ID"), job.job_id],
+      [T("域名"), job.domain],
+      [T("计划"), job.plan],
+      [T("请求的计划"), job.plan_requested || job.plan],
+      [T("探测方式"), modeLabel(job.modes) || T("被动 + 主动(旧版结果)")],
+      [T("创建时间"), job.created_at],
+      [T("完成时间"), job.finished_at || '-'],
+      [T("耗时"), job.elapsed_ms === null || job.elapsed_ms === undefined ? '-' : `${job.elapsed_ms} ms`],
+      [T("落盘路径"), job.saved_path || '-'],
     ])
   );
 
@@ -1225,18 +1383,18 @@ function panelSubdomains(data) {
   const box = el('div');
   const list = data.subdomains || [];
   const rows = list.map((host) => [{ text: host, cls: 'mono' }]);
-  const copy = buttonNode('复制全部', async () => {
+  const copy = buttonNode(T("复制全部"), async () => {
     try {
       await navigator.clipboard.writeText(list.join('\n'));
-      toast(`已复制 ${list.length} 个域名`);
+      toast(T("已复制 {0} 个域名", [list.length]));
     } catch (_) {
-      toast('复制失败：浏览器拒绝了剪贴板访问');
+      toast(T("复制失败：浏览器拒绝了剪贴板访问"));
     }
   });
   box.append(
-    searchableTable(['子域名'], rows, {
-      placeholder: '过滤子域名…',
-      empty: '没有发现子域名',
+    searchableTable([T("子域名")], rows, {
+      placeholder: T("过滤子域名…"),
+      empty: T("没有发现子域名"),
     })
   );
   box.insertBefore(copy, box.firstChild);
@@ -1250,20 +1408,20 @@ function tlsObtained(tls) {
 }
 
 function tlsVerdict(tls) {
-  if (!tlsObtained(tls)) return pill('未取到', 'muted');
-  return tls.verified ? pill('通过', 'ok') : pill('失败', 'critical');
+  if (!tlsObtained(tls)) return pill(T("未取到"), 'muted');
+  return tls.verified ? pill(T("通过"), 'ok') : pill(T("失败"), 'critical');
 }
 
 function tlsCell(tls) {
   if (!tls) return { text: '-', cls: 'nowrap' };
   if (!tlsObtained(tls)) {
-    return { text: '未取到', cls: 'nowrap', title: tls.error || 'handshake failed' };
+    return { text: T("未取到"), cls: 'nowrap', title: tls.error || 'handshake failed' };
   }
   if (tls.error && !tls.verified) {
-    return { text: '验证失败', cls: 'nowrap', title: tls.verification_error || tls.error };
+    return { text: T("验证失败"), cls: 'nowrap', title: tls.verification_error || tls.error };
   }
-  if (tls.expired) return { text: '已过期', cls: 'nowrap', title: tls.not_after || '' };
-  if (tls.expiring_soon) return { text: `${tls.days_left}d`, cls: 'nowrap', title: '即将过期' };
+  if (tls.expired) return { text: T("已过期"), cls: 'nowrap', title: tls.not_after || '' };
+  if (tls.expiring_soon) return { text: `${tls.days_left}d`, cls: 'nowrap', title: T("即将过期") };
   const days = tls.days_left === null || tls.days_left === undefined ? '?' : `${tls.days_left}d`;
   return { text: days, cls: 'nowrap', title: tls.issuer || '' };
 }
@@ -1295,9 +1453,9 @@ function panelLive(data) {
   });
   box.append(
     searchableTable(
-      ['URL', '状态', '标题', 'Server', '技术栈', '设备', '证书', '安全头'],
+      ['URL', T("状态"), T("标题"), 'Server', T("技术栈"), T("设备"), T("证书"), T("安全头")],
       rows,
-      { placeholder: '过滤 URL / 标题 / Server / 技术栈 / 型号…', empty: '没有存活资产' }
+      { placeholder: T("过滤 URL / 标题 / Server / 技术栈 / 型号…"), empty: T("没有存活资产") }
     )
   );
   return box;
@@ -1317,6 +1475,8 @@ function panelLive(data) {
  * 这是这份清单最容易撒的两个谎,所以 schema 宁可把状态做成字符串也不用 bool。
  */
 const HOST_STATUS = {
+  // 这里存中文原文,不在这里调用 T():对象在模块加载时就创建了,提前翻译会把
+  // 第一次选择的语言永久冻住,切换语言后状态列的 pill 仍然停在旧语言。
   resolved: ['已解析', 'ok', '本轮解析到 A/AAAA'],
   unresolved: ['未解析', 'warning', '解析过了，但没有 A/AAAA 记录'],
   nxdomain: ['不存在', 'muted', 'DNS 明确返回 NXDOMAIN'],
@@ -1330,8 +1490,8 @@ const HOST_STATUS = {
 
 function hostStatusPill(status) {
   const spec = HOST_STATUS[status] || [status || '未知', 'muted', ''];
-  const node = pill(spec[0], spec[1]);
-  if (spec[2]) node.title = spec[2];
+  const node = pill(T(spec[0]), spec[1]);
+  if (spec[2]) node.title = T(spec[2]);
   return node;
 }
 
@@ -1355,7 +1515,7 @@ const CATEGORY_LABELS = {
 
 function categoryLabel(category) {
   if (!category) return '-';
-  return CATEGORY_LABELS[category] || category;
+  return T(CATEGORY_LABELS[category] || category);
 }
 
 /**
@@ -1363,11 +1523,11 @@ function categoryLabel(category) {
  * 置信度放第一行 —— 它是读者决定要不要相信这条结论的唯一依据。
  */
 function deviceTitle(device) {
-  const lines = [`置信度 ${device.confidence || 'unknown'}`];
-  if (device.category) lines.push(`类别 ${categoryLabel(device.category)}`);
-  if (device.os) lines.push(`系统 ${device.os}`);
+  const lines = [T("置信度 {0}", [device.confidence || 'unknown'])];
+  if (device.category) lines.push(T("类别 {0}", [categoryLabel(device.category)]));
+  if (device.os) lines.push(T("系统 {0}", [device.os]));
   const evidence = Array.isArray(device.evidence) ? device.evidence : [];
-  evidence.forEach((line) => lines.push(`证据 ${line}`));
+  evidence.forEach((line) => lines.push(T("证据 {0}", [line])));
   return lines.join('\n');
 }
 
@@ -1380,13 +1540,16 @@ function deviceTitle(device) {
  */
 function deviceCell(device, note) {
   if (!device || (!device.vendor && !device.model)) {
-    const text = note || '未识别';
-    return { text, cls: 'inv-note', title: note || '没有足够证据识别型号' };
+    // 后端写的是中文原因(也有少数英文原因);T() 对认识的中文原因给出英文,
+    // 不认识的原文返回 —— 不会把一句解释变成空白。
+    const noteText = note ? T(note) : '';
+    const text = noteText || T("未识别");
+    return { text, cls: 'inv-note', title: noteText || T("没有足够证据识别型号") };
   }
-  const name = [device.vendor, device.model].filter(Boolean).join(' ');
+  const name = [device.vendor ? T(device.vendor) : '', device.model].filter(Boolean).join(' ');
   // 云 / CDN 的边缘节点也走 device(category=cdn),但它不是"这台机器的型号" ——
   // 不加说明的话,"Cloudflare" 会被读成"原站装的是 Cloudflare 设备"。
-  const text = device.category === 'cdn' ? `${name}（CDN 边缘）` : name;
+  const text = device.category === 'cdn' ? T("{0}（CDN 边缘）", [name]) : name;
   const cls =
     device.confidence === 'high' ? 'dev-high' : device.confidence === 'medium' ? 'dev-medium' : 'dev-low';
   return { text, cls, title: deviceTitle(device) };
@@ -1425,8 +1588,8 @@ function httpTooltip(http) {
   if (http.server) lines.push(`Server: ${http.server}`);
   if (http.powered_by) lines.push(`X-Powered-By: ${http.powered_by}`);
   if (http.content_type) lines.push(`Content-Type: ${http.content_type}`);
-  if (http.grade) lines.push(`安全头等级: ${http.grade}`);
-  if (http.redirect_to) lines.push(`跳转 → ${http.redirect_to}`);
+  if (http.grade) lines.push(T("安全头等级: {0}", [http.grade]));
+  if (http.redirect_to) lines.push(T("跳转 → {0}", [http.redirect_to]));
   return lines.join('\n');
 }
 
@@ -1469,13 +1632,14 @@ function ipCard(data, asset, ip) {
   if (!intel) {
     card.append(
       head,
-      el('div', 'inv-muted', '本次结果没有带这个 IP 的画像（ASN / 网段 / 云厂商 / PTR 都没返回）。')
+      el('div', 'inv-muted', T("本次结果没有带这个 IP 的画像（ASN / 网段 / 云厂商 / PTR 都没返回）。"))
     );
     return card;
   }
   // 云厂商单独做成 pill 放标题行:在 ASM 里它不是顺带信息,而是"你看到的这台机器
   // 可能不是原站"的告示 —— 它会改变上面"存活 1 个"该怎么读。
-  if (intel.cloud) head.append(pill(intel.cloud, 'info'));
+  const cloudLabel = intel.cloud ? T(intel.cloud) : '';
+  if (cloudLabel) head.append(pill(cloudLabel, 'info'));
   card.append(head);
 
   const ptr = Array.isArray(intel.ptr) ? intel.ptr : [];
@@ -1488,17 +1652,17 @@ function ipCard(data, asset, ip) {
 
   const pairs = [
     ['ASN', [intel.asn, intel.asn_name].filter(Boolean).join(' · ')],
-    ['网段', intel.netblock],
-    ['国家 / 注册局', [intel.country, intel.registry].filter(Boolean).join(' · ')],
-    ['云厂商', intel.cloud],
+    [T("网段"), intel.netblock],
+    [T("国家 / 注册局"), [intel.country, intel.registry].filter(Boolean).join(' · ')],
+    [T("云厂商"), cloudLabel],
     ['PTR', ptr.join(' / ')],
     // 措辞必须写明"第三方观测":这些端口不是我们扫到的,拿来当结论会误导。
-    ['第三方端口', ports.length ? `${ports.join(', ')}（Shodan 观测，非本次扫描）` : null],
+    [T("第三方端口"), ports.length ? T("{0}（Shodan 观测，非本次扫描）", [ports.join(', ')]) : null],
     ['CPE', cpes.join(', ')],
-    ['CVE 候选', vulns.length ? `${vulns.join(', ')}（未验证）` : null],
-    ['标签', tags.join(', ')],
-    ['来源', sources.join(', ')],
-    ['失败', errors.join('; ')],
+    [T("CVE 候选"), vulns.length ? T("{0}（未验证）", [vulns.join(', ')]) : null],
+    [T("标签"), tags.join(', ')],
+    [T("来源"), sources.join(', ')],
+    [T("失败"), errors.join('; ')],
   ];
   if (hasValue(pairs)) card.append(kv(pairs));
   return card;
@@ -1530,9 +1694,9 @@ function inventoryDetail(data, asset) {
     const wrap = el('div');
     ips.forEach((ip) => wrap.append(ipCard(data, row, ip)));
     if (cname.length) wrap.append(kv([['CNAME', cname.join(' → ')]]));
-    section('IP 画像', wrap);
+    section(T("IP 画像"), wrap);
   } else {
-    box.append(el('div', 'inv-muted', '没有解析到 IP：这一行只有名字本身的情报。'));
+    box.append(el('div', 'inv-muted', T("没有解析到 IP：这一行只有名字本身的情报。")));
   }
 
   // ---- 泛解析(2.0) ----
@@ -1541,33 +1705,35 @@ function inventoryDetail(data, asset) {
   const wc = row.wildcard || null;
   if (wc) {
     const matched = {
-      ip: 'IP 与随机样本完全一致',
-      cname: 'CNAME 目标一致（CDN 通配每次返回不同边缘 IP，只能靠别名认）',
-      'subnet+ttl': '网段与 TTL 都与随机样本一致',
+      ip: T("IP 与随机样本完全一致"),
+      cname: T("CNAME 目标一致（CDN 通配每次返回不同边缘 IP，只能靠别名认）"),
+      'subnet+ttl': T("网段与 TTL 都与随机样本一致"),
     };
     const evidence = {
-      ct: '证书透明度日志见过这个名字（强证据）',
-      multi: '多个聚合源见过，但它们会互相抄，不算证书证据',
-      single: '只有单个源见过',
-      none: '没有来源记录（适配器 / DNS 记忆库补入）',
+      ct: T("证书透明度日志见过这个名字（强证据）"),
+      multi: T("多个聚合源见过，但它们会互相抄，不算证书证据"),
+      single: T("只有单个源见过"),
+      none: T("没有来源记录（适配器 / DNS 记忆库补入）"),
     };
     const rate =
       typeof wc.hit_rate === 'number'
-        ? `${Math.round(wc.hit_rate * 100)}%（${fmtInt(wc.samples)} 个随机标签）`
+        ? T("{0}%（{1} 个随机标签）", [Math.round(wc.hit_rate * 100), fmtInt(wc.samples)])
         : null;
     const pairs = [
-      ['通配记录', wc.label],
-      ['所在 zone', wc.zone],
-      ['命中方式', matched[wc.matched_by] || wc.matched_by],
-      ['样本命中率', rate],
-      ['样本 IP', (wc.ips || []).join(', ')],
-      ['证据', evidence[wc.evidence] || wc.evidence],
-      ['处置', wc.kept ? '按真名保留（有证书证据，仍算资产）' : '降级为通配：不算资产、不探测'],
+      [T("通配记录"), wc.label],
+      [T("所在 zone"), wc.zone],
+      [T("命中方式"), matched[wc.matched_by] || wc.matched_by],
+      [T("样本命中率"), rate],
+      [T("样本 IP"), (wc.ips || []).join(', ')],
+      [T("证据"), evidence[wc.evidence] || wc.evidence],
+      [T("处置"), wc.kept ? T("按真名保留（有证书证据，仍算资产）") : T("降级为通配：不算资产、不探测")],
     ];
     const wrap = el('div');
     if (hasValue(pairs)) wrap.append(kv(pairs));
-    if (wc.note) wrap.append(el('div', 'inv-muted', wc.note));
-    section('泛解析', wrap);
+    // wc.note 是后端拼好的中文说明(带具体 label);英文模式下上面的字段已完整
+    // 表达同一事实,不再把整句中文混进英文详情。中文模式保留原文的细微措辞。
+    if (wc.note && state.lang !== 'en') wrap.append(el('div', 'inv-muted', wc.note));
+    section(T("泛解析"), wrap);
   }
 
   // ---- 服务横幅 ----
@@ -1583,34 +1749,34 @@ function inventoryDetail(data, asset) {
       if (svc.banner) li.append(el('span', 'inv-muted', ` — ${svc.banner}`));
       ul.append(li);
     });
-    section('服务横幅', ul);
+    section(T("服务横幅"), ul);
   }
 
   // ---- 证书 ----
   if (row.tls) {
     const tls = row.tls;
     const pairs = [
-      ['验证', tlsVerdict(tls)],
-      ['主体', tls.subject],
-      ['签发者', tls.issuer],
-      ['到期', tls.not_after],
-      ['剩余', tls.days_left === undefined || tls.days_left === null ? null : `${tls.days_left} 天`],
-      ['版本', tls.tls_version],
-      ['错误', tls.verification_error || tls.error],
+      [T("验证"), tlsVerdict(tls)],
+      [T("主体"), tls.subject],
+      [T("签发者"), tls.issuer],
+      [T("到期"), tls.not_after],
+      [T("剩余"), tls.days_left === undefined || tls.days_left === null ? null : T("{0} 天", [tls.days_left])],
+      [T("版本"), tls.tls_version],
+      [T("错误"), tls.verification_error || tls.error],
     ];
-    if (hasValue(pairs)) section('证书', kv(pairs));
+    if (hasValue(pairs)) section(T("证书"), kv(pairs));
   }
 
   // ---- 型号证据 ----
   const device = row.device;
   if (device) {
     const pairs = [
-      ['厂商', device.vendor],
-      ['型号', device.model],
-      ['类别', categoryLabel(device.category)],
-      ['系统', device.os],
-      ['置信度', device.confidence],
-      ['说明', device.category === 'cdn' ? 'CDN / 云厂商边缘节点，不是原站设备' : null],
+      [T("厂商"), device.vendor],
+      [T("型号"), device.model],
+      [T("类别"), categoryLabel(device.category)],
+      [T("系统"), device.os],
+      [T("置信度"), device.confidence],
+      [T("说明"), device.category === 'cdn' ? T("CDN / 云厂商边缘节点，不是原站设备") : null],
     ];
     const wrap = el('div');
     if (hasValue(pairs)) wrap.append(kv(pairs));
@@ -1622,11 +1788,11 @@ function inventoryDetail(data, asset) {
     } else {
       // 按 schema,没有 evidence 就不该存在这个结论。真遇到就把话说出来,
       // 而不是画一张看起来有依据的表。
-      wrap.append(el('div', 'inv-muted', '这条结论没有附证据。'));
+      wrap.append(el('div', 'inv-muted', T("这条结论没有附证据。")));
     }
-    section('型号证据', wrap);
+    section(T("型号证据"), wrap);
   } else if (row.device_note) {
-    section('型号', el('div', 'inv-muted', row.device_note));
+    section(T("型号"), el('div', 'inv-muted', row.device_note));
   }
 
   // ---- 端口 / 角色 / 来源 / HTTP ----
@@ -1639,17 +1805,17 @@ function inventoryDetail(data, asset) {
   const statusCode =
     http && http.status_code !== undefined && http.status_code !== null ? `${http.status_code} ` : '';
   const info = [
-    ['端口', ports.length ? ports.join(', ') : null],
-    ['角色', roles.length ? roles.join('、') : null],
-    ['来源', sources.length ? sources.join(', ') : null],
+    [T("端口"), ports.length ? ports.join(', ') : null],
+    [T("角色"), roles.length ? roles.join('、') : null],
+    [T("来源"), sources.length ? sources.join(', ') : null],
     ['HTTP', http ? `${statusCode}${http.url || ''}`.trim() : null],
     ['Server', http ? http.server : null],
     ['X-Powered-By', http ? http.powered_by : null],
-    ['技术栈', tech.length ? tech.join(', ') : null],
-    ['安全头', http ? gradePill(http.grade) : null],
-    ['风险标记', flags.length ? flags.join(', ') : null],
+    [T("技术栈"), tech.length ? tech.join(', ') : null],
+    [T("安全头"), http ? gradePill(http.grade) : null],
+    [T("风险标记"), flags.length ? flags.join(', ') : null],
   ];
-  if (hasValue(info)) section('端口 / 角色 / 来源', kv(info));
+  if (hasValue(info)) section(T("端口 / 角色 / 来源"), kv(info));
 
   // 上面每一块都是"有就画",所以走到底时至少已经有 IP 那一句 —— 不需要再兜一句话,
   // 兜了也永远不会显示。
@@ -1665,7 +1831,7 @@ function panelInventory(data) {
   // 等于告诉用户这个域干干净净 —— 所以这里只给一句话,并指到还能用的两页。
   if (!inv) {
     box.append(
-      el('div', 'empty', '深度情报已关闭（DEEP_SCAN_ENABLED=false），请用「子域名」「存活资产」两页。')
+      el('div', 'empty', T("深度情报已关闭（DEEP_SCAN_ENABLED=false），请用「子域名」「存活资产」两页。"))
     );
     return box;
   }
@@ -1679,24 +1845,24 @@ function panelInventory(data) {
   // 和 4000 个解析到 IP,是完全不同的两份资产。所以每块下面都要有一行解释。
   const grid = el('div', 'metrics');
   grid.append(
-    metricNode('主机总数', fmtInt(total), '子域发现去重后的主机'),
-    metricNode('解析到 IP', fmtInt(resolved), `占 ${ratio}`, resolved ? 'good' : ''),
+    metricNode(T("主机总数"), fmtInt(total), T("子域发现去重后的主机")),
+    metricNode(T("解析到 IP"), fmtInt(resolved), T("占 {0}", [ratio]), resolved ? 'good' : ''),
     metricNode(
-      '识别到型号',
+      T("识别到型号"),
       fmtInt(inv.devices_identified),
-      '含厂商或型号（纯 CDN 不算）',
+      T("含厂商或型号（纯 CDN 不算）"),
       inv.devices_identified ? 'good' : ''
     ),
-    metricNode('CDN 隐藏', fmtInt(inv.cdn_hosts), '原站不在看到的 IP 上', inv.cdn_hosts ? 'warn' : ''),
+    metricNode(T("CDN 隐藏"), fmtInt(inv.cdn_hosts), T("原站不在看到的 IP 上"), inv.cdn_hosts ? 'warn' : ''),
     // 2.0:这一格是"清单虚高多少"的直接答案。它和「未查」必须分开:
     // 未查是"我们没查",通配是"查了,但这个名字代表不了资产"。
     metricNode(
-      '通配剔除',
+      T("通配剔除"),
       fmtInt(inv.wildcard),
-      inv.wildcard_kept ? `另有 ${fmtInt(inv.wildcard_kept)} 台有证书证据，按真名保留` : '名字由通配区合成',
+      inv.wildcard_kept ? T("另有 {0} 台有证书证据，按真名保留", [fmtInt(inv.wildcard_kept)]) : T("名字由通配区合成"),
       inv.wildcard ? 'warn' : ''
     ),
-    metricNode('未查', fmtInt(inv.unchecked), '预算 / 配额用尽', inv.unchecked ? 'warn' : '')
+    metricNode(T("未查"), fmtInt(inv.unchecked), T("预算 / 配额用尽"), inv.unchecked ? 'warn' : '')
   );
   box.append(grid);
 
@@ -1705,13 +1871,13 @@ function panelInventory(data) {
   const zones = Array.isArray(inv.wildcard_zones) ? inv.wildcard_zones : [];
   if (zones.length) {
     const wrap = el('div', 'inv-note-line');
-    wrap.append(el('strong', null, '泛解析'));
+    wrap.append(el('strong', null, T("泛解析")));
     const items = zones.map((zone) => {
       const z = zone || {};
       const rate =
         typeof z.hit_rate === 'number' ? `${Math.round(z.hit_rate * 100)}%` : '-';
-      const kept = Number(z.kept) ? `，其中 ${fmtInt(z.kept)} 台按真名保留` : '';
-      return `${z.label || '?'}（命中 ${fmtInt(z.hosts)} 台，随机标签命中率 ${rate}${kept}）`;
+      const kept = Number(z.kept) ? T("，其中 {0} 台按真名保留", [fmtInt(z.kept)]) : '';
+      return T("{0}（命中 {1} 台，随机标签命中率 {2}{3}）", [z.label || '?', fmtInt(z.hosts), rate, kept]);
     });
     wrap.append(document.createTextNode(` ${items.join('；')}。`));
     box.append(wrap);
@@ -1721,10 +1887,10 @@ function panelInventory(data) {
   // "扫到的就这么多"。
   if (inv.truncated) {
     const line = el('div', 'inv-note-line');
-    line.append(el('strong', null, '已截断'));
+    line.append(el('strong', null, T("已截断")));
     line.append(
       document.createTextNode(
-        ` 只显示情报最丰富的 ${fmtInt(assets.length)} / ${fmtInt(total)} 行（受 INVENTORY_MAX_ROWS 限制）。`
+        T(" 只显示情报最丰富的 {0} / {1} 行（受 INVENTORY_MAX_ROWS 限制）。", [fmtInt(assets.length), fmtInt(total)])
       )
     );
     box.append(line);
@@ -1734,15 +1900,15 @@ function panelInventory(data) {
   if (inv.note) box.append(el('div', 'inv-note-line mono', inv.note));
 
   const headers = [
-    '主机',
-    '状态',
+    T("主机"),
+    T("状态"),
     'IP',
-    '端口',
-    '设备型号',
-    '类别',
-    { label: '标题 / Server', cls: 'nowrap' },
-    '角色',
-    '来源',
+    T("端口"),
+    T("设备型号"),
+    T("类别"),
+    { label: T("标题 / Server"), cls: 'nowrap' },
+    T("角色"),
+    T("来源"),
   ];
   const cells = assets.map((asset) => {
     const row = asset || {};
@@ -1776,8 +1942,8 @@ function panelInventory(data) {
 
   box.append(
     searchableTable(headers, cells, {
-      placeholder: '过滤主机 / IP / 型号 / 角色 / 来源…',
-      empty: '清单里没有主机',
+      placeholder: T("过滤主机 / IP / 型号 / 角色 / 来源…"),
+      empty: T("清单里没有主机"),
       // 详情在这一个闭包里把"单元格下标 → 原始资产对象"配对好,不再传第二个等长的
       // 数据数组:那种数组一旦错位,展开的就是另一台主机的画像,而界面上完全看不出来。
       detail: (_cells, index) => inventoryDetail(data, assets[index]),
@@ -1800,21 +1966,21 @@ function panelInventory(data) {
  */
 function describeScope(scope) {
   const modeNames = {
-    consent: '逐次确认',
-    allowlist: '仅授权域',
-    off: '已关闭',
-    any: '不检查目标',
+    consent: T("逐次确认"),
+    allowlist: T("仅授权域"),
+    off: T("已关闭"),
+    any: T("不检查目标"),
   };
   const mode = modeNames[scope.mode] || scope.mode || '-';
-  if (scope.mode === 'any') return `${mode} · 不检查目标归属`;
-  if (scope.mode === 'off') return `${mode} · 主动扫描被策略关闭`;
+  if (scope.mode === 'any') return T("{0} · 不检查目标归属", [mode]);
+  if (scope.mode === 'off') return T("{0} · 主动扫描被策略关闭", [mode]);
   if (scope.mode === 'consent') {
     // 不能说"已授权/未授权":consent 模式下目标层面没有这两个状态,
     // 这一轮到底打没打包要看"探活覆盖"那一行。
-    return `${mode} · 不校验域名清单，由本次勾选决定`;
+    return T("{0} · 不校验域名清单，由本次勾选决定", [mode]);
   }
-  if (scope.authorized) return `${mode} · ${scope.target || '-'} 已授权，允许主动扫描`;
-  return `${mode} · ${scope.target || '-'} 未授权，只做被动`;
+  if (scope.authorized) return T("{0} · {1} 已授权，允许主动扫描", [mode, scope.target || '-']);
+  return T("{0} · {1} 未授权，只做被动", [mode, scope.target || '-']);
 }
 
 /**
@@ -1828,35 +1994,35 @@ function describeScope(scope) {
 function panelEnrichment(enrichment) {
   const box = el('div');
   const routeNames = {
-    passive: '被动（第三方数据源 + DNS，不打目标的机器）',
-    both: '被动 + 主动（会直连目标主机）',
-    active: '仅主动',
-    none: '已关闭',
+    passive: T("被动（第三方数据源 + DNS，不打目标的机器）"),
+    both: T("被动 + 主动（会直连目标主机）"),
+    active: T("仅主动"),
+    none: T("已关闭"),
   };
   const rows = [
-    ['路线', routeNames[enrichment.route] || enrichment.route || '-'],
+    [T("路线"), routeNames[enrichment.route] || enrichment.route || '-'],
     [
-      '被动 DNS 记忆',
+      T("被动 DNS 记忆"),
       enrichment.dns_memory
-        ? `已知 ${fmtInt(enrichment.dns_memory.total_known)} · 补回 ${fmtInt(enrichment.dns_memory.recalled)} · 首次出现 ${fmtInt(enrichment.dns_memory.new_hosts)}`
-        : '未启用',
+        ? T("已知 {0} · 补回 {1} · 首次出现 {2}", [fmtInt(enrichment.dns_memory.total_known), fmtInt(enrichment.dns_memory.recalled), fmtInt(enrichment.dns_memory.new_hosts)])
+        : T("未启用"),
     ],
   ];
   // 主动授权:报告里最该被一眼看到的一行。它决定"这次有没有包打到目标主机上",
   // 是转发/存档这份报告的人唯一能核对的授权证据。
   const scope = enrichment.active_scope;
   if (scope) {
-    rows.splice(1, 0, ['主动授权', describeScope(scope)]);
+    rows.splice(1, 0, [T("主动授权"), describeScope(scope)]);
     // 有效期单独一行:光说"哪些域被放行"不够,"放到什么时候"才是长期授权时最会出事的那一半。
     const detail = scope.allowlist_detail || [];
     const dated = detail.filter((item) => item.indexOf(':') > 0);
-    if (dated.length) rows.splice(2, 0, ['授权有效期', dated.slice(0, 6).join(' · ')]);
+    if (dated.length) rows.splice(2, 0, [T("授权有效期"), dated.slice(0, 6).join(' · ')]);
   }
   box.append(kv(rows));
   if (scope && (scope.mode === 'any' || (scope.mode === 'allowlist' && !scope.authorized))) {
     box.append(el('div', 'empty', scope.mode === 'any'
-      ? '授权策略为 any：不检查目标归属。仅在你已获得书面授权时使用。'
-      : `目标 ${scope.target || '-'} 不在授权范围内，本次只做了被动测绘（没有任何主动请求打到目标）。`));
+      ? T("授权策略为 any：不检查目标归属。仅在你已获得书面授权时使用。")
+      : T("目标 {0} 不在授权范围内，本次只做了被动测绘（没有任何主动请求打到目标）。", [scope.target || '-'])));
   }
   // 过期与被丢弃的条目必须显式出现:它们都是"配置里看得见、实际不生效"的状态。
   // 不点名的话,用户只会得出"我明明配了却不生效"这个结论,然后去把 scope 改成 any。
@@ -1864,26 +2030,26 @@ function panelEnrichment(enrichment) {
     const expired = scope.expired || [];
     const rejected = scope.rejected || [];
     if (expired.length) {
-      box.append(el('div', 'empty', `已过期、不再放行 ${expired.length} 条：${expired.slice(0, 6).join(' · ')}`));
+      box.append(el('div', 'empty', T("已过期、不再放行 {0} 条：{1}", [expired.length, expired.slice(0, 6).join(' · ')])));
     }
     if (rejected.length) {
       box.append(
         el(
           'div',
           'empty',
-          `无法解析、已忽略 ${rejected.length} 条（等于没授权）：${rejected.slice(0, 6).join(' · ')}`
+          T("无法解析、已忽略 {0} 条（等于没授权）：{1}", [rejected.length, rejected.slice(0, 6).join(' · ')])
         )
       );
     }
   }
 
   const stats = [
-    ['新增子域', enrichment.subdomains_added],
-    ['新增 IP', enrichment.assets_added],
-    ['存活端点', enrichment.endpoints_added],
-    ['历史 URL', enrichment.urls_found],
-    ['邮箱', enrichment.emails_found],
-    ['带指纹主机', enrichment.tech_hosts],
+    [T("新增子域"), enrichment.subdomains_added],
+    [T("新增 IP"), enrichment.assets_added],
+    [T("存活端点"), enrichment.endpoints_added],
+    [T("历史 URL"), enrichment.urls_found],
+    [T("邮箱"), enrichment.emails_found],
+    [T("带指纹主机"), enrichment.tech_hosts],
   ].filter((pair) => pair[1]);
   if (stats.length) {
     const wrap = el('div', 'chips');
@@ -1897,21 +2063,19 @@ function panelEnrichment(enrichment) {
   // 单独一块并明确写"存在 != 冒用",否则这张表会被读成"7 个被冒用的账号"。
   const identity = enrichment.identity;
   if (identity && (identity.usernames || []).length) {
-    box.append(el('h2', null, '品牌 / 身份面'));
+    box.append(el('h2', null, T("品牌 / 身份面")));
     box.append(
       el(
         'div',
         'empty',
-        `检查的用户名：${identity.usernames.join('、')} · 平台 ${
-          identity.sites_checked || '全部'
-        } · 命中 ${fmtInt((identity.accounts || []).length)}`
+        T("检查的用户名：{0} · 平台 {1} · 命中 {2}", [identity.usernames.join('、'), identity.sites_checked || T("全部"), fmtInt((identity.accounts || []).length)])
       )
     );
     const accounts = identity.accounts || [];
     if (accounts.length) {
       box.append(
         searchableTable(
-          ['用户名', '平台', '主页'],
+          [T("用户名"), T("平台"), T("主页")],
           accounts.map((row) => [
             { text: row.username || '-', cls: 'mono' },
             { text: row.platform || '-', cls: 'nowrap' },
@@ -1919,7 +2083,7 @@ function panelEnrichment(enrichment) {
               ? { text: row.url, cls: 'mono' }
               : { text: '-', cls: 'mono' },
           ]),
-          { placeholder: '过滤平台 / 用户名…', empty: '没有命中' }
+          { placeholder: T("过滤平台 / 用户名…"), empty: T("没有命中") }
         )
       );
     }
@@ -1930,31 +2094,31 @@ function panelEnrichment(enrichment) {
         // 中文界面就写中文。`identity.note` 是给 JSON / 导出报告用的英文原话,
         // 这里不直接渲染它 —— 一整段英文出现在中文报告里,读者会跳过,
         // 而这条恰是整份报告里唯一"必须读"的免责说明。
-        '命中只说明这个用户名在该平台存在，不代表被人冒用。Sherlock 有假阳性（个别平台对任意用户名都返回存在），请打开主页确认归属。'
+        T("命中只说明这个用户名在该平台存在，不代表被人冒用。Sherlock 有假阳性（个别平台对任意用户名都返回存在），请打开主页确认归属。")
       )
     );
   }
 
   const sources = enrichment.sources || [];
   if (!sources.length) {
-    box.append(el('div', 'empty', '本次没有调用任何外部工具（未安装 / 未启用 / 当前计划不使用）。'));
+    box.append(el('div', 'empty', T("本次没有调用任何外部工具（未安装 / 未启用 / 当前计划不使用）。")));
     return box;
   }
 
-  box.append(el('h2', null, '工具状态'));
+  box.append(el('h2', null, T("工具状态")));
   box.append(
     searchableTable(
-      ['工具', '能力', '路线', '状态', '条数', '耗时', '版本', '说明'],
+      [T("工具"), T("能力"), T("路线"), T("状态"), T("条数"), T("耗时"), T("版本"), T("说明")],
       sources.map((src) => {
         const status = src.ok
           ? pill('ok', 'ok')
           : src.skipped
-            ? pill('未参与', 'muted')
+            ? pill(T("未参与"), 'muted')
             : src.degraded
-              ? pill('降级', 'warning')
+              ? pill(T("降级"), 'warning')
               : // 跑了、退出码正常、这一轮没找到东西。不是失败:染成"降级"会让人
                 // 去重装一套完全正常的工具链。
-                pill('无产出', 'muted');
+                pill(T("无产出"), 'muted');
         return [
           { text: src.name, cls: 'mono' },
           { text: src.capability || '-', cls: 'nowrap' },
@@ -1966,7 +2130,7 @@ function panelEnrichment(enrichment) {
           { text: src.reason || (src.notes || []).join('; ') || '-', cls: 'mono' },
         ];
       }),
-      { placeholder: '过滤工具…', empty: '没有工具信息' }
+      { placeholder: T("过滤工具…"), empty: T("没有工具信息") }
     )
   );
   if (enrichment.degraded) {
@@ -1974,7 +2138,7 @@ function panelEnrichment(enrichment) {
       el(
         'div',
         'empty',
-        '有外部工具跑了但结果不可信（超时 / 崩溃 / 输出被截断）。结果仍可使用，但可能不完整。'
+        T("有外部工具跑了但结果不可信（超时 / 崩溃 / 输出被截断）。结果仍可使用，但可能不完整。")
       )
     );
   }
@@ -1993,7 +2157,7 @@ async function loadAdapterBar() {
   }
   bar.replaceChildren();
   if (!info || !info.enabled) {
-    bar.append(el('span', 'muted', '外部工具适配层：已关闭'));
+    bar.append(el('span', 'muted', T("外部工具适配层：已关闭")));
     return;
   }
   const ready = info.available_count || 0;
@@ -2001,7 +2165,7 @@ async function loadAdapterBar() {
   const label = el(
     'span',
     ready ? 'adapter-ok' : 'muted',
-    `外部工具：${fmtInt(ready)}/${fmtInt(enabled)} 就绪（共 ${fmtInt(info.count)} 个适配器）`
+    T("外部工具：{0}/{1} 就绪（共 {2} 个适配器）", [fmtInt(ready), fmtInt(enabled), fmtInt(info.count)])
   );
   bar.append(label);
   const scope = info.active_scope || {};
@@ -2009,13 +2173,13 @@ async function loadAdapterBar() {
   // 而实际上"扫的时候勾一下"就够。三种模式各说各的话。
   const scopeText =
     scope.mode === 'consent'
-      ? '主动：每次扫描自己选（不校验域名清单）'
+      ? T("主动：每次扫描自己选（不校验域名清单）")
       : scope.mode === 'any'
-        ? '主动授权 any（不检查目标）'
+        ? T("主动授权 any（不检查目标）")
         : scope.mode === 'off'
-          ? '主动已关'
-          : `主动仅授权域 ${(scope.allowlist || []).length} 个`;
-  bar.append(el('span', 'muted', ` · 路线 ${info.route} · ${scopeText}`));
+          ? T("主动已关")
+          : T("主动仅授权域 {0} 个", [(scope.allowlist || []).length]);
+  bar.append(el('span', 'muted', T(" · 路线 {0} · {1}", [info.route, scopeText])));
 
   const passive = info.passive_sources || null;
   if (passive && passive.total) {
@@ -2023,14 +2187,14 @@ async function loadAdapterBar() {
       el(
         'span',
         'muted',
-        ` · 被动源 ${fmtInt(passive.selected)}/${fmtInt(passive.total)} 在用`
+        T(" · 被动源 {0}/{1} 在用", [fmtInt(passive.selected), fmtInt(passive.total)])
       )
     );
   }
 
   const missing = (info.adapters || []).filter((row) => row.enabled && !row.available);
   if (missing.length) {
-    const toggle = el('button', 'ghost small', '查看缺失的工具');
+    const toggle = el('button', 'ghost small', T("查看缺失的工具"));
     toggle.type = 'button';
     toggle.addEventListener('click', () => {
       const existing = bar.querySelector('.adapter-missing');
@@ -2060,14 +2224,14 @@ async function loadAdapterBar() {
  * 把 unknown 画成 unsigned 的颜色,一次解析器抽风就会被读成"这个域没做 DNSSEC"。
  */
 function dnssecPill(value) {
-  if (value === 'signed') return pill('已签名', 'ok');
-  if (value === 'unsigned') return pill('未签名', 'warning');
+  if (value === 'signed') return pill(T("已签名"), 'ok');
+  if (value === 'unsigned') return pill(T("未签名"), 'warning');
   if (value === 'unknown') {
-    const node = pill('未知', 'muted');
-    node.title = '父区 DS 查询失败或被拒（不是"未启用 DNSSEC"）';
+    const node = pill(T("未知"), 'muted');
+    node.title = T("父区 DS 查询失败或被拒（不是\"未启用 DNSSEC\"）");
     return node;
   }
-  return pill('未查', 'muted');
+  return pill(T("未查"), 'muted');
 }
 
 function panelDns(dns) {
@@ -2096,28 +2260,28 @@ function panelDns(dns) {
   const hasField = (key) => Object.prototype.hasOwnProperty.call(dns, key);
   box.append(
     kv([
-      ['解析状态', dns.resolved ? pill('已解析', 'ok') : pill('无 A/AAAA', 'critical')],
-      ['SPF', dns.has_spf ? pill('存在', 'ok') : pill('缺失', 'warning')],
-      ['DMARC', dns.has_dmarc ? pill('存在', 'ok') : pill('缺失', 'warning')],
-      ['CAA', (dns.caa || []).length ? pill('已限制签发', 'ok') : pill('未限制', 'warning')],
+      [T("解析状态"), dns.resolved ? pill(T("已解析"), 'ok') : pill(T("无 A/AAAA"), 'critical')],
+      ['SPF', dns.has_spf ? pill(T("存在"), 'ok') : pill(T("缺失"), 'warning')],
+      ['DMARC', dns.has_dmarc ? pill(T("存在"), 'ok') : pill(T("缺失"), 'warning')],
+      ['CAA', (dns.caa || []).length ? pill(T("已限制签发"), 'ok') : pill(T("未限制"), 'warning')],
       // RFC 7505:null MX(`0 .`)是"我明确不收邮件",与"压根没配 MX"是两回事
       [
-        '邮件接收',
+        T("邮件接收"),
         dns.null_mx
-          ? pill('Null MX · 声明不接收', 'ok')
+          ? pill(T("Null MX · 声明不接收"), 'ok')
           : (dns.mx || []).length
-            ? pill('有 MX', 'muted')
-            : pill('未配置 MX', 'warning'),
+            ? pill(T("有 MX"), 'muted')
+            : pill(T("未配置 MX"), 'warning'),
       ],
       // 邮件服务商与 DNS 托管商都是从本次已有的 MX / NS 记录里读出来的,
       // 没有多花一次查询 —— 它们回答的是"这家组织的 IT 栈长什么样"。
-      ['邮件服务商', hasField('mail_provider') ? dns.mail_provider || pill('未识别', 'muted') : null],
-      ['DNS 托管商', hasField('ns_provider') ? dns.ns_provider || pill('未识别', 'muted') : null],
+      [T("邮件服务商"), hasField('mail_provider') ? (dns.mail_provider ? T(dns.mail_provider) : pill(T("未识别"), 'muted')) : null],
+      [T("DNS 托管商"), hasField('ns_provider') ? (dns.ns_provider ? T(dns.ns_provider) : pill(T("未识别"), 'muted')) : null],
       ['DNSSEC', hasField('dnssec') ? dnssecPill(dns.dnssec) : null],
     ])
   );
-  box.append(el('h2', null, '记录'));
-  box.append(searchableTable(['类型', '值'], rows, { placeholder: '过滤记录…', empty: '没有记录' }));
+  box.append(el('h2', null, T("记录")));
+  box.append(searchableTable([T("类型"), T("值")], rows, { placeholder: T("过滤记录…"), empty: T("没有记录") }));
   return box;
 }
 
@@ -2127,34 +2291,34 @@ function panelEmail(report) {
 
   box.append(
     kv([
-      ['主域', report.primary ? primary.domain : '-'],
-      ['主域等级', pill(primary.risk_level || '-', sevKind(primary.risk_level))],
-      ['子域生效策略', report.subdomain_policy || '无（继承 p=）'],
-      ['发现子域', fmtInt(report.total_discovered)],
-      ['实际审计', fmtInt(report.total_subdomains_audited)],
-      ['可伪造子域', fmtInt(report.spoofable_subdomains)],
-      ['覆盖完整', report.audit_complete ? '是' : '否（已截断）'],
+      [T("主域"), report.primary ? primary.domain : '-'],
+      [T("主域等级"), pill(primary.risk_level || '-', sevKind(primary.risk_level))],
+      [T("子域生效策略"), report.subdomain_policy || T("无（继承 p=）")],
+      [T("发现子域"), fmtInt(report.total_discovered)],
+      [T("实际审计"), fmtInt(report.total_subdomains_audited)],
+      [T("可伪造子域"), fmtInt(report.spoofable_subdomains)],
+      [T("覆盖完整"), report.audit_complete ? T("是") : T("否（已截断）")],
     ])
   );
 
   if ((primary.findings || []).length) {
-    box.append(el('h2', null, '主域发现'));
+    box.append(el('h2', null, T("主域发现")));
     box.append(findingList(primary.findings));
   }
 
   const subs = report.subdomains || [];
-  box.append(el('h2', null, '子域审计'));
+  box.append(el('h2', null, T("子域审计")));
   box.append(
     searchableTable(
-      ['子域', '等级', '自有 SPF', '自有 MX', '发现'],
+      [T("子域"), T("等级"), T("自有 SPF"), T("自有 MX"), T("发现")],
       subs.map((sub) => [
         { text: sub.domain, cls: 'mono' },
         pill(sub.risk_level, sevKind(sub.risk_level)),
-        sub.has_own_spf ? '是' : '否',
-        sub.has_own_mx ? '是' : '否',
+        sub.has_own_spf ? T("是") : T("否"),
+        sub.has_own_mx ? T("是") : T("否"),
         { text: (sub.findings || []).map((f) => f.code).join(', ') || '-', cls: 'mono' },
       ]),
-      { placeholder: '过滤子域 / 等级 / code…', empty: '没有子域审计结果' }
+      { placeholder: T("过滤子域 / 等级 / code…"), empty: T("没有子域审计结果") }
     )
   );
   return box;
@@ -2164,10 +2328,10 @@ function panelTakeover(report) {
   const box = el('div');
   box.append(
     kv([
-      ['发现子域', fmtInt(report.total_discovered)],
-      ['实际检测', fmtInt(report.total_checked)],
-      ['可接管(High)', pill(String(report.vulnerable_count), report.vulnerable_count > 0 ? 'critical' : 'ok')],
-      ['覆盖完整', report.takeover_complete ? '是' : '否（已截断）'],
+      [T("发现子域"), fmtInt(report.total_discovered)],
+      [T("实际检测"), fmtInt(report.total_checked)],
+      [T("可接管(High)"), pill(String(report.vulnerable_count), report.vulnerable_count > 0 ? 'critical' : 'ok')],
+      [T("覆盖完整"), report.takeover_complete ? T("是") : T("否（已截断）")],
     ])
   );
 
@@ -2176,20 +2340,20 @@ function panelTakeover(report) {
     return String(a.domain).localeCompare(String(b.domain));
   });
 
-  box.append(el('h2', null, '检测结论'));
+  box.append(el('h2', null, T("检测结论")));
   box.append(
     searchableTable(
-      ['子域', '置信度', '托管商', '可接管', '状态码', 'CNAME 链', '依据'],
+      [T("子域"), T("置信度"), T("托管商"), T("可接管"), T("状态码"), T("CNAME 链"), T("依据")],
       findings.map((f) => [
         { text: f.domain, cls: 'mono' },
         pill(f.confidence, f.is_vulnerable ? 'critical' : 'warning'),
         f.matched_provider || '-',
-        f.is_vulnerable ? pill('是', 'critical') : pill('待复核', 'muted'),
+        f.is_vulnerable ? pill(T("是"), 'critical') : pill(T("待复核"), 'muted'),
         f.status_code === null || f.status_code === undefined ? '-' : f.status_code,
         { text: (f.cname_chain || []).join(' → ') || '-', cls: 'mono' },
         { text: f.evidence || '', title: f.evidence || '' },
       ]),
-      { placeholder: '过滤子域 / 托管商…', empty: '没有检测到接管信号' }
+      { placeholder: T("过滤子域 / 托管商…"), empty: T("没有检测到接管信号") }
     )
   );
   return box;
@@ -2199,10 +2363,10 @@ function panelWeb(data) {
   const box = el('div');
   const assets = (data.live_assets || []).filter((a) => a.tls || a.security);
 
-  box.append(el('h2', null, 'TLS 证书'));
+  box.append(el('h2', null, T("TLS 证书")));
   box.append(
     searchableTable(
-      ['主机', '验证', '主体', '签发者', '到期', '剩余', '版本', '备注'],
+      [T("主机"), T("验证"), T("主体"), T("签发者"), T("到期"), T("剩余"), T("版本"), T("备注")],
       assets
         .filter((a) => a.tls)
         .map((a) => {
@@ -2218,26 +2382,26 @@ function panelWeb(data) {
             { text: tls.verification_error || tls.error || '-', title: tls.verification_error || tls.error || '' },
           ];
         }),
-      { placeholder: '过滤主机 / 签发者…', empty: '没有 TLS 情报（可能未启用或全是 http）' }
+      { placeholder: T("过滤主机 / 签发者…"), empty: T("没有 TLS 情报（可能未启用或全是 http）") }
     )
   );
 
   const withSecurity = assets.filter((a) => a.security);
-  box.append(el('h2', null, '安全响应头'));
+  box.append(el('h2', null, T("安全响应头")));
   box.append(
     searchableTable(
-      ['主机', '等级', '分数', '缺失/错误项'],
+      [T("主机"), T("等级"), T("分数"), T("缺失/错误项")],
       withSecurity.map((a) => [
         { text: a.host || a.url, cls: 'mono' },
         pill(a.security.grade, a.security.score >= 75 ? 'ok' : a.security.score >= 60 ? 'warning' : 'critical'),
         String(a.security.score),
         {
-          text: (a.security.findings || []).map((f) => f.code).join(', ') || '无',
+          text: (a.security.findings || []).map((f) => f.code).join(', ') || T("无"),
           cls: 'mono',
           title: (a.security.findings || []).map((f) => `${f.code}: ${f.message}`).join('\n'),
         },
       ]),
-      { placeholder: '过滤主机 / code…', empty: '没有响应头评估' }
+      { placeholder: T("过滤主机 / code…"), empty: T("没有响应头评估") }
     )
   );
   return box;
@@ -2248,7 +2412,7 @@ function panelSources(job) {
   const sources = job.sources || [];
   box.append(
     searchableTable(
-      ['数据源', '状态', '条数', '备注'],
+      [T("数据源"), T("状态"), T("条数"), T("备注")],
       sources.map((src) => [
         { text: src.name, cls: 'mono' },
         // 三态:ok / 跳过 / 失败。"跳过"=这一轮没发请求(没配 key 或在 429 冷却),
@@ -2256,12 +2420,12 @@ function panelSources(job) {
         src.ok
           ? pill('ok', 'ok')
           : src.skipped
-            ? pill('跳过', 'warning')
-            : pill('失败', 'critical'),
+            ? pill(T("跳过"), 'warning')
+            : pill(T("失败"), 'critical'),
         fmtInt(src.count),
         { text: src.detail || '-', cls: 'mono' },
       ]),
-      { placeholder: '过滤数据源…', empty: '没有数据源信息' }
+      { placeholder: T("过滤数据源…"), empty: T("没有数据源信息") }
     )
   );
   if (job.degraded) {
@@ -2269,7 +2433,7 @@ function panelSources(job) {
       el(
         'div',
         'empty',
-        '骨干数据源全部失败：本次结果可能不完整。稍后重试通常会恢复（缓存里会保留旧快照）。'
+        T("骨干数据源全部失败：本次结果可能不完整。稍后重试通常会恢复（缓存里会保留旧快照）。")
       )
     );
   }
@@ -2279,12 +2443,12 @@ function panelSources(job) {
 function panelDiff() {
   const box = el('div');
   if (state.diff === undefined) {
-    box.append(el('div', 'empty', '正在获取对比结果…'));
+    box.append(el('div', 'empty', T("正在获取对比结果…")));
     return box;
   }
   const diff = state.diff;
   if (!diff) {
-    box.append(el('div', 'empty', '没有历史基线（该域名第一次扫描，或历史功能未启用）'));
+    box.append(el('div', 'empty', T("没有历史基线（该域名第一次扫描，或历史功能未启用）")));
     return box;
   }
   if (diff.baseline) {
@@ -2292,7 +2456,7 @@ function panelDiff() {
       el(
         'div',
         'empty',
-        '没有可比的历史扫描。这是该域名的第一个基线快照 —— 下一次扫描后这里会显示新增/消失的资产。'
+        T("没有可比的历史扫描。这是该域名的第一个基线快照 —— 下一次扫描后这里会显示新增/消失的资产。")
       )
     );
     return box;
@@ -2300,8 +2464,8 @@ function panelDiff() {
 
   box.append(
     kv([
-      ['对比对象', diff.compared_to_job_id || '-'],
-      ['上次时间', diff.compared_at || '-'],
+      [T("对比对象"), diff.compared_to_job_id || '-'],
+      [T("上次时间"), diff.compared_at || '-'],
     ])
   );
 
@@ -2312,22 +2476,22 @@ function panelDiff() {
     head.append(document.createTextNode(title), el('span', 'n', fmtInt((items || []).length)));
     cellEl.append(head);
     if (!items || !items.length) {
-      cellEl.append(el('div', 'count', '无变化'));
+      cellEl.append(el('div', 'count', T("无变化")));
     } else {
       const ul = el('ul');
       items.slice(0, 100).forEach((item) => ul.append(el('li', kind, item)));
       cellEl.append(ul);
-      if (items.length > 100) cellEl.append(el('div', 'count', `… 其余 ${items.length - 100} 条见导出`));
+      if (items.length > 100) cellEl.append(el('div', 'count', T("… 其余 {0} 条见导出", [items.length - 100])));
     }
     grid.append(cellEl);
   };
 
-  block('新增子域名', diff.new_subdomains, 'add');
-  block('消失子域名', diff.removed_subdomains, 'del');
-  block('新上线 URL', diff.new_live_urls, 'add');
-  block('不再存活', diff.removed_live_urls, 'del');
-  block('新接管信号', diff.new_takeover_domains, 'add');
-  block('新增 IP', diff.new_ip_assets, 'add');
+  block(T("新增子域名"), diff.new_subdomains, 'add');
+  block(T("消失子域名"), diff.removed_subdomains, 'del');
+  block(T("新上线 URL"), diff.new_live_urls, 'add');
+  block(T("不再存活"), diff.removed_live_urls, 'del');
+  block(T("新接管信号"), diff.new_takeover_domains, 'add');
+  block(T("新增 IP"), diff.new_ip_assets, 'add');
   box.append(grid);
 
   // 旧版本写的基线没有证据强度。这时"消失"那一栏分不清真消失与源侧抖动 ——
@@ -2337,7 +2501,7 @@ function panelDiff() {
       el(
         'div',
         'empty',
-        '上次的快照是旧版本写的（没有证据强度），这次的「消失」无法区分真消失与源侧抖动。'
+        T("上次的快照是旧版本写的（没有证据强度），这次的「消失」无法区分真消失与源侧抖动。")
       )
     );
   }
@@ -2349,7 +2513,7 @@ function panelDiff() {
       el(
         'div',
         'empty',
-        '紧邻的上一次扫描是降级跑（骨干源失败），已跳过；本次基线取自更早的一次健康扫描。'
+        T("紧邻的上一次扫描是降级跑（骨干源失败），已跳过；本次基线取自更早的一次健康扫描。")
       )
     );
   }
@@ -2364,7 +2528,7 @@ function panelDiff() {
     const weakBox = el('div', 'diff-box weak');
     const head = el('h3');
     head.append(
-      document.createTextNode('单源证据（不计入资产变化）'),
+      document.createTextNode(T("单源证据（不计入资产变化）")),
       el('span', 'n', fmtInt(weakNew.length + weakGone.length))
     );
     weakBox.append(head);
@@ -2372,8 +2536,8 @@ function panelDiff() {
       el(
         'div',
         'count',
-        '这些子域只有一个数据源看到过，别的源跑成功了却没见到它。' +
-          '多半是源侧抖动，不是资产真的出现或消失 —— 所以不算进上面的新增/消失。'
+        T("这些子域只有一个数据源看到过，别的源跑成功了却没见到它。") +
+          T("多半是源侧抖动，不是资产真的出现或消失 —— 所以不算进上面的新增/消失。")
       )
     );
     const mk = (title, items, kind) => {
@@ -2383,11 +2547,11 @@ function panelDiff() {
       items.slice(0, 40).forEach((item) => ul.append(el('li', kind, item)));
       weakBox.append(h, ul);
       if (items.length > 40) {
-        weakBox.append(el('div', 'count', `… 其余 ${items.length - 40} 条见导出`));
+        weakBox.append(el('div', 'count', T("… 其余 {0} 条见导出", [items.length - 40])));
       }
     };
-    mk('单源新增', weakNew, 'add');
-    mk('单源消失', weakGone, 'del');
+    mk(T("单源新增"), weakNew, 'add');
+    mk(T("单源消失"), weakGone, 'del');
     box.append(weakBox);
   }
   return box;
@@ -2432,14 +2596,15 @@ function refreshTabIfActive(tabId, build) {
 
 async function downloadExport(format) {
   if (!state.job) return;
-  const url = `/scan/${encodeURIComponent(state.job.job_id)}/export?format=${format}`;
+  // 当前界面语言随导出请求走:同一份结果,在英文界面点 Markdown 应拿到英文报告。
+  const url = `/scan/${encodeURIComponent(state.job.job_id)}/export?format=${format}&lang=${encodeURIComponent(state.lang)}`;
   const headers = {};
   const key = apiKey();
   if (key) headers['X-API-Key'] = key;
   try {
     const res = await fetch(url, { headers });
     if (!res.ok) {
-      toast(`导出失败（HTTP ${res.status}）`);
+      toast(T("导出失败（HTTP {0}）", [res.status]));
       return;
     }
     const blob = await res.blob();
@@ -2452,9 +2617,9 @@ async function downloadExport(format) {
     anchor.click();
     anchor.remove();
     setTimeout(() => URL.revokeObjectURL(anchor.href), 5000);
-    toast(`已导出 ${format.toUpperCase()}`);
+    toast(T("已导出 {0}", [format.toUpperCase()]));
   } catch (err) {
-    toast('导出失败：' + (err && err.message ? err.message : String(err)));
+    toast(T("导出失败：") + (err && err.message ? err.message : String(err)));
   }
 }
 
@@ -2467,6 +2632,7 @@ function resetResults() {
   state.tabNodes = null;
   state.activeTab = null;
   state.batchRun = false;
+  state.batch = null;
   $('resultCard').hidden = true;
   $('batchCard').hidden = true;
   $('metrics').replaceChildren();
@@ -2477,6 +2643,7 @@ function resetResults() {
 
 function bindEvents() {
   $('goBtn').addEventListener('click', startScan);
+  $('langBtn').addEventListener('click', switchLanguage);
   // 探测方式弹窗的交互。与扫描流程分开绑定:它只需要 DOM,不依赖 /api/meta ——
   // 元信息加载失败时(比如要 API Key)仍然点得开、选得动。
   bindModeDialog();
@@ -2511,14 +2678,16 @@ function bindEvents() {
 }
 
 async function boot() {
+  // 必须先确定语言再初始化主题/绑定事件:主题按钮的文案是 T(...) 出来的。
+  setLanguage(initialLanguage());
   initTheme();
   bindEvents();
   try {
     await loadMeta();
   } catch (err) {
     statusLine(
-      '无法加载服务端元信息：' + (err && err.message ? err.message : String(err)) +
-        '（若服务端启用了 API Key，请在上方输入）',
+      T("无法加载服务端元信息：") + (err && err.message ? err.message : String(err)) +
+        T("（若服务端启用了 API Key，请在上方输入）"),
       'error'
     );
     $('keyWrap').hidden = false;

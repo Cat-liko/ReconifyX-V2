@@ -240,7 +240,8 @@ class TestConsentMode:
         settings = self._settings()
         allowed, reason = scope.active_verdict(settings, "corp.io")
         assert allowed is False
-        assert "consent" in reason and "主动探测" in reason
+        # 2.1.0:结果说明与报告其余文本统一用英文,英文界面不再夹中文。
+        assert "consent" in reason and "Active probing" in reason
 
     def test_inside_consent_scope_everything_is_allowed(self):
         settings = self._settings()
@@ -280,7 +281,7 @@ class TestConsentMode:
     def test_note_explains_where_consent_happens(self):
         note = scope.note(self._settings(), "corp.io")
         assert "consent" in note
-        assert "主动探测" in note
+        assert "Active probing" in note
 
 
 # ===========================================================================

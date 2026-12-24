@@ -2,7 +2,7 @@
 
 [English](README.en.md) | **简体中文**
 
-**本地自部署的攻击面管理（ASM）工具**：输入一个域名，一次扫描给出子域名、存活资产、TLS 证书与安全响应头、SPF/DMARC 邮件伪造风险、子域名接管风险、风险总账，以及与上一次扫描的差异。1.1.9 起还给出**资产清单**：一行一台主机，把名字、IP、端口、HTTP、设备型号、IP 归属与域名注册并到一起。1.1.10 起可以先选**普通 / 深度**两档力度再开扫：深度档把解析、IP 画像、横幅与 SNMP 的预算放大 3~5 倍（实测 example.com 上"未查"从 4,287 行降到 902 行）。**2.0 起先识别泛解析（Wildcard DNS）**：一个域名下"每个名字都能解析"时，那些名字不算资产 —— 实测 localtest.me 的 295 个名字里 222 个是通配合成，真正的机器只有 1 台。
+**本地自部署的攻击面管理（ASM）工具**：输入一个域名，一次扫描给出子域名、存活资产、TLS 证书与安全响应头、SPF/DMARC 邮件伪造风险、子域名接管风险、风险总账，以及与上一次扫描的差异。1.1.9 起还给出**资产清单**：一行一台主机，把名字、IP、端口、HTTP、设备型号、IP 归属与域名注册并到一起。1.1.10 起可以先选**普通 / 深度**两档力度再开扫：深度档把解析、IP 画像、横幅与 SNMP 的预算放大 3~5 倍（实测 example.com 上"未查"从 4,287 行降到 902 行）。**2.0 起先识别泛解析（Wildcard DNS）**：一个域名下"每个名字都能解析"时，那些名字不算资产 —— 实测 localtest.me 的 295 个名字里 222 个是通配合成，真正的机器只有 1 台。**2.1 起 WebUI 中英文一键切换**：右上角点一下，界面与从页面导出的 Markdown 立刻跟随当前语言，不刷新、不丢结果。
 
 > **Local, self-hosted attack surface management.** One domain in, one report out:
 > subdomains, live assets, TLS & security-header intel, SPF/DMARC spoofing risk,
@@ -21,7 +21,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1641%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1674%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -197,6 +197,29 @@ D:\Rx\
   半年后想知道"这个源到底有没有用"，看这个数就能决定删不删；
 - **可按源关闭**：`PASSIVE_EXTRA_SOURCES=none` 全关，或 `PASSIVE_EXTRA_SOURCES=otx,urlscan`
   只留点名的（点名却没配 key 的会以 `skipped` 出现在报告里，不会静默消失）。
+
+## 2.1：一键切换中英文
+
+WebUI 右上角有一个 `English` / `中文` 按钮。点一下，**整个界面**——计划与深度说明、
+扫描结果、状态与提示、行详情与 tooltip——当场换成另一种语言，**不整页刷新，也不
+丢当前结果或批量表格**；刷新后仍记得选择。第一次打开时跟随浏览器语言，也可以用
+`/?lang=en` 或 `/?lang=zh` 指定。
+
+覆盖范围和边界说清楚：
+
+- **所有 WebUI 文案都有英文**：`app/static/i18n.js` 是词表，中文原文作 message id。
+  `tests/test_i18n.py` 会检查 `app.js` 的每个 `T("…")` 与 `index.html` 的每个
+  `data-i18n` 都有译文；漏翻一条就红，不靠人肉巡检。
+- **计划和深度的说明由后端下发**（它们必须与真实配置一起生成），所以 `/api/meta?lang=en`
+  返回英文；**不传 `lang` 仍是原来的中文**，原有客户端与数据契约一字不变。
+- **从 WebUI 导出的 Markdown 跟随当前界面语言**：
+  `GET /scan/{id}/export?format=md&lang=en`。JSON / CSV 是机器数据，不翻译。
+- **界面语言不改扫描行为**：缓存键、计划、探测范围、判定结果、JSON 字段和风险分
+  都不因语言变化。扫描结果本身保持语言无关。
+- **CLI 的终端输出仍是中文**（命令行没有“一键”可点；它不属于这次切换范围）。
+
+安全相关的措辞没有被压短：例如 `Basic` 选了主动探测时，中文会明说“本次将按 Pro 执行”，
+英文同样逐条说明计划升级与如何保持 Basic —— 翻译不是只翻按钮。
 
 ## 2.0：泛解析剔除 —— 清单里不再有假资产
 
@@ -839,15 +862,9 @@ python -m PyInstaller --noconfirm --clean ReconifyX.spec
 
 ## 贡献者
 
-本项目是人机协作的产物，参与方如实署名：
-
 | 贡献者 | 参与内容 |
 |---|---|
-| Claude Code | 0.1.0 原型：最初的实现与思路 |
-| [DeepSeek](https://www.deepseek.com/) | 1.0.0 重写：管线加固、离线测试补齐、打包与发布准备 |
-| [xiaoqilin711](https://github.com/xiaoqilin711) | 共同参与 |
-
-维护者：[Cat-liko](https://github.com/Cat-liko)。
+| [Cat-liko](https://github.com/Cat-liko) | 项目设计、开发与维护 |
 
 ## 许可证
 

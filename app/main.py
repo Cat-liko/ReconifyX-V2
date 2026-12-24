@@ -38,7 +38,7 @@ from uuid import uuid4
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
-from app.core import cache
+from app.core import cache, i18n
 from app.core import depth as depth_profile
 from app.core.config import Settings, get_settings
 from app.core.domain import normalize_domain
@@ -921,7 +921,7 @@ async def _ensure_discovery(domain_key: str, cfg: Optional[Settings] = None):
 
 
 _ACTIVE_NOT_REQUESTED = (
-    "this scan selected passive probing only (主动探测 was not ticked); "
+    "this scan selected passive probing only (active probing was not ticked); "
     "passive results are unaffected"
 )
 
@@ -939,7 +939,7 @@ def _skipped_passive_sources(domain_key: str) -> List[SourceHealth]:
             ok=False,
             count=0,
             detail=(
-                "skipped: this scan selected 主动探测 only (被动探测 was not ticked); "
+                "skipped: this scan selected active probing only (passive probing was not ticked); "
                 f"active targets reduced to {domain_key}"
             ),
             skipped=True,
@@ -1390,7 +1390,7 @@ async def _serve_cached(
             s_data, s_degraded, s_sources = stale_cached
             return _reply(s_data, cached=True, degraded=s_degraded, sources=s_sources, stale=True)
         logger.warning("%s pipeline failed for %s", label, domain_key, exc_info=True)
-        return _error(502, f"{label} 发现/检测调用失败: {exc}")
+        return _error(502, f"{label} discovery/audit pipeline failed: {exc}")
 
     # 现拉成功但骨干源全挂:优先返回略旧但完整的 stale 快照
     if degraded:
@@ -1841,6 +1841,12 @@ async def ui_script():
     return _asset("app.js", "application/javascript; charset=utf-8")
 
 
+@app.get("/i18n.js", include_in_schema=False)
+async def ui_i18n_script():
+    """WebUI 的英文词典(2.1.0)。静态资源,不参与扫描,也不需要鉴权。"""
+    return _asset("i18n.js", "application/javascript; charset=utf-8")
+
+
 @app.get("/style.css", include_in_schema=False)
 async def ui_style():
     return _asset("style.css", "text/css; charset=utf-8")
@@ -1854,10 +1860,10 @@ async def favicon():
 # ---------------- 元信息 ----------------
 
 
-def _api_meta() -> ApiMeta:
+def _api_meta(lang: str = "zh") -> ApiMeta:
     # 深度档生效后的真实配置:只算一次,别在 limits 里反复 model_copy。
     deep_cfg = depth_profile.apply(settings, depth_profile.DEEP)
-    return ApiMeta(
+    meta = ApiMeta(
         name=settings.PROJECT_NAME,
         version=settings.VERSION,
         auth_required=bool(settings.API_KEY),
@@ -1956,12 +1962,18 @@ def _api_meta() -> ApiMeta:
             "active_scope_mode": adapter_scope.scope_mode(settings),
         },
     )
+    # 2.1.0:界面语言。计划/深度的说明由后端生成(与配置一致),因此翻译也在这里做;
+    # 默认 zh 返回原文,老客户端的响应不变。
+    if i18n.normalize_language(lang) == "en":
+        meta.plans = i18n.localize_plans(meta.plans, lang)
+        meta.depths = i18n.localize_depths(meta.depths, lang)
+    return meta
 
 
 @app.get("/api/meta", response_model=ApiMeta, tags=["meta"])
-async def api_meta():
+async def api_meta(lang: str = Query("zh", description="界面语言 / interface language: zh / en")):
     """给 WebUI / CLI 的能力与限额元信息。前端据此渲染计划卡片与鉴权输入框。"""
-    return _api_meta()
+    return _api_meta(lang)
 
 
 # 强制重新探测工具可用性的最小间隔。版本探测要 exec 十几个子进程,不能让一个
@@ -2194,7 +2206,11 @@ async def _completed_job(job_id: str):
 
 
 @app.get("/scan/{job_id}/export", tags=["scan"])
-async def export_scan(job_id: str, format: str = Query("json", description="json / csv / md")):
+async def export_scan(
+    job_id: str,
+    format: str = Query("json", description="json / csv / md"),
+    lang: str = Query("zh", description="Markdown report language: zh / en"),
+):
     """导出结果:json(完整快照)/ csv(一行一个主机)/ md(人读报告)。"""
     fmt = format.strip().lower()
     if fmt not in export_service.EXPORT_FORMATS:
@@ -2206,7 +2222,7 @@ async def export_scan(job_id: str, format: str = Query("json", description="json
 
     payload = _job_payload(job)
     content, media_type, _ext = await asyncio.to_thread(
-        export_service.render, fmt, payload
+        export_service.render, fmt, payload, lang=i18n.normalize_language(lang)
     )
     filename = export_service.suggested_filename(payload, fmt)
     return Response(

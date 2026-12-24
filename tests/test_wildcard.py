@@ -702,7 +702,7 @@ class TestConfigurationWiring:
 
     def test_api_meta_publishes_wildcard_limits(self):
         meta = main._api_meta()
-        assert meta.version.startswith("2.0")
+        assert meta.version == main.settings.VERSION
         assert meta.limits["wildcard_enabled"] is True
         assert meta.limits["wildcard_max_parents"] >= 1
         assert meta.limits["deep_wildcard_max_parents_effective"] >= meta.limits["wildcard_max_parents"]

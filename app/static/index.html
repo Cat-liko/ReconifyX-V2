@@ -18,12 +18,15 @@
       <span class="ver" id="ver"></span>
     </div>
     <div class="top-spacer"></div>
-    <p class="tagline">本地攻击面管理 · 发现 / 探活 / 邮件审计 / 接管检测</p>
-    <button class="ghost small" id="themeBtn" title="切换明暗主题">深色</button>
+    <p class="tagline" data-i18n>本地攻击面管理 · 发现 / 探活 / 邮件审计 / 接管检测</p>
+    <div class="top-actions">
+      <button class="ghost small" id="langBtn" type="button">English</button>
+      <button class="ghost small" id="themeBtn" title="切换明暗主题">深色</button>
+    </div>
   </header>
 
   <section class="card">
-    <h2>扫描目标 <span class="hint" id="limits"></span></h2>
+    <h2><span data-i18n>扫描目标</span> <span class="hint" id="limits"></span></h2>
 
     <div class="search">
       <div class="grow">
@@ -31,8 +34,8 @@
                autocomplete="off" spellcheck="false" autocapitalize="off">
       </div>
       <div class="btns">
-        <button class="primary" id="goBtn">开始扫描</button>
-        <button id="cancelBtn" hidden>取消</button>
+        <button class="primary" id="goBtn" data-i18n>开始扫描</button>
+        <button id="cancelBtn" data-i18n hidden>取消</button>
       </div>
     </div>
 
@@ -41,11 +44,12 @@
       spellcheck="false"></textarea>
 
     <div class="mode-row">
-      <label class="check"><input type="checkbox" id="batchMode"> 批量模式</label>
-      <label class="check"><input type="checkbox" id="wantDiff" checked> 与上次对比</label>
-      <label class="check"><input type="checkbox" id="wantHistory"> 显示历史</label>
+      <label class="check"><input type="checkbox" id="batchMode"> <span data-i18n>批量模式</span></label>
+      <label class="check"><input type="checkbox" id="wantDiff" checked> <span data-i18n>与上次对比</span></label>
+      <label class="check"><input type="checkbox" id="wantHistory"> <span data-i18n>显示历史</span></label>
       <div class="key-wrap" id="keyWrap" hidden>
         <input type="password" id="apiKey" placeholder="X-API-Key（服务端已启用鉴权）"
+               data-i18n-placeholder="X-API-Key（服务端已启用鉴权）"
                autocomplete="off" spellcheck="false">
       </div>
     </div>
@@ -78,14 +82,14 @@
 
   <!-- 批量结果 -->
   <section class="card" id="batchCard" hidden>
-    <h2>批量结果 <span class="hint" id="batchHint"></span></h2>
+    <h2><span data-i18n>批量结果</span> <span class="hint" id="batchHint"></span></h2>
     <div id="batchBody"></div>
   </section>
 
   <p class="foot">
-    仅可用于你拥有所有权或已获书面授权的目标 ·
-    <a href="/docs" target="_blank" rel="noreferrer noopener">API 文档</a> ·
-    <a href="/metrics" target="_blank" rel="noreferrer noopener">指标</a>
+    <span data-i18n>仅可用于你拥有所有权或已获书面授权的目标</span> ·
+    <a href="/docs" target="_blank" rel="noreferrer noopener"><span data-i18n>API 文档</span></a> ·
+    <a href="/metrics" target="_blank" rel="noreferrer noopener"><span data-i18n>指标</span></a>
   </p>
 </div>
 
@@ -95,22 +99,22 @@
      默认隐藏;用 hidden 属性而不是 CSS,与页面上其它弹层保持同一种机制。 -->
 <div class="modal" id="modeModal" hidden>
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modeTitle">
-    <h3 id="modeTitle">选择探测方式</h3>
+    <h3 id="modeTitle" data-i18n>选择探测方式</h3>
     <p class="modal-sub" id="modeTarget"></p>
 
     <label class="opt">
       <input type="checkbox" id="optPassive" checked>
       <span class="opt-body">
-        <span class="opt-name">被动探测</span>
-        <span class="opt-desc">第三方数据源 + DNS:证书透明度、被动源、A / MX / TXT / CAA、邮件审计。<b>不向目标主机发 HTTP/TCP</b>。</span>
+        <span class="opt-name" data-i18n>被动探测</span>
+        <span class="opt-desc" data-i18n>第三方数据源 + DNS:证书透明度、被动源、A / MX / TXT / CAA、邮件审计。不向目标主机发 HTTP/TCP。</span>
       </span>
     </label>
 
     <label class="opt">
       <input type="checkbox" id="optActive" checked>
       <span class="opt-body">
-        <span class="opt-name">主动探测</span>
-        <span class="opt-desc">直连目标主机发 HTTP/TCP:探活、TLS 证书、端口与指纹、接管正文抓取,以及主动档外部工具。</span>
+        <span class="opt-name" data-i18n>主动探测</span>
+        <span class="opt-desc" data-i18n>直连目标主机发 HTTP/TCP:探活、TLS 证书、端口与指纹、接管正文抓取,以及主动档外部工具。</span>
       </span>
     </label>
 
@@ -119,21 +123,21 @@
          文案与每一项放大的数字都由 /api/meta 的 depths 下发(app.js 里填),
          这里只放兜底的静态文字,免得后端老版本时弹出一片空白。 -->
     <div class="depth-block">
-      <div class="depth-title">扫描深度 <span class="hint" id="depthHint"></span></div>
+      <div class="depth-title"><span data-i18n>扫描深度</span> <span class="hint" id="depthHint"></span></div>
 
       <label class="opt opt-tight">
         <input type="radio" name="depth" id="optDepthNormal" value="normal" checked>
         <span class="opt-body">
-          <span class="opt-name" id="depthNormalName">普通扫描</span>
-          <span class="opt-desc" id="depthNormalDesc">默认力度,与上一版一致,几十秒出结果。</span>
+          <span class="opt-name" id="depthNormalName" data-i18n>普通扫描</span>
+          <span class="opt-desc" id="depthNormalDesc" data-i18n>默认力度,与上一版一致,几十秒出结果。</span>
         </span>
       </label>
 
       <label class="opt opt-tight">
         <input type="radio" name="depth" id="optDepthDeep" value="deep">
         <span class="opt-body">
-          <span class="opt-name" id="depthDeepName">深度扫描</span>
-          <span class="opt-desc" id="depthDeepDesc">把解析 / IP 画像 / 横幅 / SNMP 的预算放大 3～5 倍,清单里「未查」显著减少。</span>
+          <span class="opt-name" id="depthDeepName" data-i18n>深度扫描</span>
+          <span class="opt-desc" id="depthDeepDesc" data-i18n>把解析 / IP 画像 / 横幅 / SNMP 的预算放大 3～5 倍,清单里「未查」显著减少。</span>
           <span class="opt-more" id="depthDeepMore" hidden></span>
         </span>
       </label>
@@ -147,13 +151,14 @@
       <p class="modal-warn" id="modeWarn" hidden></p>
       <p class="modal-hint" id="modeHint"></p>
       <div class="modal-buttons">
-        <button type="button" id="modeCancel">取消</button>
-        <button type="button" class="primary" id="modeGo">开始扫描</button>
+        <button type="button" id="modeCancel" data-i18n>取消</button>
+        <button type="button" class="primary" id="modeGo" data-i18n>开始扫描</button>
       </div>
     </div>
   </div>
 </div>
 
+<script src="/i18n.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

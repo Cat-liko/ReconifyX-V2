@@ -87,6 +87,70 @@ _MD_DEVICE_ROWS = 30
 _MD_IP_INTEL_ROWS = 25
 
 
+def _normalize_lang(lang: Any) -> str:
+    """把语言码归一成 ``zh`` / ``en``。
+
+    导出接口的 ``lang`` 可能来自查询串或旧调用方:大小写、首尾空白和 ``None``
+    都不该让一次导出失败。只有明确是英文才切换,其余(包括未知语言)一律沿用
+    中文 —— 默认输出的字节级稳定性比"猜一个语言"更重要。
+    """
+    if isinstance(lang, str) and lang.strip().lower() == "en":
+        return "en"
+    return "zh"
+
+
+#: 后端写死的已知中文取值 → 英文报告里的写法。
+#:
+#: 只翻这些**已知固定值**(device_note / 厂商 / 服务商),不碰用户数据。措辞与
+#: WebUI 的 i18n 词典保持一致,同一台主机在页面和导出里说的是同一句话。
+_EN_KNOWN_VALUES = {
+    # device_note(inventory.py 定义)
+    "本轮没来得及解析": "Not reached this round",
+    "未解析到 IP,无法探测": "No IP resolved; cannot probe",
+    "落在 CDN/云厂商 IP 上,型号不可见": "Behind a CDN / cloud-provider IP; model not visible",
+    "落在云厂商 IP 上(云主机),看不到硬件型号": (
+        "On a cloud-provider IP (cloud VM); hardware model not visible"
+    ),
+    "没有开放端口证据,未做横幅/SNMP": "No open-port evidence; banners / SNMP not run",
+    "横幅与 SNMP 都没有给出厂商特征": "Neither banners nor SNMP exposed a vendor signature",
+    "名字由通配 DNS(*.parent)合成,不是独立主机,未探测": (
+        "Name synthesized by wildcard DNS (*.parent); not an independent host, not probed"
+    ),
+    "落在通配区地址上,但证书日志见过这个名字,按真名保留": (
+        "On a wildcard-zone address, but seen in CT logs; kept under its real name"
+    ),
+    "未给出未识别原因": "no reason recorded",
+    # 设备厂商 / IP 画像 / DNS 深度里可能出现的固定中文名称
+    "华为": "Huawei",
+    "新华三": "H3C",
+    "锐捷": "Ruijie",
+    "深信服": "Sangfor",
+    "山石": "Hillstone",
+    "天融信": "Topsec",
+    "迪普": "DPtech",
+    "绿盟": "NSFOCUS",
+    "启明星辰": "Venustech",
+    "中兴": "ZTE",
+    "海康": "Hikvision",
+    "大华": "Dahua",
+    "宇视": "Uniview",
+    "阿里云": "Alibaba Cloud",
+    "腾讯云": "Tencent Cloud",
+    "华为云": "Huawei Cloud",
+    "腾讯企业邮": "Tencent Exmail",
+    "网易企业邮": "NetEase Enterprise Mail",
+    "腾讯云 DNSPod": "Tencent Cloud DNSPod",
+}
+
+
+def _md_known(value: Any, lang: str) -> str:
+    """英文报告里把已知中文固定值换成英文;其他值原样返回。"""
+    text = "" if value is None else str(value)
+    if lang != "en":
+        return text
+    return _EN_KNOWN_VALUES.get(text.strip(), text)
+
+
 def _md_cell(value: Any) -> str:
     text = "" if value is None else str(value)
     return text.replace("|", "\\|").replace("\n", " ").strip()
@@ -340,32 +404,51 @@ def _ip_sort_key(ip: str) -> tuple:
     return (1, (), ip)
 
 
-def _devices_without_model_reasons(rows: List[Dict[str, Any]]) -> Dict[str, int]:
+def _devices_without_model_reasons(
+    rows: List[Dict[str, Any]], lang: str = "zh"
+) -> Dict[str, int]:
     """没有型号的主机**为什么**没有 —— 按 device_note 聚合计数。
 
     只列一行"未识别"而不给原因,读者会去查一遍才发现"它们全在 CDN 后面"
     (那本来就是这个工具该告诉我它的)。按出现次数排序,只展示前几条。
     """
+    lang = _normalize_lang(lang)
     reasons: Dict[str, int] = {}
     for row in rows:
         device = _as_dict(row.get("device"))
         if device.get("vendor") or device.get("model"):
             continue
         note = str(row.get("device_note") or "").strip() or "未给出未识别原因"
+        # 英文报告先翻译再聚合:否则同一原因的分类标题还是中文。
+        note = _md_known(note, lang)
         reasons[note] = reasons.get(note, 0) + 1
     return reasons
 
 
-def _reason_line(reasons: Dict[str, int], limit: int = 3) -> str:
+def _reason_line(reasons: Dict[str, int], limit: int = 3, lang: str = "zh") -> str:
+    lang = _normalize_lang(lang)
     ordered = sorted(reasons.items(), key=lambda item: (-item[1], item[0]))
+    if lang == "en":
+        shown = "; ".join(f"{note} ×{count}" for note, count in ordered[:limit])
+        if len(ordered) > limit:
+            shown += "; etc."
+        return f"No model identified for {sum(reasons.values())} host(s): {shown}"
     shown = "、".join(f"{note} ×{count}" for note, count in ordered[:limit])
     if len(ordered) > limit:
         shown += " 等"
     return f"未识别型号 {sum(reasons.values())} 台:{shown}"
 
 
-def render_markdown(payload: Dict[str, Any]) -> str:
-    """人读报告。刻意限制明细条数:报告是给人"扫一眼"的,完整数据在 json/csv 里。"""
+def render_markdown(payload: Dict[str, Any], lang: str = "zh") -> str:
+    """人读报告。刻意限制明细条数:报告是给人"扫一眼"的,完整数据在 json/csv 里。
+
+    ``lang`` 只影响 Markdown;默认 ``zh`` 的输出与此前版本逐字节一致。
+    """
+    lang = _normalize_lang(lang)
+
+    def tr(zh: str, en: str) -> str:
+        return en if lang == "en" else zh
+
     result: Dict[str, Any] = payload.get("result") or {}
     info = payload.get("info") or {}
     domain = payload.get("domain") or info.get("domain") or "unknown"
@@ -373,24 +456,29 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     inventory = _as_dict(result.get("inventory"))
     lines: List[str] = []
 
-    lines.append(f"# ReconifyX 扫描报告 — `{domain}`")
+    lines.append(f"# ReconifyX {tr('扫描报告', 'Scan Report')} — `{domain}`")
     lines.append("")
-    lines.append(f"- **计划**: {plan}")
+    lines.append(f"- **{tr('计划', 'Plan')}**: {plan}")
     # 探测方式(1.1.7):报告第一屏就要能回答"这一轮到底碰没碰目标"。
     # 缺了它,一份"存活主机 0"的 md 可以被读成"目标没有活服务器",
     # 而真相是"这一轮只勾了被动,一个 HTTP 包都没发"。
     modes = payload.get("modes") or {}
     if modes:
         if modes.get("passive") and modes.get("active"):
-            mode_text = "被动 + 主动"
+            mode_text = tr("被动 + 主动", "Passive + active")
         elif modes.get("passive"):
-            mode_text = "仅被动(未向目标发 HTTP/TCP)"
+            mode_text = tr(
+                "仅被动(未向目标发 HTTP/TCP)", "Passive only (no HTTP/TCP sent to target)"
+            )
         else:
-            mode_text = "仅主动(未做被动发现)"
-        line = f"- **探测方式**: {mode_text}"
+            mode_text = tr("仅主动(未做被动发现)", "Active only (no passive discovery)")
+        line = f"- **{tr('探测方式', 'Probe modes')}**: {mode_text}"
         requested = payload.get("plan_requested")
         if requested:
-            line += f"(计划由 {requested} 升为 {plan})"
+            line += tr(
+                f"(计划由 {requested} 升为 {plan})",
+                f" (plan upgraded from {requested} to {plan})",
+            )
         lines.append(line)
     # 扫描深度(1.1.10):与「探测方式」同一类自述信息,而且更隐蔽 —— 深度档与
     # 普通档可能给出**完全一样的子域清单**,差别只在清单里 unchecked 的数量。
@@ -398,19 +486,29 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # "为什么这次活了 40 台、上次只有 12 台"。
     depth = str(payload.get("depth") or "normal")
     if depth != "normal":
-        depth_text = "深度(预算放大)" if depth == "deep" else depth
-        line = f"- **扫描深度**: {depth_text}"
+        depth_text = tr("深度(预算放大)", "Deep (expanded budgets)") if depth == "deep" else depth
+        line = f"- **{tr('扫描深度', 'Scan depth')}**: {depth_text}"
         note = str(payload.get("depth_note") or "")
         if note:
             line += f"\n  - {note}"
         lines.append(line)
-    lines.append(f"- **任务**: `{payload.get('job_id', '-')}`")
-    lines.append(f"- **创建时间**: {payload.get('created_at', '-')}")
-    lines.append(f"- **完成时间**: {payload.get('finished_at', '-')}")
+    lines.append(f"- **{tr('任务', 'Job ID')}**: `{payload.get('job_id', '-')}`")
+    lines.append(f"- **{tr('创建时间', 'Created')}**: {payload.get('created_at', '-')}")
+    lines.append(f"- **{tr('完成时间', 'Finished')}**: {payload.get('finished_at', '-')}")
     if payload.get("from_cache"):
-        lines.append("- **数据来源**: 缓存命中(非本次新算)")
+        lines.append(
+            tr(
+                "- **数据来源**: 缓存命中(非本次新算)",
+                "- **Data source**: cache hit (not computed in this scan)",
+            )
+        )
     if payload.get("degraded"):
-        lines.append("- **⚠️ 数据完整性**: 骨干数据源降级,结果可能不完整")
+        lines.append(
+            tr(
+                "- **⚠️ 数据完整性**: 骨干数据源降级,结果可能不完整",
+                "- **⚠️ Data integrity**: core sources degraded; results may be incomplete",
+            )
+        )
     # ---- 主动扫描的授权与覆盖度(1.1.4)----
     #
     # 这两行以前只存在于 JSON 和 WebUI 里,报告(md)漏了。后果非常具体:一份
@@ -428,32 +526,45 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         or {}
     )
     if scope:
-        line = f"- **主动扫描授权**: 模式 `{scope.get('mode') or '?'}`"
+        line = (
+            f"- **{tr('主动扫描授权', 'Active scan authorization')}**: "
+            f"{tr('模式', 'mode')} `{scope.get('mode') or '?'}`"
+        )
         authorized = scope.get("authorized")
         if authorized is not None:
-            line += " · 本域" + ("已授权" if authorized else "**未授权**")
+            if lang == "en":
+                line += " · this domain is " + (
+                    "authorized" if authorized else "**not authorized**"
+                )
+            else:
+                line += " · 本域" + ("已授权" if authorized else "**未授权**")
         if scope.get("target"):
-            line += f"(判定目标 `{scope['target']}`)"
+            line += tr(
+                f"(判定目标 `{scope['target']}`)",
+                f" (evaluated target `{scope['target']}`)",
+            )
         lines.append(line)
         # 未授权时 note 里是"为什么没放行"(不在清单里 / 条目过期 / 策略 off)。
         # 只给一个"未授权"而不给依据,读者除了猜没有别的办法。
         if authorized is False and scope.get("note"):
-            lines.append(f"- **未授权原因**: {_md_cell(scope['note'])}")
+            lines.append(
+                f"- **{tr('未授权原因', 'Reason not authorized')}**: {_md_cell(scope['note'])}"
+            )
     probe_note = result.get("probe_note")
     if probe_note:
         # 探活覆盖度:全量探测 / 被 cap 截断 / 根本没探,三种都在这句里
-        lines.append(f"- **主动探活**: {_md_cell(probe_note)}")
+        lines.append(f"- **{tr('主动探活', 'Active probing')}**: {_md_cell(probe_note)}")
     lines.append("")
 
     # ---- 概览 ----
-    lines.append("## 概览")
+    lines.append(f"## {tr('概览', 'Overview')}")
     lines.append("")
-    lines.append("| 指标 | 数值 |")
+    lines.append(f"| {tr('指标', 'Metric')} | {tr('数值', 'Value')} |")
     lines.append("|---|---|")
-    lines.append(f"| 子域名 | {result.get('total_found', 0)} |")
-    lines.append(f"| IP 资产 | {result.get('total_assets', 0)} |")
+    lines.append(f"| {tr('子域名', 'Subdomains')} | {result.get('total_found', 0)} |")
+    lines.append(f"| {tr('IP 资产', 'IP assets')} | {result.get('total_assets', 0)} |")
     if "total_live" in result:
-        lines.append(f"| 存活主机 | {result.get('total_live', 0)} |")
+        lines.append(f"| {tr('存活主机', 'Live hosts')} | {result.get('total_live', 0)} |")
     # 1.1.9 的两行只在**这一轮真的算了清单**时出现:1.1.8 的老结果没有 inventory,
     # 凭空多出两行 "资产清单 0 / 识别到型号 0" 会被读成"扫了但没有资产",
     # 而真相是"这个版本还没有清单这一层"。老报告的字节级回归靠这个判断保住。
@@ -461,37 +572,59 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         rows_total = len(inventory.get("rows") or [])
         # `or 0`:手改过 / 半次写入的 json 里这些计数可能是 null,而 "None 台"
         # 会让整张概览表失去可信度。
-        cell = f"{inventory.get('total') or 0} 台"
+        cell = f"{inventory.get('total') or 0} " + tr("台", "host(s)")
         if inventory.get("truncated"):
             # 截断时两个数字都要给:只有 total 会让人以为明细也是全的,
             # 只有行数会让人以为总共就这么多主机。
-            cell += f"(已截断,共 {rows_total} 行明细)"
-        lines.append(f"| 资产清单 | {cell} |")
-        lines.append(f"| 识别到型号 | {inventory.get('devices_identified') or 0} |")
+            cell += tr(
+                f"(已截断,共 {rows_total} 行明细)",
+                f" (truncated; {rows_total} rows listed)",
+            )
+        lines.append(f"| {tr('资产清单', 'Inventory')} | {cell} |")
+        lines.append(
+            f"| {tr('识别到型号', 'Models identified')} | "
+            f"{inventory.get('devices_identified') or 0} |"
+        )
         # 通配(2.0):只在真出现时占一行。恒写"通配剔除 0"会让 1.1.10 的报告
         # 字节级回归失败,也会让读者以为"这一版开始有通配这个概念,只是这次没有"。
         if inventory.get("wildcard"):
-            wildcard_cell = f"{inventory.get('wildcard')} 台"
+            wildcard_cell = f"{inventory.get('wildcard')} " + tr("台", "host(s)")
             if inventory.get("wildcard_kept"):
-                wildcard_cell += f"(另有 {inventory.get('wildcard_kept')} 台有证书证据,按真名保留)"
-            lines.append(f"| 通配剔除 | {wildcard_cell} |")
+                wildcard_cell += tr(
+                    f"(另有 {inventory.get('wildcard_kept')} 台有证书证据,按真名保留)",
+                    f" (plus {inventory.get('wildcard_kept')} with CT evidence, "
+                    "kept under their real names)",
+                )
+            lines.append(f"| {tr('通配剔除', 'Wildcard pruned')} | {wildcard_cell} |")
     takeover = result.get("takeover") or {}
     if takeover:
-        lines.append(f"| 可接管子域(高危) | {takeover.get('vulnerable_count', 0)} |")
+        lines.append(
+            f"| {tr('可接管子域(高危)', 'Takeover candidates (high risk)')} | "
+            f"{takeover.get('vulnerable_count', 0)} |"
+        )
     email = result.get("email_audit") or {}
     if email:
-        lines.append(f"| 可伪造邮件子域 | {email.get('spoofable_subdomains', 0)} |")
+        lines.append(
+            f"| {tr('可伪造邮件子域', 'Spoofable email subdomains')} | "
+            f"{email.get('spoofable_subdomains', 0)} |"
+        )
     risk = result.get("risk") or {}
     if risk:
-        lines.append(f"| 风险分 | {risk.get('risk_score', 0)}/100 ({risk.get('grade', '-')}) |")
+        lines.append(
+            f"| {tr('风险分', 'Risk score')} | "
+            f"{risk.get('risk_score', 0)}/100 ({risk.get('grade', '-')}) |"
+        )
     lines.append("")
 
     # ---- 风险清单 ----
     items = risk.get("items") or []
     if items:
-        lines.append("## 风险清单")
+        lines.append(f"## {tr('风险清单', 'Risk list')}")
         lines.append("")
-        lines.append("| 严重度 | 代码 | 命中数 | 示例主体 |")
+        lines.append(
+            f"| {tr('严重度', 'Severity')} | {tr('代码', 'Code')} | "
+            f"{tr('命中数', 'Hits')} | {tr('示例主体', 'Example subject')} |"
+        )
         lines.append("|---|---|---|---|")
         for item in _limit(items, 20):
             lines.append(
@@ -508,50 +641,58 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # 就是要给读者看的信息,静默省略会让人以为"没有注册信息这回事"。
     whois = _as_dict(result.get("whois"))
     if whois:
-        lines.append("## 域名注册(WHOIS)")
+        lines.append(f"## {tr('域名注册(WHOIS)', 'Domain registration (WHOIS)')}")
         lines.append("")
-        lines.append("| 项目 | 值 |")
+        lines.append(f"| {tr('项目', 'Item')} | {tr('值', 'Value')} |")
         lines.append("|---|---|")
         # 这六项**空值也照写**(用 "-"):它们有"查了但没有"和"压根没查"两种语义,
         # 而 schema 用 source 区分这两者 —— 少写一行就少一条证据。
-        for label, key in (
-            ("注册商", "registrar"),
-            ("注册人", "registrant"),
-            ("创建", "created"),
-            ("到期", "expires"),
+        for label, en_label, key in (
+            ("注册商", "Registrar", "registrar"),
+            ("注册人", "Registrant", "registrant"),
+            ("创建", "Created", "created"),
+            ("到期", "Expires", "expires"),
         ):
-            lines.append(f"| {label} | {_md_cell(whois.get(key)) or '-'} |")
+            lines.append(f"| {tr(label, en_label)} | {_md_cell(whois.get(key)) or '-'} |")
         days = whois.get("expires_in_days")
+        days_label = tr("距到期天数", "Days until expiry")
         if days is None:
-            lines.append("| 距到期天数 | - |")
+            lines.append(f"| {days_label} | - |")
         elif days < 0:
             # 负数保留原义(不要 clamp 成 0):"已过期 3 天"和"今天到期"是两件事
-            lines.append(f"| 距到期天数 | **已过期**(过期 {-days} 天) |")
+            expired_text = tr(
+                f"**已过期**(过期 {-days} 天)",
+                f"**Expired** (expired {-days} days ago)",
+            )
+            lines.append(f"| {days_label} | {expired_text} |")
         else:
-            lines.append(f"| 距到期天数 | {days} 天 |")
+            lines.append(f"| {days_label} | {days} {tr('天', 'days')} |")
         statuses = _str_list(whois.get("statuses"))
         if statuses:
-            lines.append(f"| 状态 | {_md_cell(', '.join(statuses))} |")
+            lines.append(f"| {tr('状态', 'Statuses')} | {_md_cell(', '.join(statuses))} |")
         nameservers = _str_list(whois.get("nameservers"))
         if nameservers:
             lines.append(f"| NS | {_md_cell(', '.join(nameservers))} |")
         source = str(whois.get("source") or "")
-        lines.append(f"| 数据来源 | {_md_cell(source) or '-'} |")
+        lines.append(f"| {tr('数据来源', 'Data source')} | {_md_cell(source) or '-'} |")
         if whois.get("abuse_email"):
-            lines.append(f"| 滥用举报 | {_md_cell(whois['abuse_email'])} |")
+            lines.append(f"| {tr('滥用举报', 'Abuse contact')} | {_md_cell(whois['abuse_email'])} |")
         if whois.get("note"):
-            lines.append(f"| 备注 | {_md_cell(whois['note'])} |")
+            lines.append(f"| {tr('备注', 'Note')} | {_md_cell(whois['note'])} |")
         if source == "none":
-            reason = whois.get("error") or "RDAP 与 WHOIS 都没有返回可用字段"
-            lines.append(f"| 查询失败 | {_md_cell(reason)} |")
+            reason = whois.get("error") or tr(
+                "RDAP 与 WHOIS 都没有返回可用字段",
+                "Neither RDAP nor WHOIS returned usable fields",
+            )
+            lines.append(f"| {tr('查询失败', 'Lookup failed')} | {_md_cell(reason)} |")
         lines.append("")
 
     # ---- DNS ----
     dns = result.get("dns") or {}
     if dns:
-        lines.append("## DNS 记录")
+        lines.append(f"## {tr('DNS 记录', 'DNS records')}")
         lines.append("")
-        lines.append("| 类型 | 值 |")
+        lines.append(f"| {tr('类型', 'Type')} | {tr('值', 'Value')} |")
         lines.append("|---|---|")
         for rtype, key in (
             ("A", "a"),
@@ -586,22 +727,39 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         if dnssec == "unknown":
             # 单独解释:unknown 是"没查到",不是"没启用"。少这一句,一次解析器
             # 抽风就会被读成"这个域没做 DNSSEC"。
-            cell = "unknown(没查到,不等于未启用)"
+            cell = tr(
+                "unknown(没查到,不等于未启用)",
+                "unknown (not checked; does not mean disabled)",
+            )
         deep_rows.append(("DNSSEC", cell))
     if dns.get("mail_provider"):
-        deep_rows.append(("邮件服务商", _md_cell(dns["mail_provider"])))
+        deep_rows.append(
+            (
+                tr("邮件服务商", "Mail provider"),
+                _md_cell(_md_known(dns["mail_provider"], lang)),
+            )
+        )
     if dns.get("ns_provider"):
-        deep_rows.append(("DNS 托管商", _md_cell(dns["ns_provider"])))
+        deep_rows.append(
+            (
+                tr("DNS 托管商", "DNS host"),
+                _md_cell(_md_known(dns["ns_provider"], lang)),
+            )
+        )
     saas = _str_list(dns.get("saas"))
     if saas:
-        deep_rows.append(("SaaS 令牌", _md_cell("、".join(_limit(saas, 12)))))
+        separator = "、" if lang == "zh" else ", "
+        deep_rows.append((tr("SaaS 令牌", "SaaS tokens"), _md_cell(separator.join(_limit(saas, 12)))))
     dns_ptr = _str_list(dns.get("ptr"))
     if dns_ptr:
-        deep_rows.append(("反解(PTR)", _md_cell("、".join(_limit(dns_ptr, 6)))))
+        separator = "、" if lang == "zh" else ", "
+        deep_rows.append(
+            (tr("反解(PTR)", "Reverse DNS (PTR)"), _md_cell(separator.join(_limit(dns_ptr, 6))))
+        )
     if deep_rows:
-        lines.append("## DNS 深度")
+        lines.append(f"## {tr('DNS 深度', 'DNS details')}")
         lines.append("")
-        lines.append("| 项目 | 值 |")
+        lines.append(f"| {tr('项目', 'Item')} | {tr('值', 'Value')} |")
         lines.append("|---|---|")
         for label, cell in deep_rows:
             lines.append(f"| {label} | {cell} |")
@@ -610,18 +768,33 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # ---- 接管 ----
     findings = takeover.get("findings") or []
     if findings:
-        lines.append("## 子域名接管")
+        lines.append(f"## {tr('子域名接管', 'Subdomain takeover')}")
         lines.append("")
-        lines.append(f"检测 {takeover.get('total_checked', 0)} 个子域,"
-                     f"有信号 {len(findings)} 个。")
+        if lang == "en":
+            lines.append(
+                f"Checked {takeover.get('total_checked', 0)} subdomains; "
+                f"{len(findings)} signal(s) found."
+            )
+        else:
+            lines.append(f"检测 {takeover.get('total_checked', 0)} 个子域,"
+                         f"有信号 {len(findings)} 个。")
         lines.append("")
-        lines.append("| 子域 | 置信度 | 托管商 | 可接管 | 状态码 |")
+        lines.append(
+            f"| {tr('子域', 'Subdomain')} | {tr('置信度', 'Confidence')} | "
+            f"{tr('托管商', 'Provider')} | {tr('可接管', 'Takeover')} | "
+            f"{tr('状态码', 'Status code')} |"
+        )
         lines.append("|---|---|---|---|---|")
         for f in _limit(findings, 30):
+            verdict = (
+                tr("✅ 是", "✅ Yes")
+                if f.get("is_vulnerable")
+                else tr("待复核", "Needs review")
+            )
             lines.append(
                 f"| `{_md_cell(f.get('domain'))}` | {_md_cell(f.get('confidence'))} "
                 f"| {_md_cell(f.get('matched_provider')) or '-'} "
-                f"| {'✅ 是' if f.get('is_vulnerable') else '待复核'} "
+                f"| {verdict} "
                 f"| {f.get('status_code', '-') if f.get('status_code') is not None else '-'} |"
             )
         lines.append("")
@@ -629,18 +802,24 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # ---- 存活资产 ----
     live = result.get("live_assets") or []
     if live:
-        lines.append("## 存活资产")
+        lines.append(f"## {tr('存活资产', 'Live assets')}")
         lines.append("")
-        lines.append("| URL | 状态 | 标题 | Server | 证书 | 安全头 |")
+        lines.append(
+            f"| URL | {tr('状态', 'Status')} | {tr('标题', 'Title')} | Server | "
+            f"{tr('证书', 'TLS')} | {tr('安全头', 'Security headers')} |"
+        )
         lines.append("|---|---|---|---|---|---|")
         for asset in _limit(live, 50):
             tls = asset.get("tls") or {}
             if tls.get("expired"):
-                tls_txt = "已过期"
+                tls_txt = tr("已过期", "Expired")
             elif tls.get("verified"):
-                tls_txt = f"有效({tls.get('days_left', '?')}d)"
+                tls_txt = tr(
+                    f"有效({tls.get('days_left', '?')}d)",
+                    f"Valid ({tls.get('days_left', '?')}d)",
+                )
             elif tls.get("verification_error"):
-                tls_txt = "验证失败"
+                tls_txt = tr("验证失败", "Verification failed")
             else:
                 tls_txt = "-"
             security = asset.get("security") or {}
@@ -652,7 +831,12 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             )
         if len(live) > 50:
             lines.append("")
-            lines.append(f"*(其余 {len(live) - 50} 条见 CSV / JSON 导出)*")
+            lines.append(
+                tr(
+                    f"*(其余 {len(live) - 50} 条见 CSV / JSON 导出)*",
+                    f"*(See the CSV / JSON export for the other {len(live) - 50} row(s))*",
+                )
+            )
         lines.append("")
 
     # ---- 资产清单(1.1.9 的主产出)----
@@ -662,16 +846,23 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # 先看证据,再看结论。
     inv_rows = [_as_dict(row) for row in (inventory.get("rows") or []) if isinstance(row, dict)]
     if inventory:
-        lines.append("## 资产清单")
+        lines.append(f"## {tr('资产清单', 'Inventory')}")
         lines.append("")
         if inv_rows:
-            lines.append("| 主机 | IP | 端口 | 型号 | 类别 | 标题/Server | 角色 |")
+            lines.append(
+                f"| {tr('主机', 'Host')} | IP | {tr('端口', 'Ports')} | "
+                f"{tr('型号', 'Model')} | {tr('类别', 'Category')} | "
+                f"{tr('标题/Server', 'Title / Server')} | {tr('角色', 'Roles')} |"
+            )
             lines.append("|---|---|---|---|---|---|---|")
             for row in _limit(inv_rows, _MD_INVENTORY_ROWS):
                 device = _as_dict(row.get("device"))
                 model = " ".join(
                     part
-                    for part in (str(device.get("vendor") or ""), str(device.get("model") or ""))
+                    for part in (
+                        _md_known(device.get("vendor") or "", lang),
+                        str(device.get("model") or ""),
+                    )
                     if part
                 )
                 http = _as_dict(row.get("http"))
@@ -680,7 +871,7 @@ def render_markdown(payload: Dict[str, Any]) -> str:
                 # 它代表的不是一台机器,而是一条"*.example.com"记录。
                 host_cell = str(row.get("host") or "")
                 if str(row.get("status") or "") == "wildcard":
-                    host_cell += " (通配)"
+                    host_cell += tr(" (通配)", " (wildcard)")
                 lines.append(
                     f"| `{_md_cell(host_cell)}` "
                     f"| {_md_cell(', '.join(_str_list(row.get('ips')))) or '-'} "
@@ -691,17 +882,33 @@ def render_markdown(payload: Dict[str, Any]) -> str:
                     f"| {_md_cell(', '.join(_str_list(row.get('roles')))) or '-'} |"
                 )
         else:
-            lines.append("*本轮没有可展示的主机(清单为空)。*")
+            lines.append(
+                tr(
+                    "*本轮没有可展示的主机(清单为空)。*",
+                    "*No hosts to show this round (the inventory is empty).*",
+                )
+            )
         # 清单自己也可能被 INVENTORY_MAX_ROWS 截断,和"报告只列前 60 行"是两件事,
         # 必须分别说清楚:一个说"这里只展示一部分",另一个说"数据本身只有一部分"。
         parts: List[str] = []
         if inventory.get("truncated"):
-            parts.append(f"清单本身已截断(全量 {inventory.get('total') or 0} 台)")
+            parts.append(
+                tr(
+                    f"清单本身已截断(全量 {inventory.get('total') or 0} 台)",
+                    f"Inventory itself was truncated ({inventory.get('total') or 0} host(s) total)",
+                )
+            )
         if len(inv_rows) > _MD_INVENTORY_ROWS:
-            parts.append(f"仅显示前 {_MD_INVENTORY_ROWS} 行 / 共 {len(inv_rows)} 行")
+            parts.append(
+                tr(
+                    f"仅显示前 {_MD_INVENTORY_ROWS} 行 / 共 {len(inv_rows)} 行",
+                    f"Showing the first {_MD_INVENTORY_ROWS} rows of {len(inv_rows)}",
+                )
+            )
         if parts:
             lines.append("")
-            lines.append("> " + ",".join(parts + ["完整数据见 json/csv"]))
+            parts.append(tr("完整数据见 json/csv", "see json/csv for the full data"))
+            lines.append("> " + ("," if lang == "zh" else "; ").join(parts))
         if inventory.get("note"):
             # inventory.note 是英文的覆盖度说明(截断 / 解析预算),和 probe_note 同调性:
             # 它是"这份清单有多可信"的唯一一句话,不能只留在 json 里。
@@ -720,9 +927,13 @@ def render_markdown(payload: Dict[str, Any]) -> str:
         if isinstance(zone, dict)
     ]
     if inventory and zones:
-        lines.append("## 泛解析(Wildcard DNS)")
+        lines.append(f"## {tr('泛解析(Wildcard DNS)', 'Wildcard DNS')}")
         lines.append("")
-        lines.append("| 通配基域 | 所在 zone | 命中率 | 样本 IP | TTL | 命中主机 | 其中按真名保留 |")
+        lines.append(
+            f"| {tr('通配基域', 'Wildcard label')} | {tr('所在 zone', 'Zone')} | "
+            f"{tr('命中率', 'Hit rate')} | {tr('样本 IP', 'Sample IPs')} | TTL | "
+            f"{tr('命中主机', 'Matched hosts')} | {tr('其中按真名保留', 'Kept by real name')} |"
+        )
         lines.append("|---|---|---|---|---|---|---|")
         for zone in zones:
             rate = zone.get("hit_rate")
@@ -732,7 +943,10 @@ def render_markdown(payload: Dict[str, Any]) -> str:
                 rate_cell = "-"
             samples = zone.get("samples")
             if samples:
-                rate_cell += f"({samples} 个随机标签)"
+                rate_cell += tr(
+                    f"({samples} 个随机标签)",
+                    f" ({samples} random labels)",
+                )
             ips = _str_list(zone.get("ips"))
             lines.append(
                 f"| `{_md_cell(zone.get('label') or ('*.' + str(zone.get('parent') or '')))}` "
@@ -745,9 +959,16 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             )
         lines.append("")
         lines.append(
-            "> 命中率 = 随机标签里能解析成功的比例(≥80% 才判定为通配)。这些名字**仍然留在清单里**"
-            "(标 `(通配)`、排在最后),但不算作资产、不进探活队列;"
-            "证书透明度日志里出现过的名字按真名保留(计入「解析到 IP」)。"
+            tr(
+                "> 命中率 = 随机标签里能解析成功的比例(≥80% 才判定为通配)。这些名字**仍然留在清单里**"
+                "(标 `(通配)`、排在最后),但不算作资产、不进探活队列;"
+                "证书透明度日志里出现过的名字按真名保留(计入「解析到 IP」)。",
+                "> Hit rate = share of random labels that resolved (≥80% is required to "
+                "classify as wildcard). These names **remain in the inventory** "
+                "(marked `(wildcard)`, sorted last), but are not counted as assets and are not "
+                "probed; names seen in Certificate Transparency logs are kept under their "
+                "real names (counted as 'resolved to IP').",
+            )
         )
         lines.append("")
 
@@ -757,7 +978,7 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # 读者会以为功能坏了;而真相通常是"这些主机都在 CDN 后面"或"没有开放端口证据"。
     # 理由来自 device_note,由 inventory.py 在组装时写好。
     if inventory:
-        lines.append("## 主机型号 / 设备")
+        lines.append(f"## {tr('主机型号 / 设备', 'Host model / device')}")
         lines.append("")
         identified = [
             row
@@ -765,13 +986,16 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             if _as_dict(row.get("device")).get("vendor") or _as_dict(row.get("device")).get("model")
         ]
         if identified:
-            lines.append("| 主机 | 厂商 | 型号 | 类别 | 置信度 |")
+            lines.append(
+                f"| {tr('主机', 'Host')} | {tr('厂商', 'Vendor')} | {tr('型号', 'Model')} | "
+                f"{tr('类别', 'Category')} | {tr('置信度', 'Confidence')} |"
+            )
             lines.append("|---|---|---|---|---|")
             for row in _limit(identified, _MD_DEVICE_ROWS):
                 device = _as_dict(row.get("device"))
                 lines.append(
                     f"| `{_md_cell(row.get('host'))}` "
-                    f"| {_md_cell(device.get('vendor')) or '-'} "
+                    f"| {_md_cell(_md_known(device.get('vendor'), lang)) or '-'} "
                     f"| {_md_cell(device.get('model')) or '-'} "
                     f"| {_md_cell(device.get('category')) or '-'} "
                     f"| {_md_cell(device.get('confidence')) or '-'} |"
@@ -779,16 +1003,32 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             if len(identified) > _MD_DEVICE_ROWS:
                 lines.append("")
                 lines.append(
-                    f"> 仅显示前 {_MD_DEVICE_ROWS} 行 / 共 {len(identified)} 行,完整数据见 json/csv"
+                    tr(
+                        f"> 仅显示前 {_MD_DEVICE_ROWS} 行 / 共 {len(identified)} 行,"
+                        "完整数据见 json/csv",
+                        f"> Showing the first {_MD_DEVICE_ROWS} rows of {len(identified)}; "
+                        "see json/csv for the full data",
+                    )
                 )
         else:
-            lines.append("*本轮没有任何主机给出厂商/型号证据。*")
-        reasons = _devices_without_model_reasons(inv_rows)
+            lines.append(
+                tr(
+                    "*本轮没有任何主机给出厂商/型号证据。*",
+                    "*No host provided vendor/model evidence this round.*",
+                )
+            )
+        reasons = _devices_without_model_reasons(inv_rows, lang)
         if reasons:
             lines.append("")
-            lines.append(_reason_line(reasons))
+            lines.append(_reason_line(reasons, lang=lang))
         lines.append("")
-        lines.append("> 型号由 SNMP/CPE/横幅/响应头推断,置信度 low 的行仅供参考。")
+        lines.append(
+            tr(
+                "> 型号由 SNMP/CPE/横幅/响应头推断,置信度 low 的行仅供参考。",
+                "> Models are inferred from SNMP/CPE/banners/response headers; "
+                "rows with low confidence are for reference only.",
+            )
+        )
         lines.append("")
 
     # ---- IP 画像 ----
@@ -797,9 +1037,12 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # 扫到的结果,措辞必须写清楚:它不是本次扫描的结论,只是"这个 IP 上曾有这些端口"。
     intel_by_ip = _ip_intel_map(result)
     if intel_by_ip:
-        lines.append("## IP 画像")
+        lines.append(f"## {tr('IP 画像', 'IP profile')}")
         lines.append("")
-        lines.append("| IP | ASN | 国家 | 云/CDN | PTR | 第三方端口 |")
+        lines.append(
+            f"| IP | ASN | {tr('国家', 'Country')} | {tr('云/CDN', 'Cloud/CDN')} | PTR | "
+            f"{tr('第三方端口', 'Third-party ports')} |"
+        )
         lines.append("|---|---|---|---|---|---|")
         ordered_ips = sorted(intel_by_ip, key=_ip_sort_key)
         for ip in _limit(ordered_ips, _MD_IP_INTEL_ROWS):
@@ -808,30 +1051,49 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             lines.append(
                 f"| `{_md_cell(ip)}` | {_md_cell(intel.get('asn')) or '-'} "
                 f"| {_md_cell(intel.get('country')) or '-'} "
-                f"| {_md_cell(intel.get('cloud')) or '-'} "
+                f"| {_md_cell(_md_known(intel.get('cloud'), lang)) or '-'} "
                 f"| {_md_cell(', '.join(_str_list(intel.get('ptr')))) or '-'} "
                 f"| {_md_cell(ports) or '-'} |"
             )
         lines.append("")
-        notes = ["第三方端口来自 Shodan InternetDB,非本次扫描结果"]
+        notes = [
+            tr(
+                "第三方端口来自 Shodan InternetDB,非本次扫描结果",
+                "Third-party ports come from Shodan InternetDB and are not the result of this scan",
+            )
+        ]
         if len(ordered_ips) > _MD_IP_INTEL_ROWS:
-            notes.append(f"仅显示前 {_MD_IP_INTEL_ROWS} 个 IP / 共 {len(ordered_ips)} 个")
-        lines.append("> " + ",".join(notes))
+            notes.append(
+                tr(
+                    f"仅显示前 {_MD_IP_INTEL_ROWS} 个 IP / 共 {len(ordered_ips)} 个",
+                    f"Showing the first {_MD_IP_INTEL_ROWS} of {len(ordered_ips)} IPs",
+                )
+            )
+        lines.append("> " + ("," if lang == "zh" else "; ").join(notes))
         lines.append("")
 
     # ---- 邮件 ----
     if email:
-        lines.append("## 邮件伪造风险")
+        lines.append(f"## {tr('邮件伪造风险', 'Email spoofing risk')}")
         lines.append("")
         p = email.get("primary") or {}
         lines.append(
-            f"- 主域 `{p.get('domain', domain)}`: **{p.get('risk_level', '-')}** "
-            f"(可伪造: {'是' if p.get('is_spoofable') else '否'})"
+            f"- {tr('主域', 'Primary domain')} `{p.get('domain', domain)}`: "
+            f"**{p.get('risk_level', '-')}** "
+            f"({tr('可伪造', 'Spoofable')}: "
+            f"{tr('是', 'Yes') if p.get('is_spoofable') else tr('否', 'No')})"
         )
-        lines.append(f"- DMARC 子域策略: {email.get('subdomain_policy') or '无'}")
         lines.append(
-            f"- 子域审计: {email.get('total_subdomains_audited', 0)} 个,"
-            f"其中可伪造 {email.get('spoofable_subdomains', 0)} 个"
+            f"- {tr('DMARC 子域策略', 'DMARC subdomain policy')}: "
+            f"{email.get('subdomain_policy') or tr('无', 'None')}"
+        )
+        lines.append(
+            tr(
+                f"- 子域审计: {email.get('total_subdomains_audited', 0)} 个,"
+                f"其中可伪造 {email.get('spoofable_subdomains', 0)} 个",
+                f"- Subdomain audit: {email.get('total_subdomains_audited', 0)} audited, "
+                f"{email.get('spoofable_subdomains', 0)} spoofable",
+            )
         )
         lines.append("")
         risky = [
@@ -840,13 +1102,16 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             if s.get("risk_level") in ("Critical", "Warning")
         ]
         if risky:
-            lines.append("| 子域 | 等级 | 自有 SPF | 自有 MX |")
+            lines.append(
+                f"| {tr('子域', 'Subdomain')} | {tr('等级', 'Risk level')} | "
+                f"{tr('自有 SPF', 'Own SPF')} | {tr('自有 MX', 'Own MX')} |"
+            )
             lines.append("|---|---|---|---|")
             for sub in _limit(risky, 30):
                 lines.append(
                     f"| `{_md_cell(sub.get('domain'))}` | {_md_cell(sub.get('risk_level'))} "
-                    f"| {'是' if sub.get('has_own_spf') else '否'} "
-                    f"| {'是' if sub.get('has_own_mx') else '否'} |"
+                    f"| {tr('是', 'Yes') if sub.get('has_own_spf') else tr('否', 'No')} "
+                    f"| {tr('是', 'Yes') if sub.get('has_own_mx') else tr('否', 'No')} |"
                 )
             lines.append("")
 
@@ -857,22 +1122,33 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # 没被证实的东西必须一眼看得出来。
     identity = enrichment.get("identity") if isinstance(enrichment, dict) else None
     if identity and (identity.get("usernames") or []):
-        lines.append("## 品牌 / 身份面(线索)")
+        lines.append(
+            f"## {tr('品牌 / 身份面(线索)', 'Brand / identity surface (leads)')}"
+        )
         lines.append("")
         checked = identity.get("sites_checked") or 0
         lines.append(
-            "- **检查的用户名**: "
+            f"- **{tr('检查的用户名', 'Usernames checked')}**: "
             + ", ".join(f"`{_md_cell(name)}`" for name in identity["usernames"])
         )
-        lines.append(f"- **平台数**: {checked if checked else '全部(未限制)'}")
+        lines.append(
+            f"- **{tr('平台数', 'Platforms')}**: "
+            f"{checked if checked else tr('全部(未限制)', 'All (unrestricted)')}"
+        )
         accounts = identity.get("accounts") or []
-        lines.append(f"- **命中**: {len(accounts)} 个已存在的账号")
+        if lang == "en":
+            lines.append(f"- **Matches**: {len(accounts)} existing account(s)")
+        else:
+            lines.append(f"- **命中**: {len(accounts)} 个已存在的账号")
         lines.append("")
         if identity.get("note"):
             lines.append(f"> {_md_cell(identity['note'])}")
             lines.append("")
         if accounts:
-            lines.append("| 用户名 | 平台 | 主页 |")
+            lines.append(
+                f"| {tr('用户名', 'Username')} | {tr('平台', 'Platform')} | "
+                f"{tr('主页', 'Profile')} |"
+            )
             lines.append("|---|---|---|")
             for account in _limit(accounts, 60):
                 url = account.get("url") or ""
@@ -886,9 +1162,12 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     # ---- 数据源 ----
     sources = payload.get("sources") or []
     if sources:
-        lines.append("## 数据源健康")
+        lines.append(f"## {tr('数据源健康', 'Source health')}")
         lines.append("")
-        lines.append("| 源 | 状态 | 条数 | 备注 |")
+        lines.append(
+            f"| {tr('源', 'Source')} | {tr('状态', 'Status')} | "
+            f"{tr('条数', 'Count')} | {tr('备注', 'Note')} |"
+        )
         lines.append("|---|---|---|---|")
         for src in sources:
             # 三态,不是两态:ok / skipped / 失败。
@@ -897,9 +1176,9 @@ def render_markdown(payload: Dict[str, Any]) -> str:
             if src.get("ok"):
                 status = "ok"
             elif src.get("skipped"):
-                status = "跳过"
+                status = tr("跳过", "Skipped")
             else:
-                status = "失败"
+                status = tr("失败", "Failed")
             lines.append(
                 f"| {_md_cell(src.get('name'))} | {status} "
                 f"| {src.get('count', 0)} | {_md_cell(src.get('detail')) or '-'} |"
@@ -909,8 +1188,12 @@ def render_markdown(payload: Dict[str, Any]) -> str:
     lines.append("---")
     lines.append("")
     lines.append(
-        "由 [ReconifyX](https://github.com/Cat-liko/ReconifyX-V2) 生成。"
-        "请仅对已授权的目标使用本工具。"
+        tr(
+            "由 [ReconifyX](https://github.com/Cat-liko/ReconifyX-V2) 生成。"
+            "请仅对已授权的目标使用本工具。",
+            "Generated by [ReconifyX](https://github.com/Cat-liko/ReconifyX-V2). "
+            "Use this tool only against targets you are authorized to test.",
+        )
     )
     lines.append("")
     return "\n".join(lines)
@@ -919,12 +1202,15 @@ def render_markdown(payload: Dict[str, Any]) -> str:
 # ==================== 分发 ====================
 
 
-def render(fmt: str, payload: Dict[str, Any]) -> tuple[str, str, str]:
-    """按格式渲染,返回 (内容, MIME, 扩展名)。未知格式由调用方提前拦掉。"""
+def render(fmt: str, payload: Dict[str, Any], lang: str = "zh") -> tuple[str, str, str]:
+    """按格式渲染,返回 (内容, MIME, 扩展名)。未知格式由调用方提前拦掉。
+
+    ``lang`` 只对 Markdown 有意义;JSON / CSV 是机器可读快照,保持原样。
+    """
     if fmt == "csv":
         return render_csv(payload), *EXPORT_FORMATS["csv"]
     if fmt == "md":
-        return render_markdown(payload), *EXPORT_FORMATS["md"]
+        return render_markdown(payload, lang), *EXPORT_FORMATS["md"]
     return render_json(payload), *EXPORT_FORMATS["json"]
 
 

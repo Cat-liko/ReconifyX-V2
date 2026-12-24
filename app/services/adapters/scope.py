@@ -456,7 +456,7 @@ def active_scope_reason(
         return (
             "active scanning is per-scan consent in this deployment "
             "(ADAPTER_ACTIVE_SCOPE=consent) and this call did not ask for it; "
-            "select 主动探测 (or pass --mode active|both) to allow HTTP/TCP to the target"
+            "select Active probing (or pass --mode active|both) to allow HTTP/TCP to the target"
         )
     if is_authorized(target, settings, today=today):
         return None
@@ -567,7 +567,7 @@ def note(settings: Any, target: str, today: Optional[date] = None) -> str:
     if mode == SCOPE_CONSENT:
         return (
             "active scope = per-scan consent: no domain allowlist is consulted; "
-            "HTTP/TCP is sent only when the scan itself selects 主动探测 "
+            "HTTP/TCP is sent only when the scan itself selects Active probing "
             "(ADAPTER_ACTIVE_SCOPE=consent)"
         )
     if mode == SCOPE_OFF:
