@@ -658,7 +658,10 @@ async def test_garbage_output_never_raises(monkeypatch, adapter_cls):
     settings = make_settings(
         ADAPTER_SCREENSHOTS_ENABLED=True, ADAPTER_SN1PER_ENABLED=True, NAABU_PASSIVE_ONLY=False
     )
-    if not adapter_cls(settings).is_available():
+    # is_available() 只回答“配置允许吗”；needs_root / 授权等运行闸门也会让
+    # run() 返回 skipped（例如 Ubuntu runner 非 root 下的 sn1per）。先问完整的
+    # gate，避免把合法的“未执行”误当成空输出处理失败。
+    if adapter_cls(settings)._gate_reason(TARGET):
         # 平台/配置门槛(例如 sn1per 只在 Linux,gowitness 需明确同意)
         result = await _run_async(adapter_cls, monkeypatch, "garbage", settings=settings)
         assert result.skipped is True
@@ -675,7 +678,9 @@ async def test_empty_output_is_graceful(monkeypatch, adapter_cls):
     settings = make_settings(
         ADAPTER_SCREENSHOTS_ENABLED=True, ADAPTER_SN1PER_ENABLED=True, NAABU_PASSIVE_ONLY=False
     )
-    if not adapter_cls(settings).is_available():
+    # 同 test_garbage_output_never_raises：Linux 非 root 下 sn1per 的
+    # is_available() 为 True，但运行闸门会把它 skip；那是预期结果，不是空输出失败。
+    if adapter_cls(settings)._gate_reason(TARGET):
         result = await _run_async(adapter_cls, monkeypatch, "", settings=settings)
         assert result.skipped is True
         return

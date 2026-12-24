@@ -199,8 +199,15 @@ def _layout_candidates(folder: Path, binary: str) -> Iterator[Path]:
         yield folder / binary
     for suffix in (".exe", ".cmd", ".bat", ".com"):
         yield folder / (binary + suffix)
-    if os.name != "nt":
-        yield folder / binary
+    if os.name != "nt" and not binary.lower().endswith(".py"):
+        # POSIX 上无后缀的二进制可以直接执行，但“文件在”仍不等于“能跑”：
+        # 仓库里那个 0644 的 WhatWeb `whatweb` 脚本不能被当成可直接执行的入口。
+        bare = folder / binary
+        try:
+            if bare.is_file() and os.access(bare, os.X_OK):
+                yield bare
+        except OSError:
+            pass
 
 
 def _layout_binary(name: str, binary: str) -> Optional[str]:
@@ -212,8 +219,9 @@ def _layout_binary(name: str, binary: str) -> Optional[str]:
     仓库原样克隆下来的脚本 —— 比如 WhatWeb 仓库里那个**没有后缀**的 `whatweb`
     文件(它必须由 ruby 执行)。把"存在同名文件"一律当成"这个工具就绪",下一次
     真正调用时就会以 `WinError 193 (不是有效的 Win32 应用程序)` 结束,而那
-    通常出现在扫描中途,读起来像"工具偶发失败"。所以这里只认 `.exe/.cmd/.bat/
-    .com`,加上按约定真的能跑的 `.py`(SpiderFoot 的 `sf.py`)。
+    通常出现在扫描中途,读起来像"工具偶发失败"。所以 Windows 上只认
+    `.exe/.cmd/.bat/.com`,加上按约定真的能跑的 `.py`(SpiderFoot 的 `sf.py`);
+    POSIX 源码运行时的无后缀候选还必须有执行位。
     """
     try:
         from app.core.config import default_tool_dir

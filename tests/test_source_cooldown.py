@@ -69,10 +69,13 @@ class TestRateLimited:
 class TestStateFile:
     def test_roundtrip(self, tmp_path):
         settings = cooldown_settings(tmp_path)
-        span = state.note_rate_limit(settings, "hackertarget", 600)
+        # 固定一个毫秒小数部分会“四舍五入进位”的时刻：until 曾经用 round(..., 3)
+        # 写回，可能比额定 span 多出不到 1ms，Linux/macOS 的 CI 上因此偶发红。
+        now = 1_000_000.0006
+        span = state.note_rate_limit(settings, "hackertarget", 600, now=now)
 
         assert span == 600
-        assert 590 <= state.cooldown_remaining(settings, "hackertarget") <= 600
+        assert 590 <= state.cooldown_remaining(settings, "hackertarget", now=now) <= 600
         assert state.cooldown_remaining(settings, "wayback") == 0
 
     def test_default_cooldown_when_upstream_is_silent(self, tmp_path):

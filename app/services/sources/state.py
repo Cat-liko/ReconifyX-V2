@@ -235,7 +235,10 @@ def note_rate_limits(
         )
         key = str(name)
         data[key] = {
-            "until": round(reference + span, 3),
+            # 向下取整，不能四舍五入：向上舍入能把 until 推到 reference + span 之后，
+            # 刚记下的冷却就可能比申请的 span 多出不到 1ms；span 恰好等于上限时，
+            # 读取侧还会把这条自己写的记录当成“超出上限的损坏数据”丢掉。
+            "until": math.floor((reference + span) * 1000.0) / 1000.0,
             "seconds": round(span, 1),
             "noted_at": round(reference, 3),
             "reason": str(reason or "")[:120],

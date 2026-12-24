@@ -39,6 +39,13 @@
 `/api/meta?lang=en` 返回 `Discovery` 计划卡。`ReconifyX.spec` 显式排除 Pillow
 （pygments 的可选图片后端，本程序不用）—— 否则装了 Pillow 的开发机会让 exe 平白胖 7 MB。
 
+**发布后 CI 修复（同日）**：打包冒烟的默认断言仍停在 1.1.8 之前的 `4/12`，而当前产品
+事实是 `5/13`（新增 `subdomaincenter`），导致 CI 的打包 job 和 Release 的构建 job
+都以“期望 4/12，实际 5/13”失败；现已把脚本默认值与文档对齐。同时修了三个跨平台/计时
+问题：POSIX 无后缀入口必须带执行位；冷却的 `until` 写回改为向下取整，不再因四舍五入
+比额定 `span` 多不到 1ms；sn1per 的空输出用例先检查完整运行闸门（Linux 非 root 下
+预期 skipped）。CI 矩阵与 Release 重跑均为绿色，exe 重新打包后的 SHA-256 见 Release。
+
 ## [2.0.0] - 2026-12-14
 
 **清单开始说真话。** 1.1.9 引入资产清单时留了一笔 P0 欠账，1.1.10 只做了预算治理，

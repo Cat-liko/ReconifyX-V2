@@ -14,9 +14,9 @@
 
       1. `version` 打出来的版本号 == 源码里的 VERSION
          守的是：entrypoint、配置、冻结后的模块导入链真的连上了。
-      2. `tools` 里“被动冗余源 N/12 在用”的 N == 4（且分母 == 12）
-         守的是：12 个源模块确实被打进了 PYZ，且出厂启用的 4 个免 key 源
-         （hackertarget / urlscan / wayback / rapiddns）按预期被选中。
+      2. `tools` 里“被动冗余源 N/13 在用”的 N == 5（且分母 == 13）
+         守的是：13 个源模块确实被打进了 PYZ，且出厂启用的 5 个免 key 源
+         （hackertarget / urlscan / wayback / rapiddns / subdomaincenter）按预期被选中。
          N=0 是“模块没被包含”的签名；分母变小则说明整个包都没进来。
       3. `--help` 退出码 0
          守的是：冻结后的 argparse 在打印帮助时不会因为编码/导入问题崩掉
@@ -35,12 +35,12 @@
     却忘了改断言，冒烟会变成“永远通过”的装饰。
 
 .PARAMETER ExpectedPassiveSources
-    出厂默认启用的被动冗余源数量，默认 4。
-    这个数字是产品事实（见交付说明：“被动冗余源 4/12 在用”）；只有当你真的增加/
+    出厂默认启用的被动冗余源数量，默认 5。
+    这个数字是产品事实（见交付说明：“被动冗余源 5/13 在用”）；只有当你真的增加/
     减少“免 key 且默认开”的源时才改它，并且要在同一次提交里说明原因。
 
 .PARAMETER ExpectedPassiveTotal
-    注册的被动源总数，默认 12。
+    注册的被动源总数，默认 13。
     为什么要连分母一起断言：PyInstaller 漏打模块时分子会变 0，但“整个包都没进来”
     时分子和分母会一起变小（0/0）。只盯分子的断言会把后者放过去。
 
@@ -64,8 +64,8 @@
 param(
     [string]$ExePath = "dist\ReconifyX.exe",
     [string]$ConfigPath = "app\core\config.py",
-    [int]$ExpectedPassiveSources = 4,
-    [int]$ExpectedPassiveTotal = 12
+    [int]$ExpectedPassiveSources = 5,
+    [int]$ExpectedPassiveTotal = 13
 )
 
 Set-StrictMode -Version Latest
