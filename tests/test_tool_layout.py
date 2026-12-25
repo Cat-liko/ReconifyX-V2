@@ -173,6 +173,36 @@ class TestShellEchoNoise:
         assert info.ok is True
         assert info.version == "2.2.4"  # 不是目录名里的 9.9.9
 
+    def test_error_traceback_path_cannot_make_a_broken_tool_ready(self, monkeypatch):
+        """Ruby 的 LoadError 把带版本号的安装目录打进错误信息的路径里。"""
+        tool = r"C:\ReconifyX-2.2.0-windows-x64-full\tools\bin\whatweb.cmd"
+        probe = (
+            "<internal:C:/ReconifyX-2.2.0-windows-x64-full/tools/ruby/lib/ruby/"
+            "3.3.0/rubygems/core_ext/kernel_require.rb>:136:in `require': "
+            "cannot load such file -- lib/whatweb (LoadError)\n"
+        )
+
+        async def fake_execute(argv, **kwargs):
+            return runner.CommandResult(
+                argv=[str(a) for a in argv], returncode=1, stdout=probe, stderr=""
+            )
+
+        monkeypatch.setattr(runner, "execute", fake_execute)
+        monkeypatch.setattr(runner, "which", lambda name, extra_dir="": tool)
+        locate.clear_cache()
+
+        info = asyncio.run(
+            locate.resolve(
+                "whatweb",
+                settings=make_settings(),
+                binary="whatweb",
+                version_argv=(("--version",),),
+            )
+        )
+
+        assert info.ok is False
+        assert info.version is None
+
     def test_resolve_reads_the_real_version_not_the_directory_name(self, monkeypatch):
         async def fake_execute(argv, **kwargs):
             return runner.CommandResult(

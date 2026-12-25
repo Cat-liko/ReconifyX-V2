@@ -94,6 +94,24 @@ def _strip_tool_path(text: str, path: str) -> str:
     return text
 
 
+_VERSION_PATH_RX = re.compile(
+    r"(?i)[a-z]:[\\/][^\r\n<>\"']*"
+    r"|\\\\[^\s<>\"']+"
+    r"|(?<!\S)/(?:[^\s/]+/)+[^\s<>\"']*"
+    r"|https?://[^\s<>\"']+"
+)
+
+
+def _strip_any_paths(text: str) -> str:
+    """版本匹配前去掉所有绝对路径/URL。
+
+    只屏蔽“工具自己的入口路径”不够：Ruby 的 LoadError、Python traceback 会把
+    入口所在目录里的版本号（例如 `ReconifyX-2.2.0-.../kernel_require.rb`）原样
+    打在错误信息里。失败进程同样会被读到输出，不能让它靠错误信息冒充“就绪”。
+    """
+    return _VERSION_PATH_RX.sub("<path>", text) if text else text
+
+
 @dataclass
 class ToolInfo:
     """一个外部工具的定位结果。"""
@@ -354,7 +372,8 @@ async def resolve(
             continue
         # 版本只从“去掉工具完整路径”的文本里读：Usage 路径可能含 2.2.0 这类
         # 目录名，否则它会被当成工具版本（真实事故：gau 2.2.4 被报成 2.2.0）。
-        match = re.search(version_regex, _strip_tool_path(combined, path))
+        version_text = _strip_any_paths(_strip_tool_path(combined, path))
+        match = re.search(version_regex, version_text)
         if match:
             version = match.group(1) if match.groups() else match.group(0)
             break

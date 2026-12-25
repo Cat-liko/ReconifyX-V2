@@ -44,6 +44,16 @@ endorses ReconifyX.
 - `tools/BUNDLED-TOOLS.json` — versions, entry points, SHA-256 digests, licenses and
   upstream URLs for the 18 tools.
 
+## Local portability patch
+
+WhatWeb 0.6.4 is modified only in its startup path handling: on RubyInstaller for
+Windows, the upstream absolute Unicode `$LOAD_PATH` plus `require 'lib/whatweb'`
+fails when the bundle is extracted under a path containing Chinese characters. The
+bundled copy uses a relative load path / `require './lib/...'`, and
+`tools/bin/whatweb.cmd` changes into `tools/whatweb` before launching Ruby. No
+plugin, scanning, parsing or reporting logic is changed. The full patched source is
+in `tools/whatweb/`; details are in `tools/whatweb/WHATWEB-WINDOWS-PATH-PATCH.md`.
+
 `gowitness` and `sn1per` are **not** bundled: gowitness is off by default and requires a
 separate multi-hundred-MB browser download; sn1per is Linux-only and root-only.
 

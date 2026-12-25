@@ -21,7 +21,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1677%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1678%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -212,7 +212,8 @@ D:\Rx\
 - nmap 7.92（连同 NSE 脚本与数据文件）、nuclei 3.11.1（连同 takeover 模板）；
 - Python 工具 wafw00f、sherlock、theHarvester、spiderfoot，连同各自的 CPython 3.10 /
   3.14 运行环境；
-- WhatWeb 及其所需的 Ruby 运行时。
+- WhatWeb 及其所需的 Ruby 运行时（仅对其启动加载做一处 Windows 非 ASCII 路径修复；
+  扫描逻辑未改，见 `tools\whatweb\WHATWEB-WINDOWS-PATH-PATCH.md`）。
 
 **为什么放在 Release 而不是 git 源码包里**：这些是第三方二进制，仅 `nuclei.exe` 就
 145 MB，超过 GitHub 对仓库单个文件的 100 MB 硬限制，全量解压也超过 1.2 GB。把它们塞进
@@ -224,12 +225,14 @@ GitHub 的分发通道，下载的是同一个 GitHub 项目，只是不再要�
 
 - 工具入口改为相对路径（`tools\bin\*.cmd`），Python 使用随包的 CPython 运行时；
   `PYTHON_BIN` 自动查找新增 `tools\py310\python.exe` 布局。整个目录换盘符、带中文/空格
-  的路径仍能找到工具（发布前在带空格的中文目录实测 18/18）；
+  的路径仍能找到工具（发布前在带空格的中文目录实测 18/18；WhatWeb 还实跑了一次
+  `example.com` 扫描，产出 Title/Server/HTML5 等预期插件）；
 - Nuclei 调用会显式传 `-t <包内 templates>`，不再依赖用户机器上
   `nuclei\.templates-config.json` 指向的旧目录或联网更新；
-- 版本探测先去掉工具自身的完整路径，避免解压目录带版本号时（例如
-  `ReconifyX-2.2.0-...`）被 `Usage of D:\...\2.2.0...` 抢先匹配；实测 gau 仍报 2.2.4，
-  而不会误报成 2.2.0；
+- 版本探测先屏蔽工具自身路径以及错误信息/堆栈里的所有绝对路径，避免解压目录带版本号
+  时（例如 `ReconifyX-2.2.0-...`）被 `Usage of D:\...\2.2.0...` 或 Ruby `LoadError`
+  抢先匹配。实测 gau 仍报 2.2.4，而一个加载失败的 WhatWeb 也不会再凭错误路径里的
+  2.2.0 被误判为“就绪”；
 - `tools\BUNDLED-TOOLS.json` 记录 18 个工具版本、入口、SHA-256、许可证与上游地址；
   `THIRD-PARTY-NOTICES.md` / `tools\LICENSES` 随包提供，`tools\go-build-info.txt` 记录
   Go 二进制内嵌的模块依赖清单。
@@ -891,8 +894,8 @@ pwsh -File scripts\assemble_windows_full_bundle.ps1 `
 
 脚本会先在成品目录里跑 `ReconifyX.exe preflight --strict` 验证 18/18，再移除临时
 `data\`/`res\` 并压缩。Release 工作流使用固定、带 SHA-256 校验的
-`ReconifyX-windows-x64-toolchain-v1.zip`（工具链资产，放在 tag
-`windows-toolchain-v1` 的预发布里），不会每次重新从上游漂移版本。许可证与来源见
+`ReconifyX-windows-x64-toolchain-v2.zip`（工具链资产，放在 tag
+`windows-toolchain-v2` 的预发布里），不会每次重新从上游漂移版本。许可证与来源见
 [`docs/THIRD-PARTY-NOTICES.md`](docs/THIRD-PARTY-NOTICES.md)。
 
 ## 已知限制

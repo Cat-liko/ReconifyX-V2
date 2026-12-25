@@ -25,7 +25,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1677%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1678%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -168,7 +168,9 @@ The bundle contains the complete default set, not just the app:
 - nmap 7.92 with its NSE scripts/data, and nuclei 3.11.1 with the takeover templates;
 - Python tools wafw00f, sherlock, theHarvester and spiderfoot with their CPython 3.10 /
   3.14 runtimes;
-- WhatWeb and the Ruby runtime it needs.
+- WhatWeb and the Ruby runtime it needs (one startup-only portability fix for Windows
+  paths outside ASCII; scan logic is unchanged — see
+  `tools\whatweb\WHATWEB-WINDOWS-PATH-PATCH.md`).
 
 **Why a Release asset instead of committing it to git**: `nuclei.exe` alone is 145 MB,
 above GitHub's 100 MB per-file repository limit, and the extracted payload is over
@@ -181,13 +183,15 @@ This release also closes the portability gaps found while testing the bundle:
 - tool shims use relative paths (`tools\bin\*.cmd`) and Python comes from the bundled
   CPython runtime; `PYTHON_BIN` now also finds `tools\py310\python.exe`. Moving the
   whole folder (including Chinese/space paths) still finds all 18 tools — tested 18/18
-  before release;
+  before release; WhatWeb also ran a real scan of `example.com` there and reported
+  the expected Title/Server/HTML5 plugins;
 - Nuclei receives `-t <bundled templates>` explicitly, so it no longer depends on a
   stale `nuclei\.templates-config.json` on the user's machine or an update over the
   network;
-- version probing masks the tool's own full path: extracting to
-  `ReconifyX-2.2.0-...` can no longer make `Usage of D:\...\2.2.0...` masquerade as a
-  version. gau still reports 2.2.4 rather than 2.2.0;
+- version probing masks the tool path and every absolute path in error output/tracebacks:
+  extracting to `ReconifyX-2.2.0-...` can no longer make `Usage of D:\...\2.2.0...` or
+  a Ruby `LoadError` masquerade as a version. gau still reports 2.2.4, and a WhatWeb
+  whose load failed is no longer called "ready" just because an error path contains 2.2.0;
 - `tools\BUNDLED-TOOLS.json` records the version, entry point, SHA-256, license and
   upstream URL of all 18 tools; `THIRD-PARTY-NOTICES.md` / `tools\LICENSES` ship with
   the archive, and `tools\go-build-info.txt` lists the Go modules embedded in each
@@ -851,8 +855,8 @@ pwsh -File scripts\assemble_windows_full_bundle.ps1 `
 
 It runs `ReconifyX.exe preflight --strict` inside the assembled directory and requires
 18/18 before removing the temporary `data\`/`res\` and compressing. The release workflow
-uses a pinned, SHA-256-verified `ReconifyX-windows-x64-toolchain-v1.zip` stored in a
-prerelease tagged `windows-toolchain-v1`, so tool versions do not drift between
+uses a pinned, SHA-256-verified `ReconifyX-windows-x64-toolchain-v2.zip` stored in a
+prerelease tagged `windows-toolchain-v2`, so tool versions do not drift between
 releases. Licenses and provenance are in
 [`docs/THIRD-PARTY-NOTICES.md`](docs/THIRD-PARTY-NOTICES.md).
 

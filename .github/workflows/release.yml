@@ -14,9 +14,9 @@ permissions:
 # asset of the non-app prerelease tag below. Update both values together when the
 # toolchain is intentionally upgraded (never download whatever "latest" happens to be).
 env:
-  TOOLCHAIN_RELEASE_TAG: windows-toolchain-v1
-  TOOLCHAIN_ASSET: ReconifyX-windows-x64-toolchain-v1.zip
-  TOOLCHAIN_SHA256: 8573063782528f9d6fc2d8e25cc9b0944e4edf287b0ca2f6b4392fad5da2a398
+  TOOLCHAIN_RELEASE_TAG: windows-toolchain-v2
+  TOOLCHAIN_ASSET: ReconifyX-windows-x64-toolchain-v2.zip
+  TOOLCHAIN_SHA256: 8a6ff219efdc77c67345830beaf26d5d9f5d7c122c327e320ed39061eff2b132
 
 jobs:
   build-exe:
