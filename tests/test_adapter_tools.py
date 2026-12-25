@@ -582,6 +582,17 @@ class TestNuclei:
         for forbidden in ("-dast", "-fuzz", "-code", "-headless", "-automatic-scan", "-pd", "-auth"):
             assert forbidden not in argv, forbidden
 
+    def test_bundled_templates_are_passed_explicitly(self, tmp_path, monkeypatch):
+        """随包模板要固定传给 nuclei，不能依赖另一台机器的用户配置/默认目录。"""
+        templates = tmp_path / "templates"
+        (templates / "http").mkdir(parents=True)
+        (templates / "http" / "takeover.yaml").write_text("id: demo\n", encoding="utf-8")
+        monkeypatch.setenv("NUCLEI_TEMPLATES", str(templates))
+
+        argv = argv_of(NucleiAdapter, make_settings(), targets=["a.example.com"])
+
+        assert argv[argv.index("-t") + 1] == str(templates)
+
     def test_excludes_destructive_tags(self):
         argv = argv_of(NucleiAdapter, make_settings(), targets=["a.example.com"])
         assert "-etags" in argv

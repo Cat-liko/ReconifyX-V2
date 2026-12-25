@@ -25,7 +25,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1674%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1677%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -153,6 +153,50 @@ Design highlights (see `docs/ADAPTERS.md`):
 - **passive DNS memory** - a local SQLite of every hostname ever seen for a domain, so an
   upstream outage is never misread as "900 assets disappeared";
 - **a testable invariant** - with `ADAPTERS_ENABLED=false` the output is byte-identical to 1.0.
+
+## 2.2: Windows full bundle — all 18 tools in one download
+
+Download **`ReconifyX-2.2.0-windows-x64-full.zip`** (about 430 MB, Windows x64) from
+[Releases](https://github.com/Cat-liko/ReconifyX-V2/releases), extract it completely, and
+run `ReconifyX.exe`. Preflight should report **18/18 ready** without installing Python,
+Go or Ruby first and without downloading the tools separately.
+
+The bundle contains the complete default set, not just the app:
+
+- 12 single-file Go tools: subfinder, amass, assetfinder, dnsx, findomain, gau, httpx,
+  katana, naabu, nuclei, subjack, tlsx;
+- nmap 7.92 with its NSE scripts/data, and nuclei 3.11.1 with the takeover templates;
+- Python tools wafw00f, sherlock, theHarvester and spiderfoot with their CPython 3.10 /
+  3.14 runtimes;
+- WhatWeb and the Ruby runtime it needs.
+
+**Why a Release asset instead of committing it to git**: `nuclei.exe` alone is 145 MB,
+above GitHub's 100 MB per-file repository limit, and the extracted payload is over
+1.2 GB. Committing the binaries would bloat every clone and make third-party licenses
+and updates harder to manage. Release assets are GitHub's distribution path for large
+binaries; the small source zip and standalone `ReconifyX-2.2.0.exe` stay lightweight.
+
+This release also closes the portability gaps found while testing the bundle:
+
+- tool shims use relative paths (`tools\bin\*.cmd`) and Python comes from the bundled
+  CPython runtime; `PYTHON_BIN` now also finds `tools\py310\python.exe`. Moving the
+  whole folder (including Chinese/space paths) still finds all 18 tools — tested 18/18
+  before release;
+- Nuclei receives `-t <bundled templates>` explicitly, so it no longer depends on a
+  stale `nuclei\.templates-config.json` on the user's machine or an update over the
+  network;
+- version probing masks the tool's own full path: extracting to
+  `ReconifyX-2.2.0-...` can no longer make `Usage of D:\...\2.2.0...` masquerade as a
+  version. gau still reports 2.2.4 rather than 2.2.0;
+- `tools\BUNDLED-TOOLS.json` records the version, entry point, SHA-256, license and
+  upstream URL of all 18 tools; `THIRD-PARTY-NOTICES.md` / `tools\LICENSES` ship with
+  the archive, and `tools\go-build-info.txt` lists the Go modules embedded in each
+  binary.
+
+Two tools remain outside the bundle: `gowitness` (off by default, would add a
+multi-hundred-MB browser download) and `sn1per` (Linux + root only). The full bundle is
+Windows x64 only; Linux continues to use source or Docker. Built-in sources, scan
+behaviour and the standalone exe are unchanged.
 
 ## 2.1: one-click Chinese / English UI
 
@@ -549,7 +593,7 @@ the scan degrades (every backbone source failed) the CLI exits non-zero by defau
 
 ## Install
 
-Four ways, pick the one that fits:
+Five ways, pick the one that fits:
 
 ```bash
 # A. From source (recommended for development)
@@ -565,7 +609,11 @@ docker build -t reconifyx:local .
 docker run --rm -p 8000:8000 -v "$PWD/res:/data" reconifyx:local
 # or: docker compose up
 
-# D. Windows single-file exe (no Python required)
+# D. Windows full bundle (recommended for a first run: all 18 tools and runtimes included)
+#    Download ReconifyX-<version>-windows-x64-full.zip from Releases, extract it completely,
+#    then run ReconifyX.exe. Check with: ReconifyX.exe preflight --strict   ->   18/18 ready
+
+# E. Windows single-file exe (app only; use when you already installed the tools)
 #    Download: https://github.com/Cat-liko/ReconifyX-V2/releases
 build_exe.bat          # build it yourself: produces dist\ReconifyX.exe
 ```
@@ -792,6 +840,21 @@ python -m PyInstaller --noconfirm --clean ReconifyX.spec
 The artifact is a single file that binds loopback only, picks a free port and opens the
 browser. On first run a Windows Defender prompt depends on local reputation settings;
 sign with an organization certificate before distributing widely.
+
+The Windows full bundle (app + `tools\`) is assembled by
+`scripts\assemble_windows_full_bundle.ps1`:
+
+```powershell
+pwsh -File scripts\assemble_windows_full_bundle.ps1 `
+  -ExePath dist\ReconifyX.exe -ToolsRoot D:\path\to\tools -OutputDir dist\portable
+```
+
+It runs `ReconifyX.exe preflight --strict` inside the assembled directory and requires
+18/18 before removing the temporary `data\`/`res\` and compressing. The release workflow
+uses a pinned, SHA-256-verified `ReconifyX-windows-x64-toolchain-v1.zip` stored in a
+prerelease tagged `windows-toolchain-v1`, so tool versions do not drift between
+releases. Licenses and provenance are in
+[`docs/THIRD-PARTY-NOTICES.md`](docs/THIRD-PARTY-NOTICES.md).
 
 ## Known limitations
 

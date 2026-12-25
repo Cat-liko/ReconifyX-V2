@@ -3,6 +3,46 @@
 本文件记录有意义的变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [2.2.0] - 2026-12-25
+
+**Windows 从 GitHub 下载后不再缺那 18 个工具。** Release 新增
+`ReconifyX-2.2.0-windows-x64-full.zip`（约 430 MB）：解压后 `ReconifyX.exe` 旁边就是
+完整的 `tools\` —— 默认清单的 18 个外部工具、CPython 3.10 / 3.14 运行时、WhatWeb 所需
+的 Ruby、Nmap 数据与 Nuclei takeover 模板。不需要另装 Python/Go/Ruby，也不需要逐个
+下载工具；启动预检应直接显示 **18/18 就绪**。
+
+这一版的具体改动：
+
+1. **全量包由 `scripts/assemble_windows_full_bundle.ps1` 组装并验收。** 脚本在成品
+   目录里实际运行 `ReconifyX.exe preflight --strict`，只有 18/18 通过才压缩；会清理
+   临时 `data\`/`res\`，写出带 exe SHA-256 的 `BUILD-INFO.txt`、中文
+   `README-FIRST.txt` 和单独的 `.zip.sha256`。全量包在 2026-12-25 实测过带中文、
+   带空格的解压路径，18/18 仍就绪。
+2. **Release 工作流自动产出全量包。** `build-full-bundle` job 下载固定在预发布 tag
+   `windows-toolchain-v1` 的 `ReconifyX-windows-x64-toolchain-v1.zip`，硬校验 SHA-256
+   后才使用；同一份工具链不会随每次构建从上游漂移。资产内含约 6 万个文件的完整工具
+   目录，不塞进 git（`nuclei.exe` 单独就 145 MB，超过 GitHub 的仓库单文件 100 MB 限制）。
+3. **修复便携包的两个真实移植性坑。** Python 解释器查找新增
+   `tools\py310\python.exe` 根布局（完整 CPython 而不是 venv），四颗 Python/Ruby 工具
+   的 `tools\bin\*.cmd` 改为相对路径转发；Nuclei 调用显式传 `-t <包内模板目录>`，
+   不再受 `%APPDATA%\nuclei\.templates-config.json` 仍指旧机器的 D:\ 路径影响。
+4. **修复版本探测被解压目录名污染。** `gau -version` 不接受单横线参数并打印
+   `Usage of D:\...\gau.exe`；当目录名带 `2.2.0` 时，旧正则会先把目录名当版本（实测
+   gau 2.2.4 被报成 2.2.0）。现在匹配前先屏蔽工具完整路径，解压到任意带数字的目录
+   都不会误报。
+5. **许可证与可核查性随包。** `tools\BUNDLED-TOOLS.json` 记录 18 个工具的版本、入口、
+   SHA-256、许可证和上游 URL；`docs/THIRD-PARTY-NOTICES.md` 汇总说明并随 ZIP 放到
+   根目录；`tools\LICENSES\` 有各工具上游 LICENSE 原文，`tools\go-build-info.txt` 保留
+   Go 二进制的完整模块依赖清单。Python 包的 license 仍在各自 `.dist-info` 中。
+
+**范围**：只提供 Windows x64 全量包；Linux 仍用源码或 Docker。默认清单之外的
+`gowitness`（默认关闭，要另下数百 MB 的 Chrome）与 `sn1per`（仅 Linux + root）不随包。
+轻量单文件 `ReconifyX-2.2.0.exe` 仍单独发布（不含工具，供已自备工具的人）。
+
+**验证**：`pytest -q` → **1677 passed**；`ruff check .` 干净；`node --check` 两个前端
+脚本；全量目录在带中文/空格路径下 `preflight --strict` 18/18；Nuclei 模板以显式 `-t`
+加载；`.github/workflows/ci.yml` 的 Linux/Windows × Python 3.10–3.13 矩阵照常覆盖。
+
 ## [2.1.0] - 2026-12-24
 
 **界面语言不再只有中文。** WebUI 右上角多了一个 `English` / `中文` 按钮：点一下，

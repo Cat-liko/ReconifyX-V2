@@ -100,6 +100,15 @@ class NucleiAdapter(BaseAdapter):
             "-concurrency",
             "5",
         ]
+        # 模板库必须显式传给 nuclei。它的默认目录同时受用户配置
+        # (`%APPDATA%\nuclei\.templates-config.json`) 影响，便携包换一台机器后
+        # 配置里仍可能指向旧路径；只靠启动预检"找到模板"并不代表这次调用会用它们。
+        # 找到随包模板就固定用这一份，避免扫描时又去读用户目录或尝试联网更新。
+        from app.services.adapters import preflight
+
+        template_dir, non_empty = preflight.find_nuclei_templates(binary)
+        if template_dir and non_empty:
+            argv += ["-t", template_dir]
         if rate > 0:
             argv += ["-rl", str(rate)]
         return argv

@@ -10,6 +10,14 @@ on:
 permissions:
   contents: read
 
+# The full bundle needs the pinned, already-tested tool payload. The ZIP lives as an
+# asset of the non-app prerelease tag below. Update both values together when the
+# toolchain is intentionally upgraded (never download whatever "latest" happens to be).
+env:
+  TOOLCHAIN_RELEASE_TAG: windows-toolchain-v1
+  TOOLCHAIN_ASSET: ReconifyX-windows-x64-toolchain-v1.zip
+  TOOLCHAIN_SHA256: 8573063782528f9d6fc2d8e25cc9b0944e4edf287b0ca2f6b4392fad5da2a398
+
 jobs:
   build-exe:
     name: build Windows exe
@@ -56,9 +64,61 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-full-bundle:
+    name: build Windows full bundle (18 tools)
+    needs: build-exe
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download exe artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ReconifyX-windows-x64
+          path: dist
+
+      - name: Download pinned toolchain and verify SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $url = "https://github.com/${{ github.repository }}/releases/download/$env:TOOLCHAIN_RELEASE_TAG/$env:TOOLCHAIN_ASSET"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile "toolchain.zip" -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath "toolchain.zip" -Algorithm SHA256).Hash
+          if ($actual -ne $env:TOOLCHAIN_SHA256) {
+              throw "toolchain SHA-256 mismatch: expected $env:TOOLCHAIN_SHA256, got $actual"
+          }
+          Write-Host "toolchain SHA-256 OK: $actual"
+          Expand-Archive -LiteralPath "toolchain.zip" -DestinationPath "toolchain" -Force
+
+      # The script runs ReconifyX.exe preflight --strict on the assembled directory and
+      # refuses to produce a ZIP unless all 18 tools are ready.
+      - name: Assemble and preflight 18 tools
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts\assemble_windows_full_bundle.ps1 `
+            -ExePath dist\ReconifyX.exe `
+            -ToolsRoot toolchain\tools `
+            -OutputDir dist\portable `
+            -ToolchainTag "$env:TOOLCHAIN_RELEASE_TAG" `
+            -ToolchainSha256 "$env:TOOLCHAIN_SHA256"
+
+      - name: Upload full bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReconifyX-windows-x64-full
+          path: |
+            dist/portable/ReconifyX-*-windows-x64-full.zip
+            dist/portable/ReconifyX-*-windows-x64-full.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: publish GitHub Release
-    needs: build-exe
+    needs: [build-exe, build-full-bundle]
     # workflow_dispatch 从分支手动触发时没有 tag，无法创建 Release：
     # 只构建、不发布，避免这一步必然失败。
     if: startsWith(github.ref, 'refs/tags/')
@@ -66,15 +126,39 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download exe artifact
+      - uses: actions/checkout@v4
+
+      - name: Download exe and full bundle artifacts
         uses: actions/download-artifact@v4
         with:
-          name: ReconifyX-windows-x64
+          pattern: ReconifyX-windows-x64*
           path: dist
+          merge-multiple: true
+
+      - name: Compose download guide
+        shell: pwsh
+        run: |
+          $version = ([regex]::Match((Get-Content pyproject.toml -Raw), '(?m)^version = "([^"]+)"')).Groups[1].Value
+          $guide = @'
+          ## 下载哪个？
+
+          - **第一次使用 / 想直接跑**：`ReconifyX-__VERSION__-windows-x64-full.zip`（Windows x64，约 430 MB）。已内置默认的 **18 个外部工具**、Python / Ruby 运行环境、Nmap 数据与 Nuclei 模板；完整解压后双击 `ReconifyX.exe`，启动预检应显示 18/18。**不需要**另装 Python、Go、Ruby 或逐个下载工具。
+          - **只要程序本体**：`ReconifyX-__VERSION__.exe`（约 15 MB，不含外部工具；已自行安装工具时用）。
+
+          full 包不包含 `gowitness`（默认关闭，要额外下浏览器）与 `sn1per`（仅 Linux + root）。Linux 请用源码或 Docker。
+
+          每个 ZIP 旁边都有对应 `.sha256` 文件；`BUILD-INFO.txt` 记录 `ReconifyX.exe` 的 SHA-256。请先校验再运行。
+          '@
+          $guide = $guide.Replace('__VERSION__', $version)
+          $guide | Set-Content -LiteralPath "${{ github.workspace }}-RELEASE-BODY.md" -Encoding utf8BOM
 
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/ReconifyX.exe
+          files: |
+            dist/ReconifyX.exe
+            dist/ReconifyX-*-windows-x64-full.zip
+            dist/ReconifyX-*-windows-x64-full.zip.sha256
+          body_path: ${{ github.workspace }}-RELEASE-BODY.md
           generate_release_notes: true
           fail_on_unmatched_files: true

@@ -514,7 +514,9 @@ def _python_layout_candidates() -> tuple:
         return ()
     return (
         base / "py310" / "Scripts" / "python.exe",
+        base / "py310" / "python.exe",
         base / "python" / "Scripts" / "python.exe",
+        base / "python" / "python.exe",
         base / "py310" / "bin" / "python",
     )
 

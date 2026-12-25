@@ -143,6 +143,36 @@ class TestShellEchoNoise:
     def test_normal_output_is_untouched(self):
         assert locate._strip_shell_echo("subfinder v2.17.0\n") == "subfinder v2.17.0\n"
 
+    def test_usage_path_version_is_not_mistaken_for_tool_version(self, monkeypatch):
+        """解压目录带 9.9.9 时，`Usage of D:\\...\\9.9.9\\gau.exe` 不能冒充版本。"""
+        tool = r"C:\ReconifyX-9.9.9\tools\bin\gau.exe"
+        probe = (
+            "unknown shorthand flag: 'v' in -version\n"
+            f"Usage of {tool}:\n      --blacklist strings\n"
+            "gau version: 2.2.4\n"
+        )
+
+        async def fake_execute(argv, **kwargs):
+            return runner.CommandResult(
+                argv=[str(a) for a in argv], returncode=2, stdout=probe, stderr=""
+            )
+
+        monkeypatch.setattr(runner, "execute", fake_execute)
+        monkeypatch.setattr(runner, "which", lambda name, extra_dir="": tool)
+        locate.clear_cache()
+
+        info = asyncio.run(
+            locate.resolve(
+                "gau",
+                settings=make_settings(),
+                binary="gau",
+                version_argv=(("--version",),),
+            )
+        )
+
+        assert info.ok is True
+        assert info.version == "2.2.4"  # 不是目录名里的 9.9.9
+
     def test_resolve_reads_the_real_version_not_the_directory_name(self, monkeypatch):
         async def fake_execute(argv, **kwargs):
             return runner.CommandResult(
@@ -172,6 +202,13 @@ class TestPythonInterpreter:
 
     def test_frozen_prefers_the_portable_venv(self, base, monkeypatch):
         python = _touch(base / "tools" / "py310" / "Scripts" / "python.exe")
+        monkeypatch.setattr(sys, "frozen", True, raising=False)
+
+        assert runner.python_bin(make_settings()) == str(python)
+
+    def test_frozen_finds_a_full_portable_python_root(self, base, monkeypatch):
+        """全量便携包内嵌完整 Python：解释器在根目录，不在 venv 的 Scripts 里。"""
+        python = _touch(base / "tools" / "py310" / "python.exe")
         monkeypatch.setattr(sys, "frozen", True, raising=False)
 
         assert runner.python_bin(make_settings()) == str(python)

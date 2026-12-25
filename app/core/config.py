@@ -181,7 +181,7 @@ class Settings(BaseSettings):
 
     # 项目元信息
     PROJECT_NAME: str = "ReconifyX"
-    VERSION: str = "2.1.0"
+    VERSION: str = "2.2.0"
     PLAN_BASIC: str = "Basic"
 
     # ==================== 服务运行(CLI / 容器 / 本地) ====================
@@ -604,8 +604,9 @@ class Settings(BaseSettings):
     # 拿它去跑 `sf.py` 等于 `ReconifyX.exe C:\...\sf.py`,必然失败。1.1.4 之前
     # spiderfoot 适配器就是这么写的,所以它在打包版里**从来没有真正跑起来过**
     # ——诊断信息只会说"工具没有产出"。留空时按下面的顺序自动找:
-    # `<基准目录>/tools/py310/Scripts/python.exe` → 源码运行时的 sys.executable
-    # → PATH 上的 python。
+    # `<基准目录>/tools/py310/Scripts/python.exe` → `<基准目录>/tools/py310/python.exe`
+    # → 源码运行时的 sys.executable → PATH 上的 python。前两种分别覆盖 venv 与完整
+    # Python 运行时；2.2.0 的全量便携包用后者，因此换盘符/目录后仍能启动 SpiderFoot。
     PYTHON_BIN: str = ""
     # 单项二进制覆盖,专治同名冲突。`httpx` 是最典型的:Python 的 httpx 包也会在
     # PATH 上装一个 httpx.exe,而 ProjectDiscovery 的 httpx 才是我们要的。

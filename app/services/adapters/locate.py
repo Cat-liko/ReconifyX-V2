@@ -77,6 +77,23 @@ def _strip_shell_echo(text: str) -> str:
     return _CMD_ECHO_LINE.sub("", text)
 
 
+def _strip_tool_path(text: str, path: str) -> str:
+    """把探测输出里的工具路径换成占位符，再匹配版本号。
+
+    一些工具不接受 `-version`，报错后会打印 `Usage of <完整路径>:`；如果用户把
+    整包放在 `D:\\ReconifyX-2.2.0\\...` 这种带版本号的目录里，路径中的 `2.2.0`
+    会先被版本正则命中，真实的版本反而永远读不到。完整便携包正好会要求用户
+    解压到某个目录，这个问题不能依赖“别把目录起成数字”来规避。
+    """
+    if not text or not path:
+        return text
+    variants = {path, path.replace("\\", "/"), path.replace("/", "\\")}
+    for variant in sorted(variants, key=len, reverse=True):
+        if variant:
+            text = re.sub(re.escape(variant), "<tool>", text, flags=re.IGNORECASE)
+    return text
+
+
 @dataclass
 class ToolInfo:
     """一个外部工具的定位结果。"""
@@ -335,7 +352,9 @@ async def resolve(
         combined = _strip_shell_echo(f"{probe.stdout}\n{probe.stderr}".strip())
         if not combined:
             continue
-        match = re.search(version_regex, combined)
+        # 版本只从“去掉工具完整路径”的文本里读：Usage 路径可能含 2.2.0 这类
+        # 目录名，否则它会被当成工具版本（真实事故：gau 2.2.4 被报成 2.2.0）。
+        match = re.search(version_regex, _strip_tool_path(combined, path))
         if match:
             version = match.group(1) if match.groups() else match.group(0)
             break

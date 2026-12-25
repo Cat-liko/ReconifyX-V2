@@ -21,7 +21,7 @@ python -m reconifyx scan example.com -p ultra --md report.md
   <img alt="Python" src="https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white">
   <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-async-009688?logo=fastapi&logoColor=white">
   <img alt="License" src="https://img.shields.io/badge/license-AGPL--3.0-blue">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-1674%20passed-brightgreen">
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1677%20passed-brightgreen">
   <img alt="No API keys" src="https://img.shields.io/badge/API%20keys-not%20required-success">
 </p>
 
@@ -197,6 +197,46 @@ D:\Rx\
   半年后想知道"这个源到底有没有用"，看这个数就能决定删不删；
 - **可按源关闭**：`PASSIVE_EXTRA_SOURCES=none` 全关，或 `PASSIVE_EXTRA_SOURCES=otx,urlscan`
   只留点名的（点名却没配 key 的会以 `skipped` 出现在报告里，不会静默消失）。
+
+## 2.2：Windows 全量便携包 —— 18 个工具一起下载
+
+从 [Releases](https://github.com/Cat-liko/ReconifyX-V2/releases) 下载
+**`ReconifyX-2.2.0-windows-x64-full.zip`**（约 430 MB，Windows x64），完整解压后运行
+`ReconifyX.exe`：启动预检应显示 **18/18 就绪**，不需要先装 Python、Go、Ruby，也不需要
+再逐个下载工具。
+
+包里是默认清单的**全部 18 个工具**，不是只有程序：
+
+- 12 个 Go 单文件工具：subfinder、amass、assetfinder、dnsx、findomain、gau、httpx、
+  katana、naabu、nuclei、subjack、tlsx；
+- nmap 7.92（连同 NSE 脚本与数据文件）、nuclei 3.11.1（连同 takeover 模板）；
+- Python 工具 wafw00f、sherlock、theHarvester、spiderfoot，连同各自的 CPython 3.10 /
+  3.14 运行环境；
+- WhatWeb 及其所需的 Ruby 运行时。
+
+**为什么放在 Release 而不是 git 源码包里**：这些是第三方二进制，仅 `nuclei.exe` 就
+145 MB，超过 GitHub 对仓库单个文件的 100 MB 硬限制，全量解压也超过 1.2 GB。把它们塞进
+git 会拖垮每次克隆，GPL/BSD 等第三方许可以及后续升级也更难管。Release 资产本来就是
+GitHub 的分发通道，下载的是同一个 GitHub 项目，只是不再要求用户自己拼工具链。
+仓库里的源码 zip、单文件 `ReconifyX-2.2.0.exe` 仍保持轻量（需要自己已有工具或自行安装）。
+
+这一版把“便携”真正做完整了：
+
+- 工具入口改为相对路径（`tools\bin\*.cmd`），Python 使用随包的 CPython 运行时；
+  `PYTHON_BIN` 自动查找新增 `tools\py310\python.exe` 布局。整个目录换盘符、带中文/空格
+  的路径仍能找到工具（发布前在带空格的中文目录实测 18/18）；
+- Nuclei 调用会显式传 `-t <包内 templates>`，不再依赖用户机器上
+  `nuclei\.templates-config.json` 指向的旧目录或联网更新；
+- 版本探测先去掉工具自身的完整路径，避免解压目录带版本号时（例如
+  `ReconifyX-2.2.0-...`）被 `Usage of D:\...\2.2.0...` 抢先匹配；实测 gau 仍报 2.2.4，
+  而不会误报成 2.2.0；
+- `tools\BUNDLED-TOOLS.json` 记录 18 个工具版本、入口、SHA-256、许可证与上游地址；
+  `THIRD-PARTY-NOTICES.md` / `tools\LICENSES` 随包提供，`tools\go-build-info.txt` 记录
+  Go 二进制内嵌的模块依赖清单。
+
+仍不随包的两个工具：`gowitness`（默认关闭，要另下数百 MB 的浏览器）和 `sn1per`（仅
+Linux + root）。全量包只适用于 Windows x64；Linux 继续用源码或 Docker。内置数据源、
+扫描逻辑与单文件 exe 的运行方式都不变。
 
 ## 2.1：一键切换中英文
 
@@ -647,7 +687,7 @@ CLI 默认返回非零退出码（`--allow-degraded` 可放行），方便 CI �
 
 ## 安装
 
-四种方式，按场景选：
+五种方式，按场景选：
 
 ```bash
 # A. 源码运行（推荐开发）
@@ -663,7 +703,11 @@ docker build -t reconifyx:local .
 docker run --rm -p 8000:8000 -v "$PWD/res:/data" reconifyx:local
 # 或：docker compose up
 
-# D. Windows 单文件 exe（无需 Python）
+# D. Windows 全量便携包（推荐第一次使用：18 个外部工具和运行环境全部在包内）
+#    Release 下载 ReconifyX-<version>-windows-x64-full.zip，完整解压后双击 ReconifyX.exe
+#    验证：ReconifyX.exe preflight --strict   →   18/18 就绪
+
+# E. Windows 单文件 exe（只有程序本身；已经自行装好工具时用）
 #    直接下载：https://github.com/Cat-liko/ReconifyX-V2/releases
 build_exe.bat          # 自行构建：产物 dist\ReconifyX.exe
 ```
@@ -837,6 +881,19 @@ python -m PyInstaller --noconfirm --clean ReconifyX.spec
 
 产物是单文件、只监听回环、自动选端口并打开浏览器。首次运行的 Windows Defender
 提示取决于本机信誉设置；对外分发前应使用组织证书签名。
+
+Windows 全量包（程序 + `tools\`）由 `scripts\assemble_windows_full_bundle.ps1` 组装：
+
+```powershell
+pwsh -File scripts\assemble_windows_full_bundle.ps1 `
+  -ExePath dist\ReconifyX.exe -ToolsRoot D:\path\to\tools -OutputDir dist\portable
+```
+
+脚本会先在成品目录里跑 `ReconifyX.exe preflight --strict` 验证 18/18，再移除临时
+`data\`/`res\` 并压缩。Release 工作流使用固定、带 SHA-256 校验的
+`ReconifyX-windows-x64-toolchain-v1.zip`（工具链资产，放在 tag
+`windows-toolchain-v1` 的预发布里），不会每次重新从上游漂移版本。许可证与来源见
+[`docs/THIRD-PARTY-NOTICES.md`](docs/THIRD-PARTY-NOTICES.md)。
 
 ## 已知限制
 
